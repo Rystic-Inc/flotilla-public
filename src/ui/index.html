@@ -123,11 +123,12 @@
 
   /* Coordinators: one tab each, and the boats list grouped under the coordinator each boat works for. */
   .ctabs { display:flex; gap:6px; padding:8px 14px; border-bottom:1px solid var(--line); overflow-x:auto; flex:none; }
-  .ctab { flex:none; display:flex; align-items:center; border:1px solid var(--line); border-radius:14px; background:var(--panel); max-width:180px; }
+  .ctab { flex:none; display:flex; align-items:center; border:1px solid var(--line); border-radius:14px; background:var(--panel); max-width:320px; }
   .ctab button { border:0; background:none; font-size:12px; padding:3px 4px 3px 10px; display:flex; gap:6px; align-items:center; min-width:0; color:var(--dim); }
   .ctab button.x { padding:3px 9px 3px 4px; } .ctab button.x:hover { color:var(--text); }
   .ctab.on { border-color:var(--accent); } .ctab.on button.pick { color:var(--text); font-weight:600; }
   .ctab .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .ctab .n { font-size:11px; font-weight:400; color:var(--dim); }
+  .ctab .goal { font-size:11px; font-weight:400; color:var(--dim); white-space:nowrap; flex:none; } .ctab .goal.met { color:var(--ok, var(--accent)); }
   .ctab .cloud-mark { font-size:11px; color:var(--accent); flex:none; }
   .dot { width:7px; height:7px; border-radius:50%; background:var(--warn); flex:none; }
   #coordCloudTag { font-size:11px; color:var(--accent); border:1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); border-radius:10px; padding:1px 7px; white-space:nowrap; max-width:150px; overflow:hidden; text-overflow:ellipsis; font-weight:400; text-transform:none; letter-spacing:0; }
@@ -1655,7 +1656,7 @@ async function loadCoords(data) {
 }
 function renderTabs() {
   const counts = coords.map((c) => boats.filter((b) => b.coordinator === c.id).length);
-  const shown = JSON.stringify([coords.map((c) => [c.id, c.name, c.busy, c.mode, c.starting, c.cloud?.boat, c.cloud?.model]), counts, current]);
+  const shown = JSON.stringify([coords.map((c) => [c.id, c.name, c.busy, c.mode, c.starting, c.cloud?.boat, c.cloud?.model, c.goal?.text, c.goal?.met]), counts, current]);
   if (shown === coordsShown) return; coordsShown = shown;
   const box = $("coordTabs"); box.replaceChildren();
   coords.forEach((c, i) => {
@@ -1663,11 +1664,13 @@ function renderTabs() {
     pick.setAttribute("role", "tab"); pick.setAttribute("aria-selected", String(c.id === current));
     if (c.busy || c.starting) { const d = el("span", "dot"); d.setAttribute("aria-label", c.starting ? "starting" : "working"); pick.append(d); }
     if (c.mode === "cloud") { const cm = el("span", "cloud-mark", "☁"); cm.setAttribute("aria-label", "cloud coordinator"); pick.append(cm); }
-    pick.append(el("span", "nm", c.name)); if (counts[i]) pick.append(el("span", "n", String(counts[i])));
+    pick.append(el("span", "nm", c.name));
+    if (c.goal) { const g = el("span", "goal" + (c.goal.met ? " met" : ""), `${c.goal.met ? "✓" : "→"} ${c.goal.text}`); g.setAttribute("aria-label", `goal ${c.goal.text}${c.goal.met ? ", met" : ""}`); pick.append(g); }
+    if (counts[i]) pick.append(el("span", "n", String(counts[i])));
     const where = c.mode === "cloud"
       ? `cloud boat ${c.cloud?.boat ?? ""}${c.cloud?.model ? ` · ${c.cloud.model}` : ""}${c.starting ? " (starting…)" : ""}`
       : `runs on ${c.account ?? "no account"}`;
-    pick.title = `${c.name}${c.busy ? ", working" : ""} · ${plural(counts[i], "boat")} · ${where}. Double-click to rename.`;
+    pick.title = `${c.name}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : " · no goal yet"}${c.busy ? ", working" : ""} · ${plural(counts[i], "boat")} · ${where}. Double-click to rename.`;
     pick.onclick = () => openCoord(c.id); pick.ondblclick = () => renameCoord(c.id);
     x.title = c.mode === "cloud" ? `Close ${c.name} and stop its cloud boat` : `Close ${c.name}`;
     x.setAttribute("aria-label", `Close ${c.name}`); x.onclick = () => closeCoord(c.id);
@@ -1953,7 +1956,7 @@ function chatEvent(e) {
   if (e.seq <= chatSeq) return; chatSeq = e.seq;
   chatLog.push(e);
   appendChatEvent(e);
-  if (e.kind === "tool" || e.kind === "note") { loadBoats(); if (e.kind === "note") loadCoords(); }
+  if (e.kind === "tool" || e.kind === "note") { loadBoats(); if (e.kind === "note" || e.name === "goal_set") loadCoords(); }
   else if (e.kind === "busy") {
     showBusy(e.busy); const c = coordOf(current); if (c) { c.busy = e.busy; renderTabs(); }
     if (!e.busy) { loadBoats(); loadChip(); if (view === "usage") loadUsage(); }

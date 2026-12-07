@@ -7,6 +7,7 @@ import { glanceFleet } from "./checkin.ts";
 import type { Config } from "./config.ts";
 import type { BoatInfo, Fleet } from "./fleet.ts";
 import { redactDeep } from "./redact.ts";
+import { GOAL_MAX, goalText } from "./goal.ts";
 import { SIMULATORS, isRysticEnabled } from "./simulators.ts";
 
 /** Who is calling a tool and how long they will wait. */
@@ -363,6 +364,32 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
 }
 
 export const fleetTools: FleetTool[] = fleetToolsFor();
+
+/**
+ * A coordinator's goal_set. The page records the goal from the call as the turn reports it, for a
+ * local coordinator and a cloud one alike; a local one's also records it here (`onSet`), so a launch
+ * in the same breath already sees it.
+ */
+/** What a launch before the coordinator has a goal is told. */
+export const GOAL_FIRST = `set your goal with goal_set before launching a boat: what will exist when the work is done, as its end state in ${GOAL_MAX} characters or fewer ("Checkout shipped")`;
+
+export function goalTool(onSet?: (input: { goal: string; met?: boolean }) => void): FleetTool {
+  return {
+    name: "goal_set",
+    description: `Set your goal: what will exist when the work is done, named as its end state in ${GOAL_MAX} characters or fewer ("Checkout shipped", never "Needs X"). Set it from your first task before launching any boat, set it again when the scope changes, and pass met: true once you have checked that it is met. It shows beside your name on the person's page and in the work tree.`,
+    shape: {
+      goal: z.string().min(1).max(GOAL_MAX).describe(`The end state, ${GOAL_MAX} characters or fewer, e.g. "Checkout shipped"`),
+      met: z.boolean().optional().describe("True once the goal is met and you have checked it"),
+    },
+    run: async (_fleet, a) => {
+      const goal = goalText(a?.goal);
+      if (!goal) throw new Error(`a goal is 1 to ${GOAL_MAX} characters, named as its end state ("Checkout shipped")`);
+      const met = typeof a?.met === "boolean" ? a.met : undefined;
+      onSet?.({ goal, ...(met === undefined ? {} : { met }) });
+      return { goal, ...(met === undefined ? {} : { met }) };
+    },
+  };
+}
 
 export function toText(result: unknown): string {
   return typeof result === "string" ? result : JSON.stringify(result, null, 2);

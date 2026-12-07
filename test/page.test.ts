@@ -59,8 +59,9 @@ function fakeBoat(opts: { forbidProxy?: boolean; holdProxy?: boolean } = {}) {
  * Stands in for the Agent SDK on one coordinator turn: it calls fleet_launch for each of `launches`
  * the way the model does, through the turn's own MCP server, and records what each call came back with.
  */
-function launchingQuery(launches: Record<string, unknown>[]) {
+function launchingQuery(launches: Record<string, unknown>[], goal: string | null = "Boats launched") {
   const results: { isError?: boolean; content: { text: string }[] }[] = [];
+  const goals: typeof results = [];
   const run = ((arg: { prompt: AsyncIterable<unknown>; options: { mcpServers: { flotilla: { instance: { connect(t: unknown): Promise<void> } } } } }) =>
     (async function* () {
       await arg.prompt[Symbol.asyncIterator]().next();
@@ -69,12 +70,16 @@ function launchingQuery(launches: Record<string, unknown>[]) {
       await arg.options.mcpServers.flotilla.instance.connect(here);
       const client = new Client({ name: "test", version: "0" });
       await client.connect(there);
+      if (goal !== null) {
+        yield { type: "assistant", message: { id: "m0", content: [{ type: "tool_use", name: "mcp__flotilla__goal_set", input: { goal } }] } };
+        goals.push((await client.callTool({ name: "goal_set", arguments: { goal } })) as (typeof goals)[number]);
+      }
       yield { type: "assistant", message: { id: "m1", content: launches.map((input) => ({ type: "tool_use", name: "mcp__flotilla__fleet_launch", input })) } };
       results.push(...((await Promise.all(launches.map((input) => client.callTool({ name: "fleet_launch", arguments: input })))) as typeof results));
       await client.close();
       yield { type: "result", subtype: "success", modelUsage: {} };
     })()) as any;
-  return { run, results };
+  return { run, results, goals };
 }
 
 async function page(fake: ReturnType<typeof fakeBoat>, opts: Partial<Parameters<typeof serveUi>[1]> = {}) {
@@ -406,4 +411,64 @@ test("coordinator boat groups are collapsible, keyboard-accessible, persisted, a
   const style = PAGE.slice(PAGE.indexOf("<style>"), PAGE.indexOf("</style>"));
   assert.match(style, /\.group\[aria-expanded="true"\]\s+\.chev/);
   assert.match(style, /\.bgroup\.collapsed\s+\.group\s+\.gs/);
+});
+
+test("a coordinator's launch before it has set a goal is refused, and its goal is on the page before the first boat", async () => {
+  const fake = fakeBoat();
+  const q = launchingQuery([{ name: "alpha", agent: "claude", pack: "none" }], null);
+  const p = await page(fake, { runCoordinator: q.run });
+  try {
+    const goal = async () => (((await (await fetch(`${p.ui.url}/api/coordinators`)).json()) as any).coordinators as any[])[0].goal;
+    assert.equal(await goal(), null);
+    await p.post(`/api/coordinators/${p.coordinator}/ask`, { text: "launch a boat" });
+    await until(async () => q.results.length === 1, "the launch to be refused");
+    assert.equal(q.results[0].isError, true);
+    assert.match(q.results[0].content[0].text, /set your goal with goal_set before launching/);
+    assert.deepEqual(await p.boats(), []);
+    assert.equal(fake.boxes.size, 0);
+  } finally {
+    await p.ui.close();
+  }
+});
+
+test("a coordinator's goal_set is its goal on the page before its boat launches", async () => {
+  const fake = fakeBoat({ holdProxy: true });
+  const q = launchingQuery([{ name: "alpha", agent: "claude", pack: "none" }], "Checkout shipped");
+  const p = await page(fake, { runCoordinator: q.run });
+  try {
+    await p.post(`/api/coordinators/${p.coordinator}/ask`, { text: "Build the Stripe checkout" });
+    await until(async () => (await p.boats()).find((b) => b.name === "alpha"), "alpha to be listed while it launches");
+    assert.equal(fake.boxes.size, 0, "no sandbox yet");
+    const c = (((await (await fetch(`${p.ui.url}/api/coordinators`)).json()) as any).coordinators as any[])[0];
+    assert.equal(c.goal.text, "Checkout shipped");
+    assert.equal(q.goals[0].isError, undefined);
+    fake.release();
+    await until(async () => (await p.boats()).find((b) => b.name === "alpha" && b.id), "alpha to come up");
+  } finally {
+    await p.ui.close();
+  }
+});
+
+test("an Outcome line from the person sets the goal from its text, or leaves a long one for the coordinator to shorten", async () => {
+  const fake = fakeBoat();
+  const q = launchingQuery([], null);
+  const p = await page(fake, { runCoordinator: q.run });
+  try {
+    const view = async () => (((await (await fetch(`${p.ui.url}/api/coordinators`)).json()) as any).coordinators as any[])[0];
+    const r = await p.post(`/api/coordinators/${p.coordinator}/ask`, { text: "Build the checkout.\nOutcome: #3 Checkout shipped" });
+    assert.equal(r.body.goal.text, "Checkout shipped");
+    assert.equal(r.body.outcome, "#3");
+    await until(async () => !(await view()).busy, "the turn to end");
+    // The same line again changes nothing, met or not.
+    const first = (await view()).goal;
+    await p.post(`/api/coordinators/${p.coordinator}/ask`, { text: "Is Outcome: #3 Checkout shipped there yet?\nOutcome: #3 Checkout shipped" });
+    assert.deepEqual((await view()).goal, first);
+    await until(async () => !(await view()).busy, "the turn to end");
+    await p.post(`/api/coordinators/${p.coordinator}/ask`, { text: "Outcome: 4 Every pricing page shows annual plans" });
+    const c = await view();
+    assert.equal(c.outcome, "4");
+    assert.equal(c.goal, null, "a new outcome too long for a goal leaves none until the coordinator shortens it");
+  } finally {
+    await p.ui.close();
+  }
 });

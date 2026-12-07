@@ -33,6 +33,10 @@ import {
   coordinatorChoices,
   newCoordinatorId,
   newCoordinatorName,
+  isGoalSet,
+  nextGoal,
+  outcomeOf,
+  goalText,
   parseImageAttachments,
   type CoordinatorBackend,
   type CoordinatorCloud,
@@ -53,7 +57,7 @@ import { accountEnv, checkSetup, isUnsetPlaceholder, problemOf as configProblemO
 import { findRysticAccount, isRysticEnabled, simulatorCatalog, type SimulatorUi } from "../simulators.ts";
 import { asActor } from "../audit.ts";
 import { logLine, redact } from "../redact.ts";
-import { fleetToolsFor, type FleetTool, type ToolContext } from "../tools.ts";
+import { GOAL_FIRST, fleetToolsFor, goalTool, type FleetTool, type ToolContext } from "../tools.ts";
 import type { UsageTracker } from "../usage/tracker.ts";
 
 const PAGE = new URL("./index.html", import.meta.url);
@@ -665,6 +669,9 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         : {
             ...t,
             run: async (f, args, ctx) => {
+              // The goal comes first, so the tree has it before the first boat shows.
+              const seat = seats.get(id);
+              if (seat && !seat.info.goal) throw new Error(GOAL_FIRST);
               const a = (args ?? {}) as { name?: unknown; agent?: unknown; harness?: unknown; model?: unknown; accounts?: unknown; sims?: unknown };
               const name = typeof a.name === "string" ? a.name.trim() : "";
               // A name the fleet already has, or that is already launching, is refused by the launch itself: that refusal says nothing of the boat that holds the name.
@@ -693,6 +700,11 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
             },
           },
     );
+  /** A goal_set call on a coordinator's info; a local one's is seen twice (its run and its turn), which keeps the first. */
+  const recordGoal = (info: CoordinatorInfo, input: unknown): void => {
+    const goal = nextGoal(info.goal, input, Date.now());
+    if (goal) info.goal = goal;
+  };
   const open = (state: CoordinatorState): Seat => {
     if (!fleet) throw new Error("Connect Boat before opening a coordinator");
     const info = state.info;
@@ -700,7 +712,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
       ? new CloudCoordinator(fleet, info.id, info.cloud, info.account)
       : new Coordinator(
           fleet,
-          () => followLaunches(notifier ? [...currentTools(), notifyTool(notifier, () => info.name)] : currentTools(), info.id),
+          () => followLaunches([goalTool((a) => recordGoal(info, a)), ...currentTools(), ...(notifier ? [notifyTool(notifier, () => info.name)] : [])], info.id),
           opts.runCoordinator,
           info.id,
         );
@@ -727,6 +739,11 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
     channel.onIdle = () => {
       if (seat.checkInDue) void look(true, seat);
     };
+    // The goal is read from the goal_set call as the turn reports it, so a cloud coordinator's counts the same as a local one's.
+    channel.subscribe((e) => {
+      if (e.kind !== "tool" || !isGoalSet(e.name)) return;
+      recordGoal(info, e.input);
+    }, channel.history.length);
     channel.onAttention = (text) => void notifier?.send(`*${info.name}*: ${text}`).catch(report("slack"));
     seats.set(info.id, seat);
     seat.keep();
@@ -826,7 +843,14 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
 
   const latest = () => [...seats.values()].sort((a, b) => b.touched - a.touched || b.info.createdAt - a.info.createdAt)[0];
   const viewOf = (seat: Seat) => {
-    const base = { id: seat.info.id, name: seat.info.name, busy: seat.channel.busy, createdAt: seat.info.createdAt };
+    const base = {
+      id: seat.info.id,
+      name: seat.info.name,
+      goal: seat.info.goal ?? null,
+      ...(seat.info.outcome ? { outcome: seat.info.outcome } : {}),
+      busy: seat.channel.busy,
+      createdAt: seat.info.createdAt,
+    };
     if (seat.coordinator instanceof CloudCoordinator && seat.info.cloud) {
       return {
         ...base,
@@ -1669,6 +1693,16 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
           }
           const storedImages = parsed.attachments.map((img, i) => saveImage(id, img.mediaType, parsed.buffers[i]));
           seat.touched = Date.now();
+          // The person's own "Outcome: <#> <text>" names the goal; a text too long for one is the coordinator's to shorten.
+          const outcome = outcomeOf(text);
+          if (outcome) {
+            const goal = goalText(outcome.text);
+            if (goal) seat.info.goal = nextGoal(seat.info.goal, { goal }, Date.now());
+            // A new outcome too long for a goal leaves none until the coordinator shortens it, so its launches wait for that.
+            else if (outcome.outcome !== seat.info.outcome) delete seat.info.goal;
+            seat.info.outcome = outcome.outcome;
+            seat.keep();
+          }
           seat.channel.ask(text, parsed.attachments.length ? { images: parsed.attachments, storedImages } : undefined);
           return send(res, 200, { queued: true, ...viewOf(seat) });
         }
@@ -1713,6 +1747,9 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         seat.info.account = account;
         seat.coordinator.account = account;
         seat.coordinator.reset();
+        // The new conversation sets its own goal from its first task.
+        delete seat.info.goal;
+        delete seat.info.outcome;
         const { apiKey: _key, claudeConfigDir: _dir, ...rest } = config.coordinator ?? {};
         config.coordinator = { ...rest, account };
         save(config);

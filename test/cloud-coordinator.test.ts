@@ -600,3 +600,81 @@ test("a prompt whose answer was lost is not given twice when the cloud coordinat
   assert.deepEqual(sent.prompts, ["check the boats"], "the turn the boat is running is followed instead");
   assert.deepEqual(events.map((e) => e.kind), ["text", "done"]);
 });
+
+test("a cloud coordinator's goal_set, read from its turn's stream, is its goal on the page and kept over a restart", async () => {
+  const response = (id: string, cid: string, tools: unknown[]) =>
+    JSON.stringify({ type: "event", cursor: id, event: { id, type: "response", timestamp: Date.now(), conversationId: cid, data: { content: "", model: "opus-5-5", tools } } });
+  const fake = fakeCloudBoat({
+    streamLines: (text, pid, cid) => [
+      response("g1", cid, [{ use: { name: "mcp__flotilla__goal_set", input: text.includes("done") ? { goal: "Checkout shipped", met: true } : { goal: "Checkout shipped" } } }]),
+      JSON.stringify({ type: "done", promptRun: { status: "finished", promptId: pid, conversationId: cid } }),
+    ],
+  });
+  const p = await openUi(fake);
+  try {
+    const cc = (await p.post("/api/coordinators", { mode: "cloud", sync: true })).body.created;
+    assert.equal(cc.goal, null);
+    const claudeMd = fake.createdRequests[0].files.find((f: any) => f.path === "CLAUDE.md")?.content ?? "";
+    assert.match(claudeMd, /call goal_set/);
+    await p.post(`/api/coordinators/${cc.id}/ask`, { text: "Build the Stripe checkout" });
+    const coord = async () => (await p.get("/api/coordinators")).body.coordinators.find((c: any) => c.id === cc.id);
+    for (let i = 0; i < 50 && !(await coord()).goal; i++) await new Promise((r) => setTimeout(r, 20));
+    const set = (await coord()).goal;
+    assert.equal(set.text, "Checkout shipped");
+    assert.equal(set.met, undefined);
+    for (let i = 0; i < 50 && (await coord()).busy; i++) await new Promise((r) => setTimeout(r, 20));
+    await p.post(`/api/coordinators/${cc.id}/ask`, { text: "is it done?" });
+    for (let i = 0; i < 50 && !(await coord()).goal?.met; i++) await new Promise((r) => setTimeout(r, 20));
+    const met = (await coord()).goal;
+    assert.deepEqual([met.text, met.met, met.setAt], ["Checkout shipped", true, set.setAt]);
+    const saved = JSON.parse(readFileSync(join(p.dir, `${cc.id}.json`), "utf8"));
+    assert.equal(saved.info.goal.text, "Checkout shipped");
+    assert.equal(saved.info.goal.met, true);
+  } finally {
+    await p.ui.close();
+  }
+});
+
+test("a cloud coordinator's goal_set counts under another harness's tool name", async () => {
+  const response = (id: string, cid: string, tools: unknown[]) =>
+    JSON.stringify({ type: "event", cursor: id, event: { id, type: "response", timestamp: Date.now(), conversationId: cid, data: { content: "", model: "gpt", tools } } });
+  const fake = fakeCloudBoat({
+    streamLines: (_text, pid, cid) => [
+      response("g1", cid, [{ use: { name: "flotilla.goal_set", input: { goal: "Docs site live" } } }]),
+      JSON.stringify({ type: "done", promptRun: { status: "finished", promptId: pid, conversationId: cid } }),
+    ],
+  });
+  const p = await openUi(fake);
+  try {
+    const cc = (await p.post("/api/coordinators", { mode: "cloud", sync: true })).body.created;
+    const coord = async () => (await p.get("/api/coordinators")).body.coordinators.find((c: any) => c.id === cc.id);
+    await p.post(`/api/coordinators/${cc.id}/ask`, { text: "Write the docs site" });
+    for (let i = 0; i < 50 && !(await coord()).goal; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal((await coord()).goal?.text, "Docs site live");
+  } finally {
+    await p.ui.close();
+  }
+});
+
+test("a cloud coordinator's tool calls the dropped live stream missed are read back from the boat, so its goal_set still counts", async () => {
+  const dropped = async function* (): AsyncGenerator<AgentEvent> {
+    yield { kind: "response", id: "r1", at: 1, text: "", tools: [{ name: "mcp__flotilla__fleet_list", input: {} }] };
+    yield { kind: "lost", message: "the stream closed before the turn ended" };
+    yield { kind: "done", status: "finished" };
+  };
+  const recent: AgentEvent[] = [
+    { kind: "prompt", id: "e1", at: 1, text: "rescope" },
+    { kind: "response", id: "r1", at: 2, text: "", tools: [{ name: "mcp__flotilla__fleet_list", input: {} }, { name: "mcp__flotilla__goal_set", input: { goal: "Refunds shipped" } }] },
+  ];
+  const { coordinator } = scriptedFleet([dropped], {}, undefined, recent);
+  const events: CoordinatorEvent[] = [];
+  for await (const e of coordinator.send("rescope")) events.push(e);
+  assert.deepEqual(
+    events.filter((e) => e.kind === "tool"),
+    [
+      { kind: "tool", name: "fleet_list", input: {} },
+      { kind: "tool", name: "goal_set", input: { goal: "Refunds shipped" } },
+    ],
+    "the call the stream showed is not repeated",
+  );
+});
