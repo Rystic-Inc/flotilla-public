@@ -1,7 +1,7 @@
 // The fleet: boats that flotilla launched, found again by their Boat labels,
 // so no local state file has to stay in step with the account.
 import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isTransient, type AgentEvent, type CreateSandbox, type NetworkPolicy, type Sandbox } from "./boat.ts";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -275,6 +275,15 @@ export const INSTALL_AGY = [
   "agy --version",
 ].join(" && ").replace("exit 0 && ", "exit 0; ");
 
+/**
+ * INSTALL_AGY runs a remote script that is not pinned to a version or a
+ * checksum (Google publishes neither for it), so Flotilla runs it only when
+ * this variable is set to 1 on the launching machine. Without it, an
+ * Antigravity boat must already have `agy`, e.g. from its pack's image.
+ */
+export const AGY_INSTALL_OPT_IN = "FLOTILLA_ALLOW_AGY_INSTALL";
+export const AGY_PRESENT = "command -v agy >/dev/null";
+
 export function parseSimLabel(raw?: string): string[] | undefined {
   const s = raw?.trim();
   if (!s || s === "0" || s.toLowerCase() === "false") return undefined;
@@ -486,7 +495,10 @@ export function boatConfig(
   copied: string[] = [],
   scopedKey = false,
   forwarded: Record<string, ForwardedPack> = {},
+  /** The packs the boat may launch with; all of them when unset. */
+  packNames?: string[],
 ): Config {
+  const packs = packNames ? Object.fromEntries(Object.entries(config.packs).filter(([n]) => packNames.includes(n))) : config.packs;
   const kept = accounts.filter((name) => {
     const a = config.accounts[name];
     return Boolean(a && (proxiedEnvs[name] || a.boatEnvironment || a.boatProfile || copied.includes(name)));
@@ -514,13 +526,14 @@ export function boatConfig(
     agents: Object.fromEntries(Object.entries(config.agents).map(([n, p]) => [n, { ...p, accounts: p.accounts.filter((a) => kept.includes(a)) }])),
     // A launching boat holds no env-file secrets, except a coordinator's copies: a pack's alwaysSend names, or its whole files with forwardEnvFiles.
     packs: Object.fromEntries(
-      Object.entries(config.packs).map(([n, p]) => {
+      Object.entries(packs).map(([n, p]) => {
         const { envFiles: _ef, allowEnvFiles, forwardEnvFiles: _ff, partialEnvFiles: _pf, ...rest } = p;
         const f = forwarded[n];
         const passOn = f?.paths.length ? { envFiles: f.paths, ...(f.partial ? { partialEnvFiles: true } : allowEnvFiles ? { allowEnvFiles } : {}) } : {};
         return [n, { ...rest, ...passOn, ...(p.accounts ? { accounts: p.accounts.filter((a) => kept.includes(a)) } : {}) }];
       }),
     ),
+    ...(config.defaultPack && !packs[config.defaultPack] ? { defaultPack: undefined } : {}),
     rystic: undefined,
     coordinator: undefined,
     relay: undefined,
@@ -655,14 +668,21 @@ export function flotillaMcpConfigScript(harness: string, coordinatorId?: string)
   }
 }
 
+/** Whether a git address is one flotilla will clone on a boat: `https://…` or `git@host:path`, with nothing a shell or git would read as more. */
+export function isSafeGitSource(source: string | undefined): source is string {
+  if (!source || source.startsWith("-")) return false;
+  if (/[\s'"`$\\;&|<>(){}]/.test(source)) return false;
+  return /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/\S+$/.test(source) || /^git@[A-Za-z0-9.-]+:[A-Za-z0-9._~\/-]+$/.test(source);
+}
+
 /** Puts flotilla on a boat from a git address, at the commit the launcher runs when the address has it. */
 export function installFlotilla(source: string, commit?: string): string {
-  const safeSource = source.replaceAll("'", "");
+  if (!isSafeGitSource(source)) throw new Error(`flotilla's git address ${JSON.stringify(source)} must be an https:// or git@host:path address`);
   const safeCommit = commit ? commit.replace(/[^0-9a-f]/g, "") : "";
   return [
     "set -e",
     "if ! command -v flotilla >/dev/null || [ ! -d ~/.flotilla/src/.git ]; then",
-    `  rm -rf ~/.flotilla/src && git clone --quiet '${safeSource}' ~/.flotilla/src`,
+    `  rm -rf ~/.flotilla/src && git clone --quiet -- ${shellQuote(source)} ~/.flotilla/src`,
     "  cd ~/.flotilla/src",
     ...(safeCommit ? [`  git checkout --quiet ${safeCommit} 2>/dev/null || (git fetch --quiet origin ${safeCommit} 2>/dev/null && git checkout --quiet FETCH_HEAD) || true`] : []),
     "  npm install --no-audit --no-fund --silent",
@@ -704,11 +724,14 @@ export const GIT_SETUP = [
 /** Clones each repository that is missing and fast-forwards each that is there, all at once. */
 export function reposScript(pack: Pack): string {
   const repos = pack.repos ?? [];
+  // gh would read a name that starts with "-" as one of its own options.
+  for (const r of repos) if (!/^[A-Za-z0-9_.][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(r)) throw new Error(`repository ${JSON.stringify(r)} must be owner/name`);
+  const dir = shellQuote(pack.dir ? pack.dir.replace(/^~?\/+|\/+$/g, "") || "." : ".");
   return [
-    `mkdir -p ~/${pack.dir ? pack.dir.replace(/^~?\/+|\/+$/g, "") : "."} && cd ~/${pack.dir ? pack.dir.replace(/^~?\/+|\/+$/g, "") : "."}`,
+    `mkdir -p ~/${dir} && cd ~/${dir}`,
     'sync() { name="${1##*/}"; if [ -d "$name/.git" ]; then git -C "$name" pull --quiet --ff-only || echo "note: $name is not on a branch that fast-forwards; left as it is"; else gh repo clone "$1" "$name" -- --quiet; fi; }',
     'fail=0; pids=""',
-    `for r in ${repos.map((r) => `'${r}'`).join(" ")}; do sync "$r" & pids="$pids $!"; done`,
+    `for r in ${repos.map(shellQuote).join(" ")}; do sync "$r" & pids="$pids $!"; done`,
     'for p in $pids; do wait "$p" || fail=1; done',
     "[ $fail = 0 ]",
   ].join("\n");
@@ -853,6 +876,7 @@ export class Fleet {
     const packName = opts.pack === undefined ? this.config.defaultPack : opts.pack === "none" || opts.pack === "" ? undefined : opts.pack;
     const pack = packName ? this.config.packs[packName] : undefined;
     if (packName && !pack) throw new Error(`no pack named ${packName}; known: ${Object.keys(this.config.packs).join(", ") || "none"}`);
+    if (pack?.repos?.length) reposScript(pack);
     const sims = normalizeSims([...(pack?.sims ?? []), ...(opts.sims ?? [])]);
     const rysticEnv: Record<string, string> = {};
     if (sims.length) {
@@ -870,11 +894,13 @@ export class Fleet {
     );
     // On a boat these say where it sits in the fleet; on a person's machine they are unset.
     const parent = this.env.FLOTILLA_BOAT || undefined;
-    const depth = Number(this.env.FLOTILLA_DEPTH ?? 0) + 1;
+    const fleet = await this.list();
+    // The launcher's own Boat label counts too, so an unset FLOTILLA_DEPTH does not make a boat look like a person.
+    const parentDepth = parent ? (fleet.find((b) => b.name === parent)?.depth ?? 0) : 0;
+    const depth = Math.max(Number(this.env.FLOTILLA_DEPTH ?? 0) || 0, parentDepth) + 1;
     const maxDepth = this.config.boat.maxDepth ?? MAX_DEPTH;
     if (depth > maxDepth) throw new Error(`boats ${maxDepth === 1 ? "may not launch boats" : `${maxDepth} launches from a person may not launch more`} (boat.maxDepth is ${maxDepth})`);
-    const fleet = await this.list();
-    if (fleet.some((b) => b.name === opts.name)) throw new Error(`a boat named ${opts.name} is already in the fleet`);
+    if (fleet.some((b) => b.name === opts.name) || this.admitted.has(opts.name)) throw new Error(`a boat named ${opts.name} is already in the fleet`);
     // A boat's boats work for the coordinator its launcher works for now, which may not be the one it started under.
     const isCoordBoat = opts.role === "coordinator";
     const coordinator = isCoordBoat
@@ -885,7 +911,9 @@ export class Fleet {
       throw new Error(`coordinator ${JSON.stringify(opts.coordinatorIdentity)} must be lower-case letters, digits and dashes, at most 40`);
     }
     const maxBoats = this.config.boat.maxBoats ?? MAX_BOATS;
-    if (fleet.length >= maxBoats) throw new Error(`the fleet already holds ${fleet.length} boats, the most it may (boat.maxBoats is ${maxBoats}); stop one first`);
+    // Launches this Fleet admitted that Boat does not list yet count as boats.
+    const held = fleet.length + [...this.admitted].filter((n) => !fleet.some((b) => b.name === n)).length;
+    if (held >= maxBoats) throw new Error(`the fleet already holds ${held} boats, the most it may (boat.maxBoats is ${maxBoats}); stop one first`);
     // Validate that every requested account's credentials can be resolved and the network policy is well-formed.
     const resolvedEnv = this.accountEnv(accounts);
     const simHosts = sims.length ? simulatorHosts(this.config.rystic) : [];
@@ -1010,12 +1038,15 @@ export class Fleet {
     childNetwork?: NetworkPolicy,
     launchMode?: "strict" | "permissive",
     forwarded: Record<string, ForwardedPack> = {},
+    scope?: { accounts: string[]; packs: string[] },
   ): Promise<LaunchKit> {
     const permissive = (launchMode ?? this.config.boat.launchMode) === "permissive";
     const proxiedEnvs: Record<string, { environment: string; profile?: string }> = {};
     const copiedAccounts: string[] = [];
     const vars: Record<string, string> = {};
     for (const [name, account] of Object.entries(this.config.accounts)) {
+      // A worker boat launches with what it was given, not with every account the person has.
+      if (scope && !scope.accounts.includes(name)) continue;
       if (account.vendor === "rystic" && !isRysticEnabled(this.config)) continue;
       if (account.boatEnvironment) {
         proxiedEnvs[name] = { environment: account.boatEnvironment, profile: account.boatProfile };
@@ -1057,15 +1088,79 @@ export class Fleet {
     return {
       boatKey,
       keyId,
-      config: JSON.stringify(boatConfig(this.config, [...proxiedAccounts, ...copiedAccounts], proxiedEnvs, copiedAccounts, Boolean(keyId), forwarded), null, 2) + "\n",
+      config: JSON.stringify(boatConfig(this.config, [...proxiedAccounts, ...copiedAccounts], proxiedEnvs, copiedAccounts, Boolean(keyId), forwarded, scope?.packs), null, 2) + "\n",
       proxiedAccounts,
       copiedAccounts,
       vars,
     };
   }
 
+  /** Launches admitted and not yet finished, by name; held against maxBoats until they end. */
+  private admitted = new Set<string>();
+  /** The tail of the admission queue: one launch at a time is checked against the fleet. */
+  private admission: Promise<void> = Promise.resolve();
+
+  /** Checks a launch with no other launch of this Fleet between its check and its reservation. */
+  private async admit(opts: LaunchOptions): Promise<{ checked: Awaited<ReturnType<Fleet["check"]>>; reaped: string[] }> {
+    const before = this.admission;
+    let release!: () => void;
+    this.admission = new Promise<void>((r) => (release = r));
+    await before;
+    try {
+      const reaped = await this.enforceLimits().catch(() => [] as string[]);
+      const checked = await this.check(opts);
+      this.admitted.add(opts.name);
+      return { checked, reaped };
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * The limits as the person's machine sees them, from Boat's labels: a boat
+   * deeper than boat.maxDepth is stopped and its launcher's launch key
+   * revoked, and boats launched by boats past boat.maxBoats are stopped,
+   * newest first. A boat cannot edit this check, only the labels it reads.
+   * On a boat it does nothing. Returns what it did.
+   */
+  async enforceLimits(): Promise<string[]> {
+    if (this.env.FLOTILLA_BOAT) return [];
+    const maxDepth = this.config.boat.maxDepth ?? MAX_DEPTH;
+    const maxBoats = this.config.boat.maxBoats ?? MAX_BOATS;
+    const fleet = await this.list();
+    const done: string[] = [];
+    const tooDeep = fleet.filter((b) => b.role !== "coordinator" && (b.depth ?? 1) > maxDepth);
+    const launchers = new Set(tooDeep.map((b) => b.parent).filter((p): p is string => Boolean(p)));
+    for (const l of fleet.filter((b) => launchers.has(b.name) && b.launchKeyId)) {
+      await this.boat.revokeApiKey(l.launchKeyId!).catch(() => {});
+      done.push(`revoked ${l.name}'s launch key: it launched past boat.maxDepth (${maxDepth})`);
+    }
+    const left = fleet.filter((b) => !tooDeep.includes(b));
+    const excess = left.length - maxBoats;
+    const extra = excess > 0
+      ? left.filter((b) => b.parent).sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? ""))).slice(0, excess)
+      : [];
+    for (const b of [...tooDeep, ...extra]) {
+      await this.stop(b.name).catch(() => {});
+      const why = tooDeep.includes(b) ? `it is ${b.depth} launches deep, past boat.maxDepth (${maxDepth})` : `the fleet held more than boat.maxBoats (${maxBoats})`;
+      done.push(`stopped ${b.name}: ${why}`);
+      if (b.parent) this.hooks.onNotice?.(b.parent, `[flotilla] Stopped ${b.name}, which you launched: ${why}.`);
+    }
+    return done;
+  }
+
   async launch(opts: LaunchOptions): Promise<BoatInfo & { turn?: Turn; warnings?: string[] }> {
-    const { plan, packName, pack, sims, rysticEnv, accounts, parent, depth, coordinator, mayLaunch } = await this.check(opts);
+    const { checked, reaped } = await this.admit(opts);
+    try {
+      const info = await this.launchAdmitted(opts, checked);
+      return reaped.length ? { ...info, warnings: [...reaped, ...(info.warnings ?? [])] } : info;
+    } finally {
+      this.admitted.delete(opts.name);
+    }
+  }
+
+  private async launchAdmitted(opts: LaunchOptions, checked: Awaited<ReturnType<Fleet["check"]>>): Promise<BoatInfo & { turn?: Turn; warnings?: string[] }> {
+    const { plan, packName, pack, sims, rysticEnv, accounts, parent, depth, coordinator, mayLaunch } = checked;
     const harness = plan.harness;
     const ttlSeconds = opts.ttlSeconds ?? this.config.boat.ttlSeconds;
     const attached = (await this.hooks.onLaunch?.(opts.name)) ?? {};
@@ -1143,7 +1238,9 @@ export class Fleet {
       warnings.push(`${opts.name} cannot launch boats: Boat's AI proxy is off, so its boats would need your real model keys copied into it. Turn the proxy on in Setup to let boats launch boats.`);
     } else if (mayLaunch) {
       try {
-        kit = await this.launchKit(opts.name, ttlSeconds, childNetwork.mode !== "open" ? childNetwork : undefined, opts.launchMode, forward?.packs);
+        // A coordinator's boat acts for the person and launches any pack; a worker boat only its own pack, with its own accounts.
+        const scope = isCoordBoat ? undefined : { accounts, packs: packName ? [packName] : [] };
+        kit = await this.launchKit(opts.name, ttlSeconds, childNetwork.mode !== "open" ? childNetwork : undefined, opts.launchMode, forward?.packs, scope);
       } catch (e) {
         if (!(e instanceof BoatPermissionError)) throw e;
         warnings.push(`${opts.name} cannot launch boats, so it starts as a plain boat: your Boat key cannot set that up (${e.boatMessage}). A Boat account admin key lets boats launch boats.`);
@@ -1166,6 +1263,10 @@ export class Fleet {
       warnings.push(`${opts.name} uses open outbound networking so its ${kit.keyId ? "launch-scoped " : ""}Boat key can reach the Boat API; boats it launches still use the allow-list`);
     }
     const from = kit ? { ...ownSource(), ...(this.config.boat.source ? { source: this.config.boat.source } : {}) } : undefined;
+    if (from?.source && !isSafeGitSource(from.source)) {
+      warnings.push(`flotilla's git address ${JSON.stringify(from.source)} is not an https:// or git@host:path address, so it is not cloned on ${opts.name}`);
+      delete from.source;
+    }
     const bundle = isCoordBoat && kit && !this.config.boat.source ? bundleLocalFlotilla(undefined, { cliOnly: true }) : undefined;
     const inlineBundle = bundle && bundle.content.length <= 200_000 ? bundle : undefined;
     const github = "GH_TOKEN" in directEnv;
@@ -1316,7 +1417,13 @@ export class Fleet {
         await step("registering flotilla MCP tools", flotillaMcpConfigScript(harness, opts.coordinatorIdentity), 60);
       }
       if (harness === "antigravity") {
-        const r = await this.boat.exec(created.id, INSTALL_AGY, 300);
+        const allowInstall = this.env[AGY_INSTALL_OPT_IN] === "1";
+        const r = await this.boat.exec(created.id, allowInstall ? INSTALL_AGY : AGY_PRESENT, allowInstall ? 300 : 30);
+        if (r.exitCode !== 0 && !allowInstall) {
+          throw new Error(
+            `boat ${opts.name}: the Antigravity CLI (agy) is not on the boat. Flotilla installs it only with ${AGY_INSTALL_OPT_IN}=1 set, because that runs Google's install script from antigravity.google unpinned (no version or checksum); set it to accept that, or use a pack image that already has agy`,
+          );
+        }
         if (r.exitCode !== 0) {
           const detail = [r.stderr, r.stdout].map((s) => s.trim()).filter(Boolean).join("\n").slice(-500);
           throw new Error(`boat ${opts.name}: installing the Antigravity CLI failed (exit ${r.exitCode})${detail ? `: ${detail}` : ""}`);
@@ -1343,9 +1450,12 @@ export class Fleet {
    * Returns the exit code and the end of its output.
    */
   async runScript(id: string, script: string, maxSeconds: number): Promise<{ exitCode: number; tail: string }> {
+    let eof: string;
+    do eof = `FLOTILLA_STEP_EOF_${randomBytes(12).toString("hex")}`;
+    while (script.includes(eof));
     const start = [
       "mkdir -p ~/.flotilla && rm -f ~/.flotilla/step.exit",
-      `cat > ~/.flotilla/step.sh <<'FLOTILLA_STEP_EOF'\n${script}\nFLOTILLA_STEP_EOF`,
+      `cat > ~/.flotilla/step.sh <<'${eof}'\n${script}\n${eof}`,
       "nohup bash -lc 'bash ~/.flotilla/step.sh > ~/.flotilla/step.log 2>&1; echo $? > ~/.flotilla/step.exit' >/dev/null 2>&1 &",
     ].join("\n");
     const started = await this.boat.exec(id, start, 60);

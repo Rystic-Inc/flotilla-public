@@ -104,9 +104,9 @@ function fakeBoat() {
   return { calls, boxes, snapshots, fetchImpl, setSteerStatus: (s: number) => (steerStatus = s), setEvents: (e: unknown[]) => (events = e), setTurnRunning: (v: boolean) => (turnRunning = v), setFailTurn: (v: boolean) => (failTurn = v), setScriptExit: (v: string) => (scriptExit = v) };
 }
 
-function fleet(fake = fakeBoat()) {
+function fleet(fake = fakeBoat(), extraEnv: Record<string, string> = {}) {
   const config = defaultConfig("me-");
-  const env = { ANTHROPIC_API_KEY: "sk-ant", OPENAI_API_KEY: "sk-oai" };
+  const env = { ANTHROPIC_API_KEY: "sk-ant", OPENAI_API_KEY: "sk-oai", ...extraEnv };
   return { fake, fleet: new Fleet(config, new BoatClient({ apiKey: "k", fetch: fake.fetchImpl }), env, async () => CATALOG) };
 }
 
@@ -314,7 +314,7 @@ test("a rewritten prompt stays when no steer is listed for it, or when its turn 
 });
 
 test("an Antigravity boat gets the CLI installed before its first prompt, and other harnesses do not", async () => {
-  const { fake, fleet: f } = fleet();
+  const { fake, fleet: f } = fleet(undefined, { FLOTILLA_ALLOW_AGY_INSTALL: "1" });
   await f.launch({ name: "n", agent: "neon-signin", task: "go" });
   const paths = fake.calls.filter((c) => c.method === "POST").map((c) => c.path.replace(/^\/sandboxes\/[^/]+/, ""));
   assert.deepEqual(paths, ["/sandboxes", "/commands", "/prompt"]);
@@ -338,7 +338,7 @@ test("a failed Antigravity CLI install reports its output and deletes the sandbo
     }
     return inner(url, init);
   }) as typeof fetch;
-  const { fleet: f } = fleet(fake);
+  const { fleet: f } = fleet(fake, { FLOTILLA_ALLOW_AGY_INSTALL: "1" });
   const stopped: string[] = [];
   f.hooks = { onStop: async (name) => { stopped.push(name); } };
   await assert.rejects(
@@ -590,4 +590,22 @@ test("waiting on a turn rides out Boat failing to answer, and still ends on an a
   failing = 1;
   status = 404;
   await assert.rejects(f.wait("alpha", "p1", 60_000), /HTTP 404/);
+});
+
+test("without the opt-in, an Antigravity boat only checks for agy and never runs the unpinned remote installer", async () => {
+  const fake = fakeBoat();
+  const inner = fake.fetchImpl;
+  fake.fetchImpl = (async (url: string | URL, init: RequestInit = {}) => {
+    const path = new URL(String(url)).pathname.replace("/api/v1", "");
+    if (path.endsWith("/commands")) {
+      fake.calls.push({ method: init.method ?? "GET", path, body: init.body ? JSON.parse(String(init.body)) : undefined });
+      return new Response(JSON.stringify({ exitCode: 1, stdout: "", stderr: "" }), { status: 200 });
+    }
+    return inner(url, init);
+  }) as typeof fetch;
+  const { fleet: f } = fleet(fake);
+  await assert.rejects(f.launch({ name: "no-agy", agent: "neon-signin" }), /agy\) is not on the boat.*FLOTILLA_ALLOW_AGY_INSTALL=1/);
+  const commands = fake.calls.filter((c) => c.path.endsWith("/commands")).map((c) => c.body.command);
+  assert.deepEqual(commands, ["command -v agy >/dev/null"]);
+  assert.equal(commands.some((c) => c.includes("curl")), false);
 });
