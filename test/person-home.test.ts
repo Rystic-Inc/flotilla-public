@@ -318,7 +318,7 @@ test("the /tree page shows who started each coordinator under its box and each b
   const svg = ids.tree.children[0];
   const nodes = svg.children[1].children;
   assert.deepEqual(nodes.filter((n) => n.tag === "text").map((n) => n.text).at(-1), "Started by");
-  assert.equal(svg.attrs.viewBox.split(" ")[2], "906");
+  assert.equal(svg.attrs.viewBox.split(" ")[2], "1690");
   // Under each coordinator's box: who started it.
   const captions = nodes.filter((g) => g.tag === "g").flatMap((g) => g.children.filter((c) => c.attrs.class === "by").map((c) => [g.children.find((x) => x.tag === "text")!.text, c.text]));
   assert.deepEqual(captions, [["Jetty", "by zach@example.com"], ["Quay", "by unknown"]]);

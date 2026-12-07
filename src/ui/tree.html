@@ -25,7 +25,7 @@ body {
   padding-left: max(16px, env(safe-area-inset-left, 0px));
   padding-right: max(16px, env(safe-area-inset-right, 0px));
 }
-main { max-width: 900px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
+main { max-width: 1540px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
 h1 { font-size: 44px; font-weight: 800; line-height: 1.05; letter-spacing: -0.01em; margin: 0; text-wrap: balance; overflow-wrap: anywhere; }
 p { margin: 0; max-width: 65ch; }
 h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--ink); }
@@ -48,7 +48,7 @@ details.keybox .legend { margin-top: 10px; }
 .key.person { background: var(--ink); }
 .key.none { border-style: dashed; }
 .tree { overflow-x: auto; }
-.tree svg { display: block; width: 100%; min-width: 860px; height: auto; }
+.tree svg { display: block; width: 100%; min-width: 1480px; height: auto; }
 .tree text { font-family: var(--mono); font-size: 10.5px; dominant-baseline: central; }
 .tree .col { font-family: var(--sans); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; fill: var(--soft); }
 .tree .edge { stroke: var(--ink); stroke-width: 1; fill: none; }
@@ -123,7 +123,7 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
 (function () {
   var NS = "http://www.w3.org/2000/svg";
   // The last column, who started a row's boats, is drawn only when some row has boats.
-  var X = [8, 86, 228, 338, 414, 544, 690, 806], W = [60, 124, 92, 58, 112, 128, 104, 96], VW = 802, VW_BY = 906;
+  var X = [8, 146, 412, 614, 748, 990, 1264, 1490], W = [120, 248, 184, 116, 224, 256, 208, 192], VW = 1480, VW_BY = 1690;
   var COLS = ["Person", "Goal", "Agent", "State", "Branch", "Ticket or run", "Pull request"], BY_COL = "Started by";
   var STATES = [["done", "Done", "agent"], ["now", "Now", "run"], ["you", "On you", "wait"], ["left", "Left", "future"]];
   var rowH = 22, boxH = 16, gap = 14, ownerGap = 18, top = 30;
