@@ -11,7 +11,7 @@ Thanks for your interest in contributing to Flotilla!
 
 ```bash
 git clone https://github.com/Rystic-Inc/flotilla-public.git
-cd flotilla
+cd flotilla-public
 npm ci
 npm run typecheck
 npm test
