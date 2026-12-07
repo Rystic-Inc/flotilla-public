@@ -6,8 +6,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { after, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { CATALOG_URL } from "../src/catalog.ts";
 import { defaultConfig, saveConfig, type CloudConfig, type Config } from "../src/config.ts";
 import { boatConfig } from "../src/fleet.ts";
 import { configuredHomeBoat, localStartRefusal } from "../src/remote.ts";
@@ -74,6 +75,33 @@ interface Run {
   stderr: string;
 }
 
+/**
+ * Loaded into every CLI run: Boat's model list is answered with the test fixture instead of the
+ * network, so a run reads the same on a machine that can reach boat.dev (CI) as on one that cannot.
+ */
+const OFFLINE_CATALOG = (() => {
+  const dir = mkdtempSync(join(tmpdir(), "flotilla-offline-catalog-"));
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "offline-catalog.mjs");
+  const fixture = fileURLToPath(new URL("./fixtures/provider-models.json", import.meta.url));
+  writeFileSync(
+    file,
+    `import { readFileSync } from "node:fs";
+const body = readFileSync(${JSON.stringify(fixture)}, "utf8");
+const real = globalThis.fetch;
+globalThis.fetch = (input, init) =>
+  String(input instanceof Request ? input.url : input) === ${JSON.stringify(CATALOG_URL)}
+    ? Promise.resolve(new Response(body, { status: 200, headers: { "content-type": "application/json" } }))
+    : real(input, init);
+`,
+  );
+  return pathToFileURL(file).href;
+})();
+
+function spawnCli(args: string[], env: Record<string, string>) {
+  return spawn(process.execPath, ["--import", OFFLINE_CATALOG, LAUNCHER, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+}
+
 /** A clean HOME and config for one CLI run; nothing from this machine's own setup leaks in. */
 function sandbox(config: Config): { dir: string; env: Record<string, string> } {
   const dir = mkdtempSync(join(tmpdir(), "flotilla-home-boat-guard-"));
@@ -94,7 +122,7 @@ function sandbox(config: Config): { dir: string; env: Record<string, string> } {
 /** Runs the CLI to its end. */
 function runCli(args: string[], env: Record<string, string>): Promise<Run> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [LAUNCHER, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawnCli(args, env);
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => {
@@ -113,7 +141,7 @@ function runCli(args: string[], env: Record<string, string>): Promise<Run> {
 /** Starts the page and resolves with its URL once it listens, then stops it; rejects if the CLI exits first. */
 function startPage(args: string[], env: Record<string, string>): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [LAUNCHER, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawnCli(args, env);
     let stderr = "";
     let listening = false;
     const timer = setTimeout(() => {
@@ -199,7 +227,7 @@ test("CLI: with a home boat, `flotilla launch` refuses without touching Boat; wi
       boat.calls.length = 0;
       const local = await runCli([...args], { ...env, ...LAUNCH_ENV });
       assert.equal(local.code, 0, local.stderr);
-      assert.match(local.stdout, new RegExp(`^${name} is ready: claude opus-5-5 on anthropic`));
+      assert.match(local.stdout, new RegExp(`^${name} is ready: claude opus-5-5 \\(xhigh\\) on anthropic\\n`));
       assert.ok(boat.calls.includes("POST /api/v1/sandboxes"), `launched through this machine's Boat: ${boat.calls.join(", ")}`);
     }
   } finally {
@@ -214,7 +242,7 @@ test("CLI: with no home boat, `flotilla launch` launches locally as before", asy
   try {
     const r = await runCli(launch("guard-test"), { ...env, ...LAUNCH_ENV });
     assert.equal(r.code, 0, r.stderr);
-    assert.match(r.stdout, /guard-test is ready: claude opus-5-5 on anthropic/);
+    assert.match(r.stdout, /^guard-test is ready: claude opus-5-5 \(xhigh\) on anthropic\n/);
     assert.doesNotMatch(r.stderr, /home boat/);
     assert.ok(boat.calls.includes("POST /api/v1/sandboxes"));
   } finally {
