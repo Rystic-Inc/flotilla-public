@@ -475,7 +475,10 @@ function drawPage(tree: Tree) {
   };
   const ids: Record<string, ReturnType<typeof el>> = {};
   const html = treeHtml(tree);
-  const script = /<script>([\s\S]*)<\/script>/.exec(html)![1];
+  // The page's one script element, cut out by its markers (the page is ours; nothing is filtered here).
+  const open = html.indexOf("<script>") + "<script>".length;
+  const script = html.slice(open, html.indexOf("</script>", open));
+  assert.match(script, /var BAKED = \{/, "the saved tree is in the script");
   const noop = () => 0;
   runInNewContext(script, {
     document: {
