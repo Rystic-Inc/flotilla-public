@@ -4,8 +4,10 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { BoatError, type NetworkPolicy, type Sandbox } from "./boat.ts";
-import { defaultStore, type SecretStore } from "./accounts.ts";
-import { saveConfig, type CloudConfig, type Config } from "./config.ts";
+import { ACCOUNT_NAME_RE, defaultStore, type SecretStore } from "./accounts.ts";
+import { quietly } from "./audit.ts";
+import { CREDENTIALS } from "./catalog.ts";
+import { saveConfig, type Account, type CloudConfig, type Config } from "./config.ts";
 import { loadEnv, resolveSecret } from "./env.ts";
 import {
   BOAT_PROXY_SENTINEL,
@@ -40,6 +42,7 @@ export const CLOUD_ENV_FILE = "~/.config/flotilla/cloud.env";
 export const CLOUD_SLACK_BOT_FILE = "~/.config/flotilla/secrets/slack.SLACK_BOT_TOKEN";
 export const CLOUD_SLACK_WEBHOOK_FILE = "~/.config/flotilla/secrets/slack.SLACK_WEBHOOK_URL";
 export const CLOUD_RYSTIC_TOKEN_FILE = "~/.config/flotilla/secrets/rystic.RYSTIC_TOKEN";
+export const CLOUD_SECRETS_DIR = "~/.config/flotilla/secrets";
 
 const LIVE_STATES = new Set(["ready", "idle", "running"]);
 const ARCHIVED_STATES = new Set(["archived", "stopped"]);
@@ -74,12 +77,133 @@ export interface CloudHomeConfigInput {
   coordinatorAccount?: string;
   slack?: { user?: string; channel?: string; hasBotToken?: boolean; hasWebhook?: boolean };
   rysticEnabled?: boolean;
+  /** Accounts whose secrets were written to the home boat's secret files (see `cloudSecretAccounts`). */
+  secretAccounts?: string[];
+}
+
+/** The home boat's 0600 file holding one variable of an account it carries. */
+export function cloudAccountSecretFile(account: string, variable: string): string {
+  return `${CLOUD_SECRETS_DIR}/${account}.${variable}`;
+}
+
+const MODEL_VARS = new Set(CREDENTIALS.filter((k) => k.billing !== "none").flatMap((k) => k.env));
+const VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * The accounts the home boat holds as real secrets in its secret files: every
+ * account in the config (the ones its packs and presets name come from here)
+ * that is not a model account. That is service accounts with billing "none"
+ * (GitHub, Linear, Sentry, …) and accounts of custom variables. Model keys are
+ * never copied (they go through Boat's AI proxy), and Rystic has its own file.
+ */
+export function cloudSecretAccounts(config: Pick<Config, "accounts">): string[] {
+  return Object.entries(config.accounts)
+    .filter(([name, a]) => {
+      const vars = Object.keys(a.env);
+      return (
+        ACCOUNT_NAME_RE.test(name) &&
+        !a.boatEnvironment &&
+        !a.boatProfile &&
+        a.vendor !== "rystic" &&
+        vars.length > 0 &&
+        vars.every((v) => VAR_NAME_RE.test(v) && v !== "RYSTIC_TOKEN" && !MODEL_VARS.has(v))
+      );
+    })
+    .map(([name]) => name);
+}
+
+/** A carried account as the home boat's config names it: each variable read from its secret file there. */
+function cloudSecretAccount(name: string, account: Account): Account {
+  const { claudeConfigDir: _c, ...rest } = account;
+  return { ...rest, env: Object.fromEntries(Object.keys(account.env).map((v) => [v, { fromFile: cloudAccountSecretFile(name, v) }])) };
+}
+
+/** Reads here the secrets of the accounts the home boat carries; one that cannot be read is left off, with a warning. */
+function cloudSecretFiles(fleet: Fleet, warnings: string[]): { accounts: string[]; files: { path: string; content: string }[] } {
+  const accounts: string[] = [];
+  const files: { path: string; content: string }[] = [];
+  for (const name of cloudSecretAccounts(fleet.config)) {
+    let env: Record<string, string>;
+    try {
+      env = fleet.accountEnv([name]);
+    } catch (e) {
+      warnings.push(`${(e as Error).message}, so account ${name} was not copied to the cloud home boat`);
+      continue;
+    }
+    accounts.push(name);
+    for (const [v, value] of Object.entries(env)) {
+      files.push({ path: cloudAccountSecretFile(name, v).replace(/^~\//, ""), content: value.trim() + "\n" });
+    }
+  }
+  return { accounts, files };
+}
+
+/**
+ * What a running home boat's config takes in when `cloud up` reuses it: the
+ * carried accounts, and for each pack and preset of the same name there, the
+ * carried accounts it names here.
+ */
+export function cloudAccountsPatch(config: Config, names: string[]): {
+  accounts: Record<string, Account>;
+  packs: Record<string, string[]>;
+  agents: Record<string, string[]>;
+} {
+  const carried = new Set(names);
+  const named = (o: Record<string, { accounts?: string[] }>) =>
+    Object.fromEntries(
+      Object.entries(o)
+        .map(([n, p]) => [n, (p.accounts ?? []).filter((a) => carried.has(a))] as const)
+        .filter(([, list]) => list.length > 0),
+    );
+  return {
+    accounts: Object.fromEntries(names.filter((n) => config.accounts[n]).map((n) => [n, cloudSecretAccount(n, config.accounts[n])])),
+    packs: named(config.packs),
+    agents: named(config.agents),
+  };
+}
+
+/** Shell commands that write the carried accounts' secret files on the home boat (0600, in its 0700 secrets directory). */
+export function cloudSecretFilesScript(files: { path: string; content: string }[]): string {
+  return [
+    "set -e",
+    "mkdir -p ~/.config/flotilla/secrets && chmod 700 ~/.config/flotilla/secrets",
+    ...files.map((f) => `printf '%s' '${Buffer.from(f.content, "utf8").toString("base64")}' | base64 -d > ~/${f.path} && chmod 600 ~/${f.path}`),
+  ].join("\n");
+}
+
+/** A command that merges `cloudAccountsPatch` into the home boat's config, keeping everything else in it as it is. */
+export function cloudMergeAccountsScript(patch: ReturnType<typeof cloudAccountsPatch>): string {
+  const b64 = Buffer.from(JSON.stringify(patch), "utf8").toString("base64");
+  const js = [
+    'const fs=require("fs"),f=process.env.HOME+"/.config/flotilla/config.json";',
+    "const c=JSON.parse(fs.readFileSync(f,\"utf8\")),p=JSON.parse(Buffer.from(process.argv[1],\"base64\").toString(\"utf8\"));",
+    "c.accounts={...c.accounts,...p.accounts};",
+    'for(const k of ["packs","agents"])for(const[n,l]of Object.entries(p[k])){const x=c[k]&&c[k][n];if(x)x.accounts=[...new Set([...(x.accounts||[]),...l])];}',
+    'fs.writeFileSync(f+".tmp",JSON.stringify(c,null,2)+"\\n",{mode:0o600});fs.renameSync(f+".tmp",f);',
+  ].join("");
+  return `node -e '${js}' '${b64}'`;
+}
+
+/** Brings a reused home boat's carried accounts up to date: their secret files, then its config. The service restart after this picks them up. */
+async function syncCloudAccounts(fleet: Fleet, sandboxId: string, warnings: string[]): Promise<void> {
+  const carried = cloudSecretFiles(fleet, warnings);
+  if (!carried.accounts.length) return;
+  try {
+    // The command holds the secrets, so it is left out of the audit log.
+    const wrote = await quietly(() => fleet.boat.exec(sandboxId, cloudSecretFilesScript(carried.files), 60));
+    if (wrote.exitCode !== 0) throw new Error(`writing the secret files failed: ${(wrote.stderr || wrote.stdout).trim().slice(-300)}`);
+    const merged = await fleet.boat.exec(sandboxId, cloudMergeAccountsScript(cloudAccountsPatch(fleet.config, carried.accounts)), 60);
+    if (merged.exitCode !== 0) throw new Error(`updating its config failed: ${(merged.stderr || merged.stdout).trim().slice(-300)}`);
+  } catch (e) {
+    warnings.push(`accounts ${carried.accounts.join(", ")} were not brought up to date on the cloud home boat: ${(e as Error).message}`);
+  }
 }
 
 /**
  * Builds the sanitized config placed on the cloud home boat:
  * - uses the home boat's launch-scoped Boat API key (in a 0600 file, never the user's admin key)
- * - keeps only Boat AI-proxied model accounts (no raw model keys, no envFiles, no local claudeConfigDir)
+ * - keeps Boat AI-proxied model accounts (no raw model keys, no envFiles, no local claudeConfigDir)
+ * - keeps `secretAccounts` (service accounts such as GitHub and Linear), each variable read from a 0600 file on the home boat
  * - runs the coordinator through Boat's AI credentials proxy (`coordinator.boatProxy = true`)
  * - carries optional Slack (via a 0600 file, never macOS keychain commands) and optional Rystic only when configured
  */
@@ -104,6 +228,9 @@ export function cloudHomeConfig(config: Config, input: CloudHomeConfigInput): Co
       ];
     }),
   );
+  for (const name of input.secretAccounts ?? []) {
+    if (config.accounts[name] && !accounts[name]) accounts[name] = cloudSecretAccount(name, config.accounts[name]);
+  }
 
   let rystic: Config["rystic"];
   if (input.rysticEnabled && isRysticEnabled(config)) {
@@ -434,6 +561,8 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
       );
     }
 
+    await syncCloudAccounts(fleet, sandbox.id, warnings);
+
     // Keep public URL synced and make sure the supervisor service is active.
     const syncCmd = [
       `grep -qs ${JSON.stringify(origin)} ~/.config/flotilla/cloud.env 2>/dev/null || printf 'export FLOTILLA_PORT=%s\\nexport FLOTILLA_PUBLIC_URL=%s\\nexport FLOTILLA_AUTH_TOKEN_FILE="$HOME/.config/flotilla/secrets/cloud.auth"\\nexport FLOTILLA_CLOUD_HOME=1\\n' ${port} '${origin.replaceAll("'", "'\\''")}' > ~/.config/flotilla/cloud.env`,
@@ -559,6 +688,10 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     }
   }
 
+  // Service accounts (GitHub, Linear, …) go in the home boat's secret files, so the boats it launches get them as boats launched here do.
+  const carried = cloudSecretFiles(fleet, warnings);
+  extraFiles.push(...carried.files);
+
   const relayState = opts.relayState !== undefined ? opts.relayState : loadRelayState() ?? null;
   if (relayState) {
     extraFiles.push({ path: ".config/flotilla/relay.json", content: JSON.stringify(relayState, null, 2) + "\n" });
@@ -570,6 +703,7 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     coordinatorAccount,
     slack: slackMeta,
     rysticEnabled,
+    secretAccounts: carried.accounts,
   });
 
   const bundle = opts.source ? undefined : bundleLocalFlotilla();
