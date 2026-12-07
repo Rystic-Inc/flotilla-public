@@ -612,6 +612,29 @@ export class BoatClient {
     return { exitCode: Number(d.exitCode ?? -1), stdout: String(d.stdout ?? ""), stderr: String(d.stderr ?? "") };
   }
 
+  /**
+   * Puts a file of any size on a boat. A create's inline `files` are capped at 256 KB in total, so a
+   * bigger file goes this way: Boat hands out an upload URL for the path
+   * (`POST /sandboxes/{id}/files/upload-url`) and the bytes are PUT there. The URL carries its own
+   * grant, so the Boat key is not sent with the bytes.
+   */
+  async uploadFile(id: string, path: string, content: string): Promise<void> {
+    const d = await this.call("POST", `/sandboxes/${id}/files/upload-url`, { path }, `get an upload URL for ${path} on boat ${id}`);
+    const url = typeof d.url === "string" ? d.url : typeof d.uploadUrl === "string" ? d.uploadUrl : "";
+    if (!url) throw new Error(`upload ${path} to boat ${id}: Boat's answer to files/upload-url has no url (keys: ${Object.keys(d).join(", ") || "none"})`);
+    let res: Response;
+    try {
+      res = await this.fetchImpl(new URL(url, this.apiUrl + "/").toString(), {
+        method: typeof d.method === "string" ? d.method : "PUT",
+        headers: d.headers && typeof d.headers === "object" ? d.headers : {},
+        body: new TextEncoder().encode(content),
+      });
+    } catch (e) {
+      throw new Error(`upload ${path} to boat ${id}: ${(e as Error).message}`);
+    }
+    if (!res.ok) throw new BoatError(res.status, await res.text().catch(() => ""), `upload ${path} to boat ${id}`);
+  }
+
   async desktopUrl(id: string): Promise<string> {
     const d = await this.call("POST", `/sandboxes/${id}/desktop`, {});
     return String(d.url ?? d.desktopUrl ?? "");

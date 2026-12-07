@@ -15,6 +15,7 @@ import {
   LAUNCH_KEY_ACTIONS,
   bundleLocalFlotilla,
   installFlotilla,
+  isSafeGitSource,
   ownSource,
   proxyableKinds,
   resolveNetworkPolicy,
@@ -335,12 +336,17 @@ export function cloudSystemdUnit(): string {
 export const CLOUD_BUNDLE_FILE = FLOTILLA_BUNDLE_FILE;
 export { bundleLocalFlotilla };
 
-/** Shell script that hardens permissions, writes `cloud.env`, installs flotilla, and enables the supervisor. */
+/**
+ * Shell script that hardens permissions, writes `cloud.env`, installs flotilla, and enables the supervisor.
+ * With `bundleBytes` (the size of the bundle uploaded to the boat) it waits for the bundle to be there
+ * at that size and stops with an error when it is not, instead of starting a service with no flotilla.
+ */
 export function cloudInstallSupervisorScript(opts: {
   port: number;
   publicOrigin: string;
   source?: string;
   commit?: string;
+  bundleBytes?: number;
 }): string {
   const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
   const envContent = [
@@ -349,7 +355,19 @@ export function cloudInstallSupervisorScript(opts: {
     'export FLOTILLA_AUTH_TOKEN_FILE="$HOME/.config/flotilla/secrets/cloud.auth"',
     "export FLOTILLA_CLOUD_HOME=1",
   ].join("\n");
+  const bytes = opts.bundleBytes !== undefined ? Math.floor(opts.bundleBytes) : undefined;
+  const awaitBundle =
+    bytes === undefined
+      ? []
+      : [
+          `bundle_size() { if [ -f ~/${CLOUD_BUNDLE_FILE} ]; then echo $(( $(wc -c < ~/${CLOUD_BUNDLE_FILE}) )); else echo none; fi; }`,
+          `for _ in $(seq 1 60); do [ "$(bundle_size)" = ${bytes} ] && break; sleep 1; done`,
+          `got=$(bundle_size)`,
+          `if [ "$got" != ${bytes} ]; then echo "the flotilla bundle uploaded to ~/${CLOUD_BUNDLE_FILE} did not arrive whole: expected ${bytes} bytes, found $got" >&2; exit 1; fi`,
+          `[ -r ~/${CLOUD_BUNDLE_FILE} ] || sudo chown "$(id -u):$(id -g)" ~/${CLOUD_BUNDLE_FILE}`,
+        ];
   const unpackBundle = [
+    ...awaitBundle,
     `if [ -f ~/${CLOUD_BUNDLE_FILE} ]; then`,
     "  rm -rf ~/.flotilla/src && mkdir -p ~/.flotilla/src",
     `  node -e 'const fs=require("fs"),p=require("path"),z=require("zlib");const d=JSON.parse(z.gunzipSync(Buffer.from(fs.readFileSync(process.env.HOME+"/${CLOUD_BUNDLE_FILE}","utf8"),"base64")).toString("utf8"));for(const[k,v]of Object.entries(d)){const f=p.join(process.env.HOME,".flotilla/src",k);fs.mkdirSync(p.dirname(f),{recursive:true});fs.writeFileSync(f,v,"utf8");}'`,
@@ -487,7 +505,7 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     throw new Error(`cloud home boat name ${JSON.stringify(name)} must be lower-case letters, digits and dashes, at most 40`);
   }
   const port = opts.port ?? config.cloud?.port ?? CLOUD_DEFAULT_PORT;
-  const type = opts.type ?? CLOUD_DEFAULT_TYPE;
+  const type = opts.type ?? config.boat.type ?? CLOUD_DEFAULT_TYPE;
   const store = opts.secrets ?? defaultStore();
   const save = opts.saveConfig ?? saveConfig;
   const fetchImpl = opts.fetch ?? fetch;
@@ -606,6 +624,13 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     };
   }
 
+  // Flotilla comes from a git address (--source, else the config's boat.source) when one is given;
+  // otherwise this checkout is bundled and uploaded. A bad address is refused before anything is made.
+  const gitSource = opts.source ?? config.boat.source;
+  if (gitSource && !isSafeGitSource(gitSource)) {
+    throw new Error(`flotilla's git address ${JSON.stringify(gitSource)} (${opts.source ? "--source" : "boat.source in the config"}) must be an https:// or git@host:path address`);
+  }
+
   // Fresh home boat creation: prepare Boat AI proxy environments and mint a launch-scoped Boat key.
   const workerNetwork = resolveNetworkPolicy(config, undefined, undefined, []);
   const workerEnvNetwork: NetworkPolicy | undefined = workerNetwork.mode !== "open" ? workerNetwork : undefined;
@@ -706,13 +731,13 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     secretAccounts: carried.accounts,
   });
 
-  const bundle = opts.source ? undefined : bundleLocalFlotilla();
+  // The bundle is bigger than the 256 KB Boat takes inline with a create, so it is uploaded once the boat is up.
+  const bundle = gitSource ? undefined : bundleLocalFlotilla();
   const files = [
     { path: ".config/flotilla/config.json", content: JSON.stringify(homeConfig, null, 2) + "\n" },
     { path: ".config/flotilla/secrets/boat.BOAT_API_KEY", content: scoped.secret + "\n" },
     { path: ".config/flotilla/secrets/cloud.auth", content: authToken + "\n" },
     { path: ".flotilla/cloud-run.sh", content: cloudRunScript() },
-    ...(bundle ? [bundle] : []),
     ...extraFiles,
   ];
 
@@ -763,16 +788,25 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     const { origin, hostToken } = splitHostedUrl(hosted.url);
 
     const detected = ownSource();
-    const source = opts.source ?? config.boat.source ?? detected.source;
+    const source = bundle ? undefined : gitSource ?? detected.source;
     const commit = opts.commit ?? detected.commit;
     if (!bundle && !source) {
       throw new Error("cannot install flotilla on the cloud home boat: no bundled source or git source URL found (set boat.source in your config or pass --source)");
     }
 
+    if (bundle) {
+      log(`Uploading Flotilla from this checkout (${Math.ceil(bundle.content.length / 1024)} KB) to the home boat...`);
+      try {
+        await fleet.boat.uploadFile(created.id, `/home/user/${bundle.path}`, bundle.content);
+      } catch (e) {
+        throw new Error(`could not upload Flotilla to the cloud home boat ${name}: ${(e as Error).message}. Pass --source <git url> (or set boat.source in the config) to clone it instead`);
+      }
+    }
+
     log("Installing Flotilla and enabling systemd supervisor on the home boat...");
     const install = await fleet.runScript(
       created.id,
-      cloudInstallSupervisorScript({ port, publicOrigin: origin, source, commit }),
+      cloudInstallSupervisorScript({ port, publicOrigin: origin, source, commit, ...(bundle ? { bundleBytes: bundle.content.length } : {}) }),
       600,
     );
     if (install.exitCode !== 0) {
