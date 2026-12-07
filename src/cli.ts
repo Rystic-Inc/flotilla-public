@@ -44,7 +44,7 @@ Work items (the plan, and each boat's branch and pull request after the boat is 
   flotilla work add "<title>" [--group <name>] [--goal <text>] [--note <text>] [--coordinator <id>]
   flotilla work set <id> [--state left|now|you|done] [--title <t>] [--group <g>] [--goal <g>] [--note <n>]
   flotilla work rm <id>
-  flotilla tree [--json | --html] [--remote]            the work tree: coordinator, goal, state, branch, item, pull request
+  flotilla tree [--json | --html] [--remote]            the work tree: goal, coordinator, state, branch, item, pull request
       flotilla tree --html > tree.html                 a copy of the /tree page that opens with no server
 
 Accounts and models

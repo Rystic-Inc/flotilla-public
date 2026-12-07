@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { forgetSecrets, rememberSecret } from "../src/redact.ts";
-import { buildTree, treeHtml, treeText, type Tree, type TreeBoat, type TreeItem } from "../src/tree.ts";
+import { runInNewContext } from "node:vm";
+import { buildTree, treeHtml, treeText, treeTops, type Tree, type TreeBoat, type TreeItem } from "../src/tree.ts";
 import { WorkStore, type WorkItem } from "../src/work.ts";
 
 let seq = 0;
@@ -279,7 +280,7 @@ test("an item whose pull requests all closed unmerged asks the person to redo or
   assert.deepEqual(tree.meta.needs, ["Redo or drop #41, #42: Slugify (closed without merging)"]);
   assert.match(it.t, /#42 closed, not merged/);
   const text = treeText(tree);
-  assert.ok(!/#4[12] merged/.test(text) && !/^ {2}Done$/m.test(text), "nothing reads as merged or finished");
+  assert.ok(!/#4[12] merged/.test(text) && !/^ *Done$/m.test(text), "nothing reads as merged or finished");
   assert.match(text, /Finished, merged: no pull requests/);
 });
 
@@ -294,7 +295,8 @@ test("a merged pull request of an item that goes on is listed under Done and amo
     ],
   });
   const text = treeText(tree);
-  const done = text.split(/^ {2}Now$|^ {2}On you$/m)[0];
+  const done = text.split(/^ *Now$|^ *On you$/m)[0];
+  assert.ok(done.length < text.length, "the outline has a Now or On you section after Done");
   // a merged pull request is finished work in its own right, on its own done row.
   assert.match(done, /✓ #53 merged\s+Word count\n/);
   assert.match(done, /✓ #52 merged\s+Slugify/);
@@ -370,4 +372,177 @@ test("the page serves /api/tree, /tree, and a stream that sends the tree on conn
     ac.abort();
     await ui.close();
   }
+});
+
+// Person → Goal → Agent (DISPLAY-RULES.md, Columns): three coordinators serve one goal, one serves another,
+// and one has none. Created in the order Ada, Grace, Lin, Mae, Ned.
+const fleetWithGoals = (over: { met?: Record<string, boolean>; items?: WorkItem[] } = {}) => {
+  const c = (id: string, name: string, createdAt: number, goal?: string) => ({
+    id,
+    name,
+    createdAt,
+    goal: goal ? { text: goal, setAt: 500 + createdAt, ...(over.met?.[id] ? { met: true, metAt: 900 + createdAt } : {}) } : null,
+  });
+  return buildTree({
+    coordinators: [c("c1", "Ada", 1, "Checkout live"), c("c2", "Grace", 2), c("c3", "Lin", 3, "checkout live"), c("c4", "Mae", 4, "Docs site live"), c("c5", "Ned", 5, "Checkout live")],
+    boats: [{ name: "cart-boat", state: "running", coordinator: "c5", item: "w-cart", glance: { working: true } }],
+    items: over.items ?? [
+      item({ title: "Webhook", group: "Payments", state: "done", pr: { url: "https://github.com/o/r/pull/9", repo: "o/r", number: 9, state: "merged" } }),
+      item({ title: "Refunds page", group: "Payments", state: "left" }),
+      item({ title: "Docs typo", coordinator: "c2", group: "Misc", state: "now" }),
+      item({ title: "Docs nav", coordinator: "c4", group: "Docs", state: "now" }),
+      { ...item({ title: "Cart API", coordinator: "c5", group: "Cart", state: "now" }), id: "w-cart" },
+    ],
+  });
+};
+
+test("agents that serve one goal sit together under it, and an agent with no goal stands alone", () => {
+  const tree = fleetWithGoals();
+  // Each goal's agents one after another, where its first agent stands; Grace, with no goal, keeps her place.
+  assert.deepEqual(tree.owners.map((o) => [o.label, o.order]), [["Ada", 0], ["Lin", 1], ["Ned", 2], ["Grace", 3], ["Mae", 4]]);
+  const [ada, lin, ned, grace, mae] = tree.owners;
+  // One goal, whatever its case: every agent of it carries the same box, in the first agent's words.
+  for (const o of [lin, ned]) assert.deepEqual(o.goals, ada.goals, o.label);
+  assert.equal(ada.goals[0].label, "Checkout live");
+  assert.equal(ada.goals[0].cls, "goal");
+  assert.match(ada.goals[0].title, /^Goal: Checkout live\nNot met yet\nServed by 3 coordinators: Ada, Lin, Ned\n/);
+  assert.deepEqual(grace.goals, [], "no goal: the agent hangs straight off the person");
+  assert.deepEqual(grace.branches.map((b) => b.goal), [""]);
+  assert.equal(mae.goals[0].label, "Docs site live");
+  assert.deepEqual(lin.branches, [], "an agent of the goal with no items yet is still on the tree");
+  // The goal's end step is drawn once for the goal, last: on its last agent, not once per agent.
+  assert.deepEqual(tree.owners.map((o) => o.branches.filter((b) => b.label === "Goal").length), [0, 0, 1, 0, 1]);
+  assert.match(ned.branches.at(-1)!.items[0].t, /Served by Ada, Lin, Ned/);
+  // Goals are counted once, however many agents serve them.
+  assert.equal(tree.meta.counts[0].n, "0/2");
+  assert.equal(tree.meta.h1, "Checkout live · Docs site live");
+  assert.deepEqual(
+    treeTops(tree).map((t) => [t.goal?.label ?? null, t.agents.map((a) => a.owner.label)]),
+    [["Checkout live", ["Ada", "Lin", "Ned"]], [null, ["Grace"]], ["Docs site live", ["Mae"]]],
+  );
+  // The outline reads the same way: the goal, its agents one step in, an agent with no goal at the left.
+  const text = treeText(tree);
+  assert.match(text, /\nGoal: Checkout live \(not met\)\n {2}Ada\n {4}Done\n {6}Payments +✓ #9 merged +Webhook\n {4}Left\n {6}Payments +not started +Refunds page\n {2}Lin\n {2}Ned\n {4}Now\n {6}Cart +running +Cart API\n {4}Left\n {6}Goal +not started +Checkout live\n\nGrace\n {2}Now\n {4}Misc +blocked: no boat +Docs typo\n\nGoal: Docs site live \(not met\)\n {2}Mae\n/);
+});
+
+test("a goal several agents serve is met only once every one of them has met it", () => {
+  const some = fleetWithGoals({ met: { c1: true, c3: true } });
+  assert.equal(some.owners[0].goals[0].cls, "goal");
+  assert.match(some.owners[0].goals[0].title, /Met by Ada [^;]+, Lin [^;]+; not yet by Ned/);
+  assert.equal(some.meta.counts[0].n, "0/2");
+  const all = fleetWithGoals({ met: { c1: true, c3: true, c5: true } });
+  for (const o of all.owners.slice(0, 3)) assert.equal(o.goals[0].cls, "goalmet", o.label);
+  assert.deepEqual(all.owners[2].branches.at(-1)!.items.map((i) => [i.s, i.r]), [["done", "✓ done"]]);
+  assert.equal(all.meta.counts[0].n, "1/2");
+});
+
+test("when one agent of a shared goal made the goal's end step, no other agent gets a stand-in", () => {
+  const tree = fleetWithGoals({ items: [item({ title: "Checkout live", group: "Goal", goal: "Checkout live", state: "left" }), item({ title: "Cart API", coordinator: "c5", group: "Cart", state: "now" })] });
+  const goalRows = tree.owners.flatMap((o) => o.branches.filter((b) => b.label === "Goal").map((b) => [o.label, b.items.length, Boolean(b.items[0].id)]));
+  assert.deepEqual(goalRows, [["Ada", 1, true], ["Mae", 1, false]]);
+});
+
+test("when every agent of a shared goal keeps its own end step, the goal shows one, done only when all are", () => {
+  const end = (coordinator: string, state: WorkItem["state"]) => ({ ...item({ title: "Checkout live", coordinator, group: "Goal", goal: "Checkout live", state }), id: `w-end-${coordinator}` });
+  const tree = fleetWithGoals({ met: { c1: true }, items: [end("c1", "done"), end("c3", "left"), end("c5", "left"), item({ title: "Cart API", coordinator: "c5", group: "Cart", state: "now" })] });
+  const goalRows = tree.owners.flatMap((o) => o.branches.filter((b) => b.label === "Goal").flatMap((b) => b.items.map((i) => [o.label, i.s, i.r])));
+  assert.deepEqual(goalRows, [["Ned", "left", "not started"], ["Mae", "left", "not started"]], "one end step for Checkout live, on its last agent");
+  const ned = tree.owners.find((o) => o.label === "Ned")!;
+  assert.match(ned.branches.at(-1)!.items[0].t, /One end step for the goal, which Ada, Lin, Ned serve; each keeps its own:\n {2}Ada: work item w-end-c1, done\n {2}Lin: work item w-end-c3, not started\n {2}Ned: work item w-end-c5, not started/);
+  assert.equal(treeText(tree).match(/ Checkout live$/gm)!.length, 1, "the outline names the end step once");
+  // Cart API and the fixture's cart-boat (on no item here); the end steps count as the goal, not as items.
+  assert.equal(tree.meta.counts.find((c) => c.label === "items done")!.n, "0/2");
+
+  const allMet = fleetWithGoals({ met: { c1: true, c3: true, c5: true }, items: [end("c1", "done"), end("c3", "done"), end("c5", "done")] });
+  const rows = allMet.owners.flatMap((o) => o.branches.filter((b) => b.label === "Goal").flatMap((b) => b.items.map((i) => [o.label, i.s])));
+  assert.deepEqual(rows, [["Ned", "done"], ["Mae", "left"]]);
+  assert.equal(allMet.owners[0].goals[0].cls, "goalmet");
+});
+
+/**
+ * Runs the page's own script on a saved copy of the tree, against just enough of a DOM, and reads back what it
+ * drew: each box (its column, label and style) and each edge (from where to where).
+ */
+function drawPage(tree: Tree) {
+  type El = { tag: string; attrs: Record<string, string>; children: El[]; text: string; hidden?: boolean; checked?: boolean };
+  const el = (tag: string): El & Record<string, unknown> => {
+    const e: any = { tag, attrs: {}, children: [], text: "" };
+    e.setAttribute = (k: string, v: unknown) => void (e.attrs[k] = String(v));
+    e.appendChild = (c: El) => void e.children.push(c);
+    e.addEventListener = () => {};
+    Object.defineProperty(e, "textContent", { get: () => e.text, set: (v: string) => void ((e.text = String(v)), (e.children = [])) });
+    return e;
+  };
+  const ids: Record<string, ReturnType<typeof el>> = {};
+  const html = treeHtml(tree);
+  // The page's one script element, cut out by its markers (the page is ours; nothing is filtered here).
+  const open = html.indexOf("<script>") + "<script>".length;
+  const script = html.slice(open, html.indexOf("</script>", open));
+  assert.match(script, /var BAKED = \{/, "the saved tree is in the script");
+  const noop = () => 0;
+  runInNewContext(script, {
+    document: {
+      getElementById: (id: string) => (ids[id] ??= el(id)),
+      createElement: el,
+      createElementNS: (_: string, tag: string) => el(tag),
+      createTextNode: (text: string) => Object.assign(el("#text"), { text }),
+      title: "",
+    },
+    localStorage: { getItem: () => null, setItem: noop },
+    history: { replaceState: noop },
+    location: { hash: "", pathname: "/tree", search: "" },
+    setInterval: noop,
+    setTimeout: noop,
+    clearTimeout: noop,
+  });
+  const svg = ids.tree.children[0];
+  assert.ok(svg, `the page drew a tree: ${ids.updated?.text}`);
+  const X = [...(/var X = \[([^\]]+)\]/.exec(script)![1].split(",").map(Number))];
+  const W = [...(/W = \[([^\]]+)\]/.exec(script)![1].split(",").map(Number))];
+  const [edgesG, nodesG] = svg.children;
+  const cols = nodesG.children.filter((n) => n.tag === "text").map((n) => n.text);
+  const boxes = nodesG.children
+    .filter((n) => n.tag === "g")
+    .map((g) => {
+      const r = g.children.find((c) => c.tag === "rect" && c.attrs.class !== "ring")!;
+      return { col: X.indexOf(Number(r.attrs.x)), y: Number(r.attrs.y) + Number(r.attrs.height) / 2, label: g.children.find((c) => c.tag === "text")!.text, cls: g.attrs.class };
+    });
+  const edges = edgesG.children.map((p) => {
+    const [x1, y1, , , y2, x2] = /^M(\S+) (\S+)H(\S+)V(\S+)H(\S+)$/.exec(p.attrs.d)!.slice(1).map(Number).reduce<number[]>((a, n, i) => (i === 2 ? [...a, n, n] : [...a, n]), []);
+    return { x1, y1, x2, y2 };
+  });
+  /** The box an edge into this one comes from. */
+  const parent = (b: (typeof boxes)[number]) => {
+    const e = edges.find((x) => x.x2 === X[b.col] && x.y2 === b.y);
+    return e && boxes.find((p) => X[p.col] + W[p.col] === e.x1 && p.y === e.y1);
+  };
+  return { cols, boxes, parent };
+}
+
+test("the page draws Person, Goal, Agent: one goal box per goal, and an agent with no goal off the person", () => {
+  const { cols, boxes, parent } = drawPage(fleetWithGoals());
+  assert.deepEqual(cols, ["Person", "Goal", "Agent", "State", "Branch", "Ticket or run", "Pull request"]);
+  const at = (col: number) => boxes.filter((b) => b.col === col);
+  assert.deepEqual(at(0).map((b) => b.label), ["You"]);
+  assert.deepEqual(at(1).map((b) => [b.label, b.cls]), [["Checkout live", "goal"], ["Docs site live", "goal"]], "one goal box per goal, none empty");
+  assert.deepEqual(at(2).map((b) => b.label), ["Ada", "Lin", "Ned", "Grace", "Mae"]);
+  // Each agent hangs off its goal box; Grace, with no goal, straight off the person.
+  assert.deepEqual(at(2).map((b) => [b.label, parent(b)?.label]), [["Ada", "Checkout live"], ["Lin", "Checkout live"], ["Ned", "Checkout live"], ["Grace", "You"], ["Mae", "Docs site live"]]);
+  for (const g of at(1)) assert.equal(parent(g)?.label, "You");
+  // States hang off agents, never off a goal or the person.
+  for (const s of at(3)) assert.equal(parent(s)?.col, 2, `${s.label} at ${s.y}`);
+  // The goal's end step once, under the goal's last agent.
+  const ends = at(5).filter((b) => b.label === "Checkout live");
+  assert.equal(ends.length, 1);
+  const endState = parent(parent(ends[0])!)!;
+  assert.deepEqual([endState.label, parent(endState)?.label], ["Left", "Ned"]);
+});
+
+test("the page reads a goal box met only when every agent under it says so", () => {
+  const tree = fleetWithGoals({ met: { c1: true, c3: true, c5: true } });
+  assert.equal(drawPage(tree).boxes.find((b) => b.label === "Checkout live" && b.col === 1)?.cls, "goalmet");
+  // Rows written by hand (the skill's shape) can disagree; the box then reads not met.
+  tree.owners[1].goals = [{ ...tree.owners[1].goals[0], cls: "goal" }];
+  const goals = drawPage(tree).boxes.filter((b) => b.col === 1);
+  assert.deepEqual(goals.map((b) => [b.label, b.cls]), [["Checkout live", "goal"], ["Docs site live", "goal"]]);
 });

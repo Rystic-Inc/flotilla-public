@@ -580,8 +580,9 @@ flotilla launch api --agent claude --item w1a2b3c --task "…"
 
 ### The work tree
 
-The tree draws the whole fleet in black and white: you, each coordinator, its goal, the
-states (Done, Now, On you, Left), the branches of its plan, each item and its pull request.
+The tree draws the whole fleet in black and white: you, each goal, the coordinators that
+serve it (one goal box for all of them; a coordinator with no goal hangs straight off you),
+the states (Done, Now, On you, Left), the branches of its plan, each item and its pull request.
 Running work has moving dashes, what waits on you is black with a ring, and a box that
 changed flashes. The rules for every box are in
 [`docs/work-tree/DISPLAY-RULES.md`](docs/work-tree/DISPLAY-RULES.md).
