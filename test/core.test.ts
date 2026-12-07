@@ -619,3 +619,34 @@ test("without the opt-in, an Antigravity boat only checks for agy and never runs
   assert.deepEqual(commands, ["command -v agy >/dev/null"]);
   assert.equal(commands.some((c) => c.includes("curl")), false);
 });
+
+test("a launch for a work item labels the boat with it, and a boat's own launches carry its item", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "alpha", agent: "claude", item: "wabc123" });
+  const create = fake.calls.filter((c) => c.method === "POST" && c.path === "/sandboxes").at(-1)!.body;
+  assert.equal(create.labels["flotilla.item"], "wabc123");
+  assert.equal(create.env.FLOTILLA_ITEM, "wabc123");
+  assert.equal((await f.find("alpha")).item, "wabc123");
+  await assert.rejects(f.launch({ name: "beta", agent: "claude", item: "not an id" }), /not an item id/);
+  // On the boat: its launches carry the item from FLOTILLA_ITEM without naming it.
+  const onBoat = new Fleet(defaultConfig("me-"), new BoatClient({ apiKey: "k", fetch: fake.fetchImpl }), { ANTHROPIC_API_KEY: "sk-ant", FLOTILLA_BOAT: "alpha", FLOTILLA_DEPTH: "1", FLOTILLA_ITEM: "wabc123" }, async () => CATALOG);
+  const checked = await onBoat.check({ name: "child", agent: "claude" });
+  assert.equal(checked.item, "wabc123");
+  assert.equal(checked.parent, "alpha");
+});
+
+test("fleet_launch names its item, or makes one named after the boat, and the item records the boat", async () => {
+  const { fleet: f } = fleet();
+  const tool = fleetTools.find((t) => t.name === "fleet_launch")!;
+  const [planned] = f.work.add([{ title: "API", coordinator: "c1" }], "c1");
+  const r = (await tool.run(f, { name: "api", agent: "claude", item: planned.id }, { coordinator: "c1" })) as any;
+  assert.equal(r.item, planned.id);
+  const item = f.work.get(planned.id)!;
+  assert.equal(item.state, "left", "it moves to now when Boat shows its first turn");
+  assert.deepEqual(item.boats, ["api"]);
+  const loose = (await tool.run(f, { name: "web", agent: "claude" }, { coordinator: "c1" })) as any;
+  const made = f.work.get(loose.item)!;
+  assert.deepEqual([made.title, made.coordinator, made.state, made.boats], ["web", "c1", "left", ["web"]]);
+  const [other] = f.work.add([{ title: "theirs", coordinator: "c2" }], "c2");
+  await assert.rejects(tool.run(f, { name: "x", agent: "claude", item: other.id }, { coordinator: "c1" }), /another coordinator's work item/);
+});

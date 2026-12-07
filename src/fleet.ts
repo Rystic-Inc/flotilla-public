@@ -12,6 +12,7 @@ import type { Account, Config, Pack } from "./config.ts";
 import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
 import { normalizeRepo } from "./packs.ts";
 import { openAuditLog, quietly } from "./audit.ts";
+import { WorkStore, isItemId } from "./work.ts";
 import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
 import {
   FLOTILLA_SIMS_LABEL,
@@ -46,6 +47,7 @@ const L = {
   depth: "flotilla.depth",
   coordinator: "flotilla.coordinator",
   role: "flotilla.role",
+  item: "flotilla.item",
   network: "flotilla.network",
   keyId: "flotilla.keyId",
   sims: SIM_LABEL,
@@ -157,6 +159,8 @@ export interface BoatInfo {
   coordinator?: string;
   /** Role of the sandbox when it is not a regular worker boat (e.g. `"coordinator"` for a cloud coordinator). */
   role?: string;
+  /** The work item (src/work.ts) the boat is a run on; a boat a boat launched carries its launcher's. */
+  item?: string;
   /** Outbound network mode the boat was launched with or updated to (`allow`, `open`, or `deny`). */
   network?: "allow" | "open" | "deny";
   /** Boat API key id minted for a `canLaunch` boat, revoked when the boat stops. */
@@ -181,6 +185,8 @@ export interface LaunchOptions {
   sims?: string[];
   /** The coordinator the boat works for; a boat launched by a boat works for its launcher's. */
   coordinator?: string;
+  /** The work item the boat is a run on; a boat launched by a boat carries its launcher's. */
+  item?: string;
   type?: string;
   ttlSeconds?: number;
   /** A first prompt, sent as soon as the boat is ready. */
@@ -311,6 +317,7 @@ export function toInfo(s: Sandbox): BoatInfo {
     depth: l[L.depth] ? Number(l[L.depth]) : undefined,
     coordinator: l[L.coordinator] || undefined,
     ...(l[L.role] ? { role: l[L.role] } : {}),
+    ...(l[L.item] ? { item: l[L.item] } : {}),
     network: net === "allow" || net === "open" || net === "deny" ? net : s.network?.mode === "allow" || s.network?.mode === "open" || s.network?.mode === "deny" ? s.network.mode : undefined,
     launchKeyId: l[L.keyId] || undefined,
     ...(sims ? { sims } : {}),
@@ -331,6 +338,7 @@ function labelsOf(info: Omit<BoatInfo, "id" | "state">): Record<string, string> 
   if (info.depth) out[L.depth] = String(info.depth);
   if (info.coordinator) out[L.coordinator] = info.coordinator;
   if (info.role) out[L.role] = info.role;
+  if (info.item) out[L.item] = info.item;
   if (info.network) out[L.network] = info.network;
   if (info.launchKeyId) out[L.keyId] = info.launchKeyId;
   if (info.sims?.length) out[L.sims] = info.sims.join(",");
@@ -799,12 +807,26 @@ export class Fleet {
   /** Boat's list of harnesses and models; a test gives its own. */
   readonly catalog: () => Promise<Catalog>;
   hooks: FleetHooks = {};
+  private workStore: WorkStore | undefined;
+
+  /** The work items on this machine (`~/.config/flotilla/work.json`, or `FLOTILLA_WORK`). */
+  get work(): WorkStore {
+    return (this.workStore ??= new WorkStore());
+  }
+  set work(store: WorkStore) {
+    this.workStore = store;
+  }
 
   constructor(config: Config, boat: BoatClient, env: Record<string, string>, catalog: () => Promise<Catalog> = () => loadCatalog()) {
     this.config = config;
     this.boat = boat;
     this.env = env;
     this.catalog = catalog;
+  }
+
+  /** True when this fleet runs on a boat (its launches are a boat's boats), not on a person's machine. */
+  get onBoat(): boolean {
+    return Boolean(this.env.FLOTILLA_BOAT);
   }
 
   /** Why an account cannot be used right now, or undefined when its secrets are at hand. */
@@ -912,6 +934,9 @@ export class Fleet {
       ? undefined
       : opts.coordinator || fleet.find((b) => b.name === parent)?.coordinator || this.env.FLOTILLA_COORDINATOR || undefined;
     if (coordinator && !NAME_RE.test(coordinator)) throw new Error(`coordinator ${JSON.stringify(coordinator)} must be lower-case letters, digits and dashes, at most 40`);
+    // A boat's boats are runs on the item its launcher is on, so a delegated pull request lands on that item.
+    const item = isCoordBoat ? undefined : opts.item || fleet.find((b) => b.name === parent)?.item || this.env.FLOTILLA_ITEM || undefined;
+    if (item && !isItemId(item)) throw new Error(`work item ${JSON.stringify(item)} is not an item id (like w1a2b3c)`);
     if (opts.coordinatorIdentity && !NAME_RE.test(opts.coordinatorIdentity)) {
       throw new Error(`coordinator ${JSON.stringify(opts.coordinatorIdentity)} must be lower-case letters, digits and dashes, at most 40`);
     }
@@ -926,9 +951,9 @@ export class Fleet {
     const networkPolicy = resolveNetworkPolicy(this.config, pack, opts, [...simHosts, ...harnessHosts, ...hostsOfAccounts(accounts, this.config)]);
     const coordEnv: Record<string, string> = isCoordBoat
       ? { FLOTILLA_DEPTH: "0", ...(opts.coordinatorIdentity ? { FLOTILLA_COORDINATOR: opts.coordinatorIdentity } : {}) }
-      : { FLOTILLA_BOAT: opts.name, FLOTILLA_DEPTH: String(depth) };
+      : { FLOTILLA_BOAT: opts.name, FLOTILLA_DEPTH: String(depth), ...(item ? { FLOTILLA_ITEM: item } : {}) };
     const env = { ...pack?.env, ...resolvedEnv, ...rysticEnv, ...opts.env, ...coordEnv };
-    return { plan, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, mayLaunch: Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth };
+    return { plan, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, item, mayLaunch: Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth };
   }
 
   /** Ensures Boat's account-wide AI credentials proxy is on (needs `account.admin`). */
@@ -1127,7 +1152,7 @@ export class Fleet {
   }
 
   private async launchAdmitted(opts: LaunchOptions, checked: Awaited<ReturnType<Fleet["check"]>>): Promise<BoatInfo & { turn?: Turn; warnings?: string[] }> {
-    const { plan, packName, pack, sims, rysticEnv, accounts, parent, depth, coordinator, mayLaunch } = checked;
+    const { plan, packName, pack, sims, rysticEnv, accounts, parent, depth, coordinator, item, mayLaunch } = checked;
     const harness = plan.harness;
     const ttlSeconds = opts.ttlSeconds ?? this.config.boat.ttlSeconds;
     const attached = (await this.hooks.onLaunch?.(opts.name)) ?? {};
@@ -1195,7 +1220,7 @@ export class Fleet {
       : undefined;
     const coordIdentityEnv: Record<string, string> = isCoordBoat
       ? { FLOTILLA_DEPTH: "0", ...(opts.coordinatorIdentity ? { FLOTILLA_COORDINATOR: opts.coordinatorIdentity } : {}) }
-      : { FLOTILLA_BOAT: opts.name, FLOTILLA_DEPTH: String(depth) };
+      : { FLOTILLA_BOAT: opts.name, FLOTILLA_DEPTH: String(depth), ...(item ? { FLOTILLA_ITEM: item } : {}) };
     const directEnv = { ...packEnv, ...this.accountEnv(directAccounts), ...rysticEnv, ...opts.env, ...coordIdentityEnv };
     // Launching boats takes a launch-scoped Boat key and proxied model keys. Without them the boat starts as a plain one: no real key is copied into a boat to pass on.
     let kit: LaunchKit | undefined;
@@ -1248,6 +1273,7 @@ export class Fleet {
       parent,
       depth,
       coordinator,
+      ...(item ? { item } : {}),
       ...(opts.role ? { role: opts.role } : {}),
       network: boatNetwork.mode === "allow" || boatNetwork.mode === "open" || boatNetwork.mode === "deny" ? boatNetwork.mode : undefined,
       launchKeyId: kit?.keyId || undefined,

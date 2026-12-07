@@ -49,7 +49,9 @@ export class UsageTracker {
     this.ledger = ledger;
     this.readLimits = readLimits;
     // Read one last time before a boat is deleted, so neither Boat's meter nor an unproxied boat's logs are lost.
+    const before = fleet.hooks.beforeStop;
     fleet.hooks.beforeStop = async (name) => {
+      await before?.(name);
       await this.readBeforeStop(name).catch(() => {});
     };
   }
