@@ -3,3 +3,4 @@ spikes/
 *.log
 .DS_Store
 reference/
+e2e-runs/

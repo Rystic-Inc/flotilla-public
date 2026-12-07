@@ -1,0 +1,10 @@
+{
+  "name": "flotilla-tree-sandbox",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "test:slugify": "node --test test/slugify.test.js",
+    "test:wordcount": "node --test test/wordcount.test.js"
+  }
+}

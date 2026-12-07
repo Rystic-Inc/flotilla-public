@@ -35,7 +35,8 @@
     "test": "node --test --import ./test/setup.ts \"test/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run typecheck && npm test",
-    "ui": "node src/ui/server.ts"
+    "ui": "node src/ui/server.ts",
+    "verify:e2e": "node e2e/verify.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.332",

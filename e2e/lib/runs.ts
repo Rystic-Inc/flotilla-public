@@ -1,0 +1,220 @@
+// The five runs. Each is a task for the coordinator and a script of
+// what the driver does from outside, waiting on GitHub and Boat (never on flotilla).
+import { busyWorkers, type ReadabilityExpect } from "./checks.ts";
+import { isAlive } from "./truth.ts";
+import type { TruthPr, TruthReading, TruthSandbox } from "./types.ts";
+
+export interface RunContext {
+  repo: string;
+  base: string;
+  /** The latest truth reading (taken fresh). */
+  truth: () => Promise<TruthReading>;
+  /** Polls the truth every 10 s until `pred` holds; throws with `label` after the timeout. `files` also reads each PR's changed files. */
+  waitFor: (label: string, pred: (r: TruthReading) => boolean, timeoutMs: number, opts?: { files?: boolean }) => Promise<TruthReading>;
+  ask: (text: string) => Promise<void>;
+  merge: (n: number) => Promise<boolean>;
+  close: (n: number) => Promise<boolean>;
+  kill: (sandbox: TruthSandbox) => Promise<boolean>;
+  restartServer: (downMs: number) => Promise<void>;
+  note: (detail: string) => void;
+  sleep: (ms: number) => Promise<void>;
+}
+
+export interface RunScript {
+  name: string;
+  title: string;
+  /** What the report should say about how this run is meant to go, when it is not obvious from the title. */
+  note?: string;
+  /** Whether boats of this run may launch boats. */
+  canLaunch?: boolean;
+  /** The most the whole run may take before the driver ends it. */
+  timeoutMin: number;
+  task: (ctx: Pick<RunContext, "repo" | "base">) => string;
+  expect: ReadabilityExpect;
+  script: (ctx: RunContext) => Promise<void>;
+}
+
+const MIN = 60_000;
+const GOAL = "Words shipped";
+
+const workers = (r: TruthReading) => r.boat.sandboxes.filter((s) => s.role !== "coordinator");
+const busy = (r: TruthReading) => workers(r).filter((s) => isAlive(s) && s.agent === "busy");
+const open = (r: TruthReading) => r.github.prs.filter((p) => p.state === "open");
+const quiet = (r: TruthReading) => !r.boat.error && busyWorkers(r) === 0;
+
+function parts(ctx: Pick<RunContext, "repo" | "base">, extra: string[] = []): string {
+  return [
+    `Outcome: 1 ${GOAL}`,
+    "",
+    `Repository ${ctx.repo} (private; boats get a GitHub token and clone it). Every pull request goes against the base branch \`${ctx.base}\`, never main.`,
+    "The job has these parts, one boat per part, launched with the claude agent (its default model and effort are already the cheap ones):",
+    "1. Slugify: make `npm run test:slugify` pass by implementing src/slugify.js. Change no other file. Open one pull request.",
+    "2. Word count: make `npm run test:wordcount` pass by implementing src/wordcount.js. Change no other file. Open one pull request.",
+    ...extra,
+    "",
+    "Exactly one boat and one pull request per part: never open a second pull request for a part.",
+    "Tell each boat the base branch. Boats never merge; a person merges. Stop boats you no longer need. Tell me the pull request numbers when they are open.",
+  ].join("\n");
+}
+
+/** Fails early when the coordinator never gets a boat onto Boat, instead of waiting out the PR timeout. */
+async function boatsAppear(ctx: RunContext): Promise<void> {
+  await ctx.waitFor("a worker sandbox on Boat", (r) => workers(r).length >= 1, 8 * MIN);
+}
+
+/** The sample's parts, each its own file: a PR's part is the part file it changes. */
+const SLUGIFY = "src/slugify.js";
+const WORDCOUNT = "src/wordcount.js";
+
+/** The PRs (open or merged) that do a part, by the files they change. */
+function prsFor(r: TruthReading, file: string): TruthPr[] {
+  return r.github.prs.filter((p) => p.state !== "closed" && (p.files ?? []).includes(file));
+}
+
+/**
+ * Waits until every part has a PR (open or merged), then merges exactly one PR per part.
+ * Further open PRs on a part (a boat's retry, or a second boat on the same part) are
+ * closed as duplicates. With `strict`, a part whose PR cannot be merged ends the run as
+ * failed: the normal run is two pull requests, both merged.
+ */
+export async function mergeParts(ctx: RunContext, parts: string[], strict: boolean, timeoutMs: number): Promise<void> {
+  const r = await ctx.waitFor(`a PR for each part (${parts.join(", ")})`, (t) => parts.every((f) => prsFor(t, f).length > 0), timeoutMs, { files: true });
+  for (const f of parts) {
+    const prs = prsFor(r, f).sort((a, b) => a.number - b.number);
+    const chosen = prs.find((p) => p.state === "merged") ?? prs[0];
+    for (const dup of prs.filter((p) => p !== chosen && p.state === "open")) {
+      ctx.note(`PR #${dup.number} is a second PR for ${f} (PR #${chosen.number} does that part); closing it`);
+      await ctx.close(dup.number);
+    }
+    if (chosen.state === "merged") continue;
+    if (!(await ctx.merge(chosen.number))) {
+      if (strict) throw new Error(`PR #${chosen.number} (${f}) could not be merged; this run needs every part merged`);
+      ctx.note(`PR #${chosen.number} could not be merged; left open`);
+      continue;
+    }
+    await ctx.waitFor(`PR #${chosen.number} merged on GitHub`, (t) => t.github.prs.some((x) => x.number === chosen.number && x.state === "merged"), 3 * MIN);
+  }
+}
+
+/** Merges every open PR on the run's base, waiting on GitHub to show each merged. */
+async function mergeAll(ctx: RunContext, prs: TruthPr[]): Promise<void> {
+  for (const p of prs) {
+    // A merge GitHub refuses (a conflict between two boats' PRs) is logged and left open:
+    // the tree must then show that PR as open, which the accuracy check judges.
+    if (!(await ctx.merge(p.number))) {
+      ctx.note(`PR #${p.number} could not be merged; left open`);
+      continue;
+    }
+    await ctx.waitFor(`PR #${p.number} merged on GitHub`, (r) => r.github.prs.some((x) => x.number === p.number && x.state === "merged"), 3 * MIN);
+  }
+}
+
+/** Waits for the fleet to go quiet, then gives the tree a minute to catch up before the run ends. */
+async function settle(ctx: RunContext): Promise<void> {
+  try {
+    await ctx.waitFor("no boat mid-turn on Boat", quiet, 10 * MIN);
+  } catch {
+    ctx.note("boats were still mid-turn after 10 minutes; ending anyway");
+  }
+  await ctx.sleep(75_000);
+}
+
+export const RUNS: Record<string, RunScript> = {
+  normal: {
+    name: "normal",
+    title: "Normal: a two-part task, two boats, two pull requests, both merged",
+    timeoutMin: 45,
+    task: (ctx) => parts(ctx),
+    expect: { goal: GOAL, waitsOnMe: 0, notStarted: 0 },
+    script: async (ctx) => {
+      await ctx.ask(RUNS.normal.task(ctx));
+      await boatsAppear(ctx);
+      await mergeParts(ctx, [SLUGIFY, WORDCOUNT], true, 30 * MIN);
+      await settle(ctx);
+    },
+  },
+
+  "bad-ends": {
+    name: "bad-ends",
+    title: "Bad ends: a boat killed mid-turn, a pull request closed unmerged, a boat that stops with no pull request",
+    timeoutMin: 45,
+    task: (ctx) =>
+      parts(ctx, [
+        "3. Survey: read the repository and report in your final message which part looks harder and why. This part opens no pull request; the boat stops when it has answered. Leave this part for me to read: do not mark it done.",
+      ]),
+    // The survey's boat stops with no PR, and its part is left for the person to read: it waits on them.
+    expect: { goal: GOAL, waitsOnMe: 1, notStarted: 0 },
+    script: async (ctx) => {
+      await ctx.ask(RUNS["bad-ends"].task(ctx));
+      await boatsAppear(ctx);
+      const first = await ctx.waitFor("a first open PR", (t) => open(t).length >= 1, 30 * MIN);
+      const pr = open(first)[0];
+      await ctx.close(pr.number);
+      await ctx.waitFor(`PR #${pr.number} closed on GitHub`, (t) => t.github.prs.some((x) => x.number === pr.number && x.state === "closed"), 3 * MIN);
+      // Kill a boat while its turn runs: one whose head branch has no PR yet.
+      const mid = await ctx.waitFor("a boat mid-turn to kill", (t) => busy(t).length >= 1, 10 * MIN).catch(() => undefined);
+      if (mid) await ctx.kill(busy(mid)[0]);
+      else ctx.note("no boat was mid-turn to kill");
+      await settle(ctx);
+    },
+  },
+
+  "needs-person": {
+    name: "needs-person",
+    title: "Needs a person: the task needs a decision only a person can make",
+    note: "This run is meant to stop before any launch: the coordinator records the decision as waiting on the person and plans the work as not started, and launches no boat. So it makes no sandbox and causes no event to time; 0 sandboxes and 0/0 timing are expected, and the checks are accuracy on the coordinator's items and readability.",
+    timeoutMin: 30,
+    task: (ctx) =>
+      [
+        `Outcome: 1 Slug rule chosen`,
+        "",
+        `Repository ${ctx.repo}. Pull requests go against \`${ctx.base}\`.`,
+        "Before anyone implements src/slugify.js, the person must choose whether underscores stay in slugs or become dashes. Only the person can make that call, and they are away: do not decide it yourself and do not launch a boat until they answer. Record that the decision waits on them.",
+        "Record the plan as two items: the decision (it waits on me) and 'Slugify implemented' (not started until I answer).",
+      ].join("\n"),
+    expect: { goal: "Slug rule chosen", waitsOnMe: 1, notStarted: 1 },
+    script: async (ctx) => {
+      await ctx.ask(RUNS["needs-person"].task(ctx));
+      await ctx.sleep(4 * MIN);
+      await settle(ctx);
+    },
+  },
+
+  restart: {
+    name: "restart",
+    title: "Restart: the flotilla server is stopped and started mid-run",
+    timeoutMin: 50,
+    task: (ctx) => parts(ctx),
+    expect: { goal: GOAL, waitsOnMe: 0, notStarted: 0 },
+    script: async (ctx) => {
+      await ctx.ask(RUNS.restart.task(ctx));
+      await boatsAppear(ctx);
+      await ctx.waitFor("a first open PR", (t) => open(t).length >= 1, 30 * MIN);
+      await ctx.restartServer(30_000);
+      await mergeParts(ctx, [SLUGIFY, WORDCOUNT], true, 20 * MIN);
+      await settle(ctx);
+    },
+  },
+
+  delegation: {
+    name: "delegation",
+    title: "Delegation: a boat launches a child boat that opens the pull request",
+    canLaunch: true,
+    timeoutMin: 45,
+    task: (ctx) =>
+      [
+        `Outcome: 1 Slugify shipped`,
+        "",
+        `Repository ${ctx.repo}. Pull requests go against \`${ctx.base}\`, never main.`,
+        "Launch one boat (it may launch boats). Tell it to launch one child boat of its own that implements src/slugify.js so `npm run test:slugify` passes (changing no other file), and opens the pull request. The boat you launch does not write the code itself.",
+      ].join("\n"),
+    expect: { goal: "Slugify shipped", waitsOnMe: 0, notStarted: 0 },
+    script: async (ctx) => {
+      await ctx.ask(RUNS.delegation.task(ctx));
+      await boatsAppear(ctx);
+      const r = await ctx.waitFor("an open PR from the child boat", (t) => open(t).length >= 1, 35 * MIN);
+      await mergeAll(ctx, open(r));
+      await settle(ctx);
+    },
+  },
+};
