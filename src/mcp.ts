@@ -7,10 +7,17 @@ import type { Fleet } from "./fleet.ts";
 import { asActor } from "./audit.ts";
 import { redact } from "./redact.ts";
 import { coordinatorText, fleetToolsFor, type FleetTool } from "./tools.ts";
+import { limitedTools, readTurnLimits, type TurnLimits } from "./turn-limits.ts";
 
-export async function serveMcp(fleet: Fleet, tools: FleetTool[] = fleetToolsFor(fleet.config), coordinator = process.env.FLOTILLA_COORDINATOR || undefined): Promise<void> {
+export async function serveMcp(
+  fleet: Fleet,
+  tools: FleetTool[] = fleetToolsFor(fleet.config),
+  coordinator = process.env.FLOTILLA_COORDINATOR || undefined,
+  limits: () => TurnLimits = () => readTurnLimits(),
+): Promise<void> {
   const server = new McpServer({ name: "flotilla", version: "0.1.0" });
-  for (const tool of tools) {
+  // On a cloud coordinator's boat the page writes each turn's limits ([relay] and [check-in] turns, the day's spend).
+  for (const tool of limitedTools(tools, limits)) {
     server.registerTool(tool.name, { description: tool.description, inputSchema: tool.shape }, async (args: unknown) => {
       try {
         return { content: [{ type: "text" as const, text: coordinatorText(await asActor(coordinator ? `coordinator:${coordinator}` : "mcp", () => tool.run(fleet, args ?? {}, { coordinator }))) }] };

@@ -450,8 +450,9 @@ test("scripted fresh-machine run: `node bin/flotilla.mjs --no-open` starts clean
   try {
     // Config was auto-created with no manual editing.
     assert.equal(existsSync(configPath), true);
-    // The page carries this launch's token; a caller without it is refused.
-    const token = /name="flotilla-token" content="([^"]+)"/.exec(await (await fetch(`${url}/`)).text())![1];
+    // The address flotilla printed carries this launch's token; the page does not, and a caller without it is refused.
+    const token = /flotilla ui: http:\/\/127\.0\.0\.1:\d+\/#token=([A-Za-z0-9_-]+)/.exec(stderr)![1];
+    assert.equal((await (await fetch(`${url}/`)).text()).includes(token), false);
     assert.equal((await fetch(`${url}/api/setup`)).status, 401);
     const setup0 = (await (await fetch(`${url}/api/setup`, { headers: { "x-flotilla": token } })).json()) as any;
     assert.equal(setup0.ready, false);

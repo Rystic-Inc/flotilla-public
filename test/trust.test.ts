@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { macKeychain, linuxKeyring, windowsStore, type RunSync } from "../src/accounts.ts";
-import { commandsIn, isTrustedCommand, resolveSecret, trustCommand, UntrustedCommandError } from "../src/env.ts";
+import { commandsIn, dpapiSecretsDir, isBuiltinCommand, isTrustedCommand, resolveSecret, trustCommand, UntrustedCommandError } from "../src/env.ts";
 import { trustCommandCommand } from "../src/setup.ts";
 
 /** Runs `fn` with a fresh, empty trust file of its own. */
@@ -56,8 +56,18 @@ test("the secret-store lookups flotilla writes itself run without an approval", 
   withTrustFile((path) => {
     const mac = macKeychain(ok).put("work", "OPENAI_API_KEY", "sk-x");
     const linux = linuxKeyring(ok).put("work", "OPENAI_API_KEY", "sk-x");
-    const win = windowsStore(mkdtempSync(join(tmpdir(), "flotilla-win-")), ok).put("work", "OPENAI_API_KEY", "sk-x");
-    for (const ref of [mac, linux, win]) {
+    const winHome = mkdtempSync(join(tmpdir(), "flotilla-win-"));
+    const configBefore = process.env.FLOTILLA_CONFIG;
+    process.env.FLOTILLA_CONFIG = join(winHome, "config.json");
+    const win = windowsStore(dpapiSecretsDir(), ok).put("work", "OPENAI_API_KEY", "sk-x");
+    try {
+      assert.ok("fromCommand" in win);
+      assert.equal(isTrustedCommand(win.fromCommand), true, win.fromCommand);
+    } finally {
+      if (configBefore === undefined) delete process.env.FLOTILLA_CONFIG;
+      else process.env.FLOTILLA_CONFIG = configBefore;
+    }
+    for (const ref of [mac, linux]) {
       assert.ok("fromCommand" in ref);
       assert.equal(isTrustedCommand(ref.fromCommand), true, ref.fromCommand);
     }
@@ -70,6 +80,39 @@ test("the secret-store lookups flotilla writes itself run without an approval", 
       false,
     );
   }));
+
+test("a DPAPI lookup is built in only for flotilla's own secrets directory and file names, in plain ASCII", () => {
+  const dir = dpapiSecretsDir();
+  const ps = (path: string) => `powershell -NoProfile -NonInteractive -Command "[Net.NetworkCredential]::new('', (ConvertTo-SecureString (Get-Content -Raw -LiteralPath '${path}').Trim())).Password"`;
+  assert.equal(isBuiltinCommand(ps(join(dir, "work.OPENAI_API_KEY.dpapi"))), true);
+  for (const path of [
+    // PowerShell ends a single-quoted string at curly quotes too.
+    `C:\\x\u2019 $(Start-Process calc) \u2019y`,
+    join(dir, `work.K\u2018 $(calc) \u2018.dpapi`),
+    join(dir, "work.K\u201b;calc;\u201b.dpapi"),
+    join(dir, "a`$(calc).K.dpapi"),
+    join(dir, "a.K.dpapi\n"),
+    join(dir, "x'' + $(calc) + ''.K.dpapi"),
+    join(dir, "..", "other.K.dpapi"),
+    join(dir, "work.K.txt"),
+    "C:\\Windows\\Temp\\work.K.dpapi",
+  ]) assert.equal(isBuiltinCommand(ps(path)), false, path);
+});
+
+test("the keychain and secret-tool lookups take no other characters", () => {
+  assert.equal(isBuiltinCommand("security find-generic-password -s flotilla:work:K -w"), true);
+  assert.equal(isBuiltinCommand("secret-tool lookup service flotilla account work variable K"), true);
+  for (const bad of [
+    "security find-generic-password -s flotilla:work:K$(id) -w",
+    "security find-generic-password -s flotilla:work:K`id` -w",
+    "security find-generic-password -s flotilla:work:K -w\nid",
+    "security find-generic-password -s flotilla:w\u00f6rk:K -w",
+    "security find-generic-password -s flotilla:work:K\u2019 -w",
+    "secret-tool lookup service flotilla account work variable K\nid",
+    "secret-tool lookup service flotilla account work$(id) variable K",
+    "secret-tool lookup service flotilla account work variable K\u00a0;id",
+  ]) assert.equal(isBuiltinCommand(bad), false, JSON.stringify(bad));
+});
 
 test("commandsIn finds every fromCommand in a config", () => {
   const config = { boat: { apiKey: { fromCommand: "a" } }, accounts: { x: { env: { K: { fromCommand: "b" }, L: { fromEnv: "L" } } } }, list: [{ fromCommand: "a" }] };

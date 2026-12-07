@@ -395,7 +395,8 @@ export function attachRelay(
         settled.delete(name);
         await cast.removeAgent(name);
       }
-      const fresh = boats.filter((b) => b.parent && isPollable(b) && !settled.has(b.name));
+      // A cloud coordinator's boats carry no parent (they count from the person) but name it as their launcher.
+      const fresh = boats.filter((b) => (b.parent || b.launcher) && b.role !== "coordinator" && isPollable(b) && !settled.has(b.name));
       if (!fresh.length) return [];
       const onRelay = new Set(await cast.agents());
       const put: string[] = [];
@@ -403,7 +404,7 @@ export function attachRelay(
         // Never take over a name that is already on the relay: the coordinator's, a boat's, or an agent outside the fleet.
         if (b.name === COORDINATOR || onRelay.has(b.name)) {
           settled.add(b.name);
-          log(`relay: ${b.name} (launched by ${b.parent}) was not put on the relay: an agent of that name is already on it`);
+          log(`relay: ${b.name} (launched by ${b.parent ?? b.launcher}) was not put on the relay: an agent of that name is already on it`);
           continue;
         }
         let token: string | undefined;
@@ -426,7 +427,7 @@ export function attachRelay(
         enrolled.add(b.name);
         settled.add(b.name);
         put.push(b.name);
-        log(`relay: put ${b.name} (launched by ${b.parent}) on the relay`);
+        log(`relay: put ${b.name} (launched by ${b.parent ?? b.launcher}) on the relay`);
       }
       return put;
     }).finally(() => (enrolling = undefined)));

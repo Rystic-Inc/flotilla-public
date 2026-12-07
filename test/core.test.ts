@@ -5,7 +5,8 @@ import { defaultConfig } from "../src/config.ts";
 import { parseEnvFile, resolveSecret } from "../src/env.ts";
 import { readFileSync } from "node:fs";
 import { parseCatalog } from "../src/catalog.ts";
-import { Fleet, INSTALL_AGY, houseRules, toInfo } from "../src/fleet.ts";
+import { Fleet, INSTALL_AGY, boatConfig, houseRules, toInfo } from "../src/fleet.ts";
+import { cloudHomeConfig } from "../src/cloud.ts";
 import { fleetTools } from "../src/tools.ts";
 
 const CATALOG = parseCatalog(JSON.parse(readFileSync(new URL("./fixtures/provider-models.json", import.meta.url), "utf8")));
@@ -325,6 +326,15 @@ test("an Antigravity boat gets the CLI installed before its first prompt, and ot
   assert.equal(fake.calls.find((c) => c.path.endsWith("/prompt"))!.body.provider, "antigravity");
   await f.launch({ name: "c", agent: "claude" });
   assert.equal(fake.calls.filter((c) => c.path.endsWith("/commands")).length, 1);
+});
+
+test("boat.allowAntigravityInstall in the config installs the Antigravity CLI, and reaches cloud home and launching boats", async () => {
+  const { fake, fleet: f } = fleet();
+  f.config.boat.allowAntigravityInstall = true;
+  await f.launch({ name: "n", agent: "neon-signin" });
+  assert.deepEqual(fake.calls.filter((c) => c.path.endsWith("/commands")).map((c) => c.body.command), [INSTALL_AGY]);
+  assert.equal(cloudHomeConfig(f.config, { proxiedEnvs: {} }).boat.allowAntigravityInstall, true);
+  assert.equal(boatConfig(f.config, []).boat.allowAntigravityInstall, true);
 });
 
 test("a failed Antigravity CLI install reports its output and deletes the sandbox instead of leaving it behind", async () => {

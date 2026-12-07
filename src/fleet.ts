@@ -10,6 +10,7 @@ import { gzipSync } from "node:zlib";
 import { CREDENTIALS, hostsOfAccounts, isServiceAccount, kindsOf, loadCatalog, planLaunch, type Catalog, type CredentialKind } from "./catalog.ts";
 import type { Account, Config, Pack } from "./config.ts";
 import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
+import { normalizeRepo } from "./packs.ts";
 import { openAuditLog, quietly } from "./audit.ts";
 import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
 import {
@@ -42,6 +43,7 @@ const L = {
   pack: "flotilla.pack",
   convo: "flotilla.convo",
   parent: "flotilla.parent",
+  launcher: "flotilla.launcher",
   depth: "flotilla.depth",
   coordinator: "flotilla.coordinator",
   role: "flotilla.role",
@@ -150,6 +152,8 @@ export interface BoatInfo {
   pack?: string;
   /** The boat that launched this one; unset for a boat launched from a person's machine. */
   parent?: string;
+  /** The cloud coordinator's boat that launched this one, when one did (it is not a parent: depth and limits count from the person). */
+  launcher?: string;
   /** How many launches it is from a person's machine: 1 for a boat they launched. */
   depth?: number;
   /** The coordinator whose work this is; unset for a boat launched by hand. */
@@ -278,7 +282,8 @@ export const INSTALL_AGY = [
 /**
  * INSTALL_AGY runs a remote script that is not pinned to a version or a
  * checksum (Google publishes neither for it), so Flotilla runs it only when
- * this variable is set to 1 on the launching machine. Without it, an
+ * this variable is set to 1 on the launching machine, or with boat.allowAntigravityInstall
+ * in the config (which reaches cloud home and coordinator boats). Without either, an
  * Antigravity boat must already have `agy`, e.g. from its pack's image.
  */
 export const AGY_INSTALL_OPT_IN = "FLOTILLA_ALLOW_AGY_INSTALL";
@@ -306,6 +311,7 @@ export function toInfo(s: Sandbox): BoatInfo {
     accounts: (l[L.accounts] ?? "").split(",").filter(Boolean),
     pack: l[L.pack] || undefined,
     parent: l[L.parent] || undefined,
+    launcher: l[L.launcher] || undefined,
     depth: l[L.depth] ? Number(l[L.depth]) : undefined,
     coordinator: l[L.coordinator] || undefined,
     ...(l[L.role] ? { role: l[L.role] } : {}),
@@ -326,6 +332,7 @@ function labelsOf(info: Omit<BoatInfo, "id" | "state">): Record<string, string> 
   if (info.accounts.length) out[L.accounts] = info.accounts.join(",");
   if (info.pack) out[L.pack] = info.pack;
   if (info.parent) out[L.parent] = info.parent;
+  if (info.launcher) out[L.launcher] = info.launcher;
   if (info.depth) out[L.depth] = String(info.depth);
   if (info.coordinator) out[L.coordinator] = info.coordinator;
   if (info.role) out[L.role] = info.role;
@@ -708,7 +715,16 @@ export function ownSource(): { source?: string; commit?: string } {
 
 /** Where a pack's repository goes on the boat, from the home directory. */
 export function repoPath(pack: Pack, repo: string): string {
-  return `${pack.dir ? `${pack.dir.replace(/^~?\/+|\/+$/g, "")}/` : ""}${repo.split("/").at(-1)}`;
+  return `${pack.dir ? `${pack.dir.replace(/^~?\/+|\/+$/g, "")}/` : ""}${packRepo(repo).split("/").at(-1)}`;
+}
+
+/** A pack repository as owner/name: a GitHub address (`https://github.com/org/api`, `github.com/org/api.git`) becomes `org/api`. */
+function packRepo(repo: string): string {
+  try {
+    return normalizeRepo(repo);
+  } catch {
+    return repo;
+  }
 }
 
 // Makes git on the boat use the GitHub token it was given and commit as that
@@ -723,7 +739,7 @@ export const GIT_SETUP = [
 
 /** Clones each repository that is missing and fast-forwards each that is there, all at once. */
 export function reposScript(pack: Pack): string {
-  const repos = pack.repos ?? [];
+  const repos = (pack.repos ?? []).map(packRepo);
   // gh would read a name that starts with "-" as one of its own options.
   for (const r of repos) if (!/^[A-Za-z0-9_.][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(r)) throw new Error(`repository ${JSON.stringify(r)} must be owner/name`);
   const dir = shellQuote(pack.dir ? pack.dir.replace(/^~?\/+|\/+$/g, "") || "." : ".");
@@ -894,6 +910,8 @@ export class Fleet {
     );
     // On a boat these say where it sits in the fleet; on a person's machine they are unset.
     const parent = this.env.FLOTILLA_BOAT || undefined;
+    // On a cloud coordinator's boat: its name, so the operator's bridge can put the boats it launches on the relay.
+    const launcher = parent ? undefined : this.env.FLOTILLA_COORDINATOR_BOAT || undefined;
     const fleet = await this.list();
     // The launcher's own Boat label counts too, so an unset FLOTILLA_DEPTH does not make a boat look like a person.
     const parentDepth = parent ? (fleet.find((b) => b.name === parent)?.depth ?? 0) : 0;
@@ -920,10 +938,10 @@ export class Fleet {
     const harnessHosts = HARNESS_NETWORK_ALLOW[plan.harness] ?? [];
     const networkPolicy = resolveNetworkPolicy(this.config, pack, opts, [...simHosts, ...harnessHosts, ...hostsOfAccounts(accounts, this.config)]);
     const coordEnv: Record<string, string> = isCoordBoat
-      ? { FLOTILLA_DEPTH: "0", ...(opts.coordinatorIdentity ? { FLOTILLA_COORDINATOR: opts.coordinatorIdentity } : {}) }
+      ? { FLOTILLA_DEPTH: "0", FLOTILLA_COORDINATOR_BOAT: opts.name, ...(opts.coordinatorIdentity ? { FLOTILLA_COORDINATOR: opts.coordinatorIdentity } : {}) }
       : { FLOTILLA_BOAT: opts.name, FLOTILLA_DEPTH: String(depth) };
     const env = { ...pack?.env, ...resolvedEnv, ...rysticEnv, ...opts.env, ...coordEnv };
-    return { plan, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, mayLaunch: Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth };
+    return { plan, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, launcher, depth, coordinator, mayLaunch: Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth };
   }
 
   /** Ensures Boat's account-wide AI credentials proxy is on (needs `account.admin`). */
@@ -1160,7 +1178,7 @@ export class Fleet {
   }
 
   private async launchAdmitted(opts: LaunchOptions, checked: Awaited<ReturnType<Fleet["check"]>>): Promise<BoatInfo & { turn?: Turn; warnings?: string[] }> {
-    const { plan, packName, pack, sims, rysticEnv, accounts, parent, depth, coordinator, mayLaunch } = checked;
+    const { plan, packName, pack, sims, rysticEnv, accounts, parent, launcher, depth, coordinator, mayLaunch } = checked;
     const harness = plan.harness;
     const ttlSeconds = opts.ttlSeconds ?? this.config.boat.ttlSeconds;
     const attached = (await this.hooks.onLaunch?.(opts.name)) ?? {};
@@ -1227,7 +1245,7 @@ export class Fleet {
       ? Object.fromEntries(Object.entries(pack.env).filter(([k]) => !proxiedVars.has(k)))
       : undefined;
     const coordIdentityEnv: Record<string, string> = isCoordBoat
-      ? { FLOTILLA_DEPTH: "0", ...(opts.coordinatorIdentity ? { FLOTILLA_COORDINATOR: opts.coordinatorIdentity } : {}) }
+      ? { FLOTILLA_DEPTH: "0", FLOTILLA_COORDINATOR_BOAT: opts.name, ...(opts.coordinatorIdentity ? { FLOTILLA_COORDINATOR: opts.coordinatorIdentity } : {}) }
       : { FLOTILLA_BOAT: opts.name, FLOTILLA_DEPTH: String(depth) };
     const directEnv = { ...packEnv, ...this.accountEnv(directAccounts), ...rysticEnv, ...opts.env, ...coordIdentityEnv };
     // Launching boats takes a launch-scoped Boat key and proxied model keys. Without them the boat starts as a plain one: no real key is copied into a boat to pass on.
@@ -1281,6 +1299,7 @@ export class Fleet {
       pack: packName,
       ...(sims.length ? { sims } : {}),
       parent,
+      launcher,
       depth,
       coordinator,
       ...(opts.role ? { role: opts.role } : {}),
@@ -1417,11 +1436,11 @@ export class Fleet {
         await step("registering flotilla MCP tools", flotillaMcpConfigScript(harness, opts.coordinatorIdentity), 60);
       }
       if (harness === "antigravity") {
-        const allowInstall = this.env[AGY_INSTALL_OPT_IN] === "1";
+        const allowInstall = this.env[AGY_INSTALL_OPT_IN] === "1" || this.config.boat.allowAntigravityInstall === true;
         const r = await this.boat.exec(created.id, allowInstall ? INSTALL_AGY : AGY_PRESENT, allowInstall ? 300 : 30);
         if (r.exitCode !== 0 && !allowInstall) {
           throw new Error(
-            `boat ${opts.name}: the Antigravity CLI (agy) is not on the boat. Flotilla installs it only with ${AGY_INSTALL_OPT_IN}=1 set, because that runs Google's install script from antigravity.google unpinned (no version or checksum); set it to accept that, or use a pack image that already has agy`,
+            `boat ${opts.name}: the Antigravity CLI (agy) is not on the boat. Flotilla installs it only with ${AGY_INSTALL_OPT_IN}=1 set or boat.allowAntigravityInstall in the config, because that runs Google's install script from antigravity.google unpinned (no version or checksum); set it to accept that, or use a pack image that already has agy`,
           );
         }
         if (r.exitCode !== 0) {

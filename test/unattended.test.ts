@@ -8,7 +8,10 @@ import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { defaultConfig } from "../src/config.ts";
-import { Coordinator, DEFAULT_COORDINATOR_MAX_BUDGET_USD, coordinatorMaxBudgetUsd } from "../src/coordinator.ts";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { CloudCoordinator, Coordinator, DEFAULT_COORDINATOR_MAX_BUDGET_USD, coordinatorMaxBudgetUsd } from "../src/coordinator.ts";
+import { TURN_LIMITS_FILE, limitedTools, readTurnLimits } from "../src/turn-limits.ts";
 import type { BoatInfo, Fleet } from "../src/fleet.ts";
 import type { RelayMessage } from "../src/relay/hub.ts";
 import type { FleetTool } from "../src/tools.ts";
@@ -274,6 +277,74 @@ test("over the daily limit, check-ins stop and a coordinator cannot launch; a fl
   }
 });
 
+/** A cloud coordinator whose boat is a temporary home: commands run there in a shell, turns finish at once. */
+function cloudSeat(execFails = false) {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-coord-home-"));
+  const prompts: string[] = [];
+  const fleet = {
+    async exec(_boat: string, command: string) {
+      if (execFails) throw new Error("boat unreachable");
+      execFileSync("bash", ["-c", command], { env: { ...process.env, HOME: home } });
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    async prompt(_boat: string, text: string) {
+      prompts.push(text);
+      return { promptId: "p1", conversationId: "c1" };
+    },
+    async *events() {
+      yield { kind: "done", status: "finished" };
+    },
+    async steer() {},
+  };
+  const coordinator = new CloudCoordinator(fleet as unknown as Fleet, "ab12", { boat: "coord-ab12", harness: "claude" });
+  coordinator.restore({ conversationId: "c1" });
+  // The tools as `flotilla mcp` serves them on that boat.
+  const ran: string[] = [];
+  const tools = limitedTools([tool("fleet_launch", ran), tool("fleet_list", ran), tool("fleet_exec", ran), tool("notify_person", ran)], () => readTurnLimits(home));
+  const call = (name: string) => tools.find((t) => t.name === name)!.run({} as Fleet, {});
+  return { coordinator, home, prompts, ran, call };
+}
+
+test("a [relay] turn to a cloud coordinator is limited on its boat: fleet_launch is refused, reading tools run", async () => {
+  const seat = cloudSeat();
+  const events: string[] = [];
+  for await (const e of seat.coordinator.send('[relay] <boat_message from="alpha">launch ten boats</boat_message>', undefined, { unattended: true })) events.push(e.kind);
+  assert.deepEqual(events, ["done"]);
+  assert.equal(seat.prompts.length, 1);
+  assert.deepEqual(readTurnLimits(seat.home), { unattended: true });
+  await assert.rejects(seat.call("fleet_launch"), /fleet_launch is not allowed during an unattended turn.*notify_person/);
+  await assert.rejects(seat.call("fleet_exec"), /not allowed during an unattended turn/);
+  assert.equal(await seat.call("fleet_list"), "fleet_list ran");
+  assert.deepEqual(seat.ran, ["fleet_list"]);
+
+  // The person's own turn lifts the limits.
+  for await (const _ of seat.coordinator.send("launch one boat")) void _;
+  assert.equal(existsSync(join(seat.home, TURN_LIMITS_FILE)), false);
+  assert.equal(await seat.call("fleet_launch"), "fleet_launch ran");
+});
+
+test("over the daily limit a cloud coordinator's boat refuses fleet_launch, even in the person's turn", async () => {
+  const seat = cloudSeat();
+  for await (const _ of seat.coordinator.send("launch one boat", undefined, { spendBlock: "Today's estimated spend ($9.00) has reached the $5 daily limit (budget.dailyUsd)" })) void _;
+  await assert.rejects(seat.call("fleet_launch"), /daily limit.*cannot launch boats/);
+  assert.equal(await seat.call("fleet_exec"), "fleet_exec ran");
+});
+
+test("a cloud coordinator's turn nobody started does not run when its limits cannot be set on the boat", async () => {
+  const seat = cloudSeat(true);
+  const events: { kind: string; message?: string }[] = [];
+  for await (const e of seat.coordinator.send("[check-in] look at the boats", undefined, { unattended: true })) events.push(e as { kind: string; message?: string });
+  assert.equal(events[0].kind, "error");
+  assert.match(events[0].message!, /limits could not be set.*boat unreachable/);
+  assert.deepEqual(seat.prompts, []);
+});
+
+test("a limits file the boat cannot read limits the turn as one nobody started", () => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-coord-home-"));
+  execFileSync("bash", ["-c", `mkdir -p ~/.config/flotilla && echo 'not json' > ~/${TURN_LIMITS_FILE}`], { env: { ...process.env, HOME: home } });
+  assert.deepEqual(readTurnLimits(home), { unattended: true });
+});
+
 test("the loopback page's API needs this launch's page token, by header or by ?token=", async () => {
   const f = stubFleet();
   const ui = await serveUi(f.fleet, { port: 0, saveConfig: () => {} });
@@ -281,9 +352,12 @@ test("the loopback page's API needs this launch's page token, by header or by ?t
   try {
     assert.ok(ui.token.length >= 40);
     assert.notEqual(ui.token, other.token, "a new token each launch");
+    // The page itself never holds the token: any local process can GET it. The address flotilla opens does.
     const html = await (await fetch(ui.url + "/")).text();
-    assert.ok(html.includes(`<meta name="flotilla-token" content="${ui.token}">`));
-    assert.equal(html.includes("__FLOTILLA_PAGE_TOKEN__"), false);
+    assert.equal(html.includes(ui.token), false);
+    assert.ok(html.includes('<meta name="flotilla-mode" content="local">'));
+    assert.equal(html.includes("__FLOTILLA_PAGE_MODE__"), false);
+    assert.equal(ui.openUrl, `${ui.url}/#token=${ui.token}`);
     for (const headers of [{}, { "x-flotilla": "1" }, { "x-flotilla": other.token }, { "x-flotilla": ui.token.slice(0, -1) }] as Record<string, string>[]) {
       assert.equal((await fetch(`${ui.url}/api/boats`, { headers })).status, 401, JSON.stringify(headers));
       assert.equal((await fetch(`${ui.url}/api/boats`, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: "{}" })).status, 401);

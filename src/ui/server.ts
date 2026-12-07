@@ -456,8 +456,12 @@ function parseCookies(header: string | undefined): Map<string, string> {
   return out;
 }
 
-/** Where the page's script puts this launch's page token in the page it is served. */
-export const PAGE_TOKEN_PLACEHOLDER = "__FLOTILLA_PAGE_TOKEN__";
+/**
+ * Where the server writes the page's mode ("local" or "cloud") in the page it serves. The page token is never in the
+ * page: any process on this machine can GET it. The loopback page reads the token from the `#token=` of the address
+ * `flotilla up` opens and prints.
+ */
+export const PAGE_MODE_PLACEHOLDER = "__FLOTILLA_PAGE_MODE__";
 
 /**
  * True when a request carries this launch's page token: in the `x-flotilla`
@@ -659,7 +663,12 @@ const LIMITS_SWEEP_MS = 60_000;
 export async function serveUi(
   initialFleet: Fleet | undefined,
   opts: UiOptions,
-): Promise<{ url: string; /** This launch's page token: every API request to a loopback page carries it. */ token: string; checkIn(): Promise<void>; watch(): Promise<void>; close(): Promise<void> }> {
+): Promise<{
+  url: string;
+  /** The address to open: on the loopback page, `url` with this launch's page token after `#token=`. */
+  openUrl: string;
+  /** This launch's page token: every API request to a loopback page carries it. */
+  token: string; checkIn(): Promise<void>; watch(): Promise<void>; close(): Promise<void> }> {
   let fleet: Fleet | undefined = initialFleet;
   const config = fleet?.config ?? opts.config;
   if (!config) throw new Error("serveUi needs either a Fleet or opts.config");
@@ -780,6 +789,8 @@ export async function serveUi(
         coordinator.send(text, undefined, {
           // A turn nobody started may only read the fleet and reach the person.
           ...(o?.kind === "checkin" || o?.kind === "relay" ? { unattended: true } : {}),
+          // A cloud coordinator's launches happen on its boat, so it is told of the day's spend limit before the turn.
+          ...(info.cloud && spendBlock() ? { spendBlock: spendBlockText(spendBlock()!) } : {}),
           ...(o?.images?.length ? { images: o.images } : {}),
         }),
       Date.now,
@@ -1157,8 +1168,9 @@ export async function serveUi(
   const extraHosts = publicUrl ? [publicUrl.host] : [];
   const extraOrigins = publicUrl ? [publicUrl.origin] : [];
   const authToken = opts.authToken?.trim() || undefined;
-  // A new random token each launch, written into the page it serves. Without an auth token (the loopback page),
-  // every API request must carry it, so a caller needs more than a well-known header to drive the fleet.
+  // A new random token each launch, handed to the page in the address flotilla opens, never in the page itself.
+  // Without an auth token (the loopback page), every API request must carry it, so a caller needs more than a
+  // well-known header, or a GET of the page, to drive the fleet.
   const pageToken = randomBytes(32).toString("base64url");
   let boundPort = opts.port;
   // Whatever a request changes through Boat is recorded in the audit log as the page's.
@@ -1181,8 +1193,8 @@ export async function serveUi(
       if (req.method === "OPTIONS") return send(res, 403, { error: "cross-origin requests are not allowed" });
       if (!authToken) {
         if ((path.startsWith("/api/") || req.method !== "GET") && !hasPageToken(req, url, pageToken)) {
-          // 401 makes an open page reload, which picks up the token of a server that has restarted since.
-          return send(res, 401, { error: "missing or stale page token; reload the page" });
+          // 401 makes an open page forget its token and ask for the address a restarted server printed.
+          return send(res, 401, { error: "missing or stale page token; open the address flotilla printed" });
         }
       } else if (req.method === "POST" && req.headers["x-flotilla"] !== "1" && !hasPageToken(req, url, pageToken)) {
         return send(res, 403, { error: "missing x-flotilla header" });
@@ -1227,7 +1239,7 @@ export async function serveUi(
 
       if (req.method === "GET" && path === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
-        return void res.end(readFileSync(PAGE, "utf8").replace(PAGE_TOKEN_PLACEHOLDER, pageToken));
+        return void res.end(readFileSync(PAGE, "utf8").replace(PAGE_MODE_PLACEHOLDER, authToken ? "cloud" : "local"));
       }
       if (req.method === "GET" && path === "/api/setup") {
         const probe = url.searchParams.get("probe") === "1";
@@ -1856,10 +1868,12 @@ export async function serveUi(
   });
   const port = boundPort;
   const url = `http://${host}:${port}`;
-  process.stderr.write(`flotilla ui: ${url}${publicUrl ? ` (public: ${publicUrl.origin})` : ""}\n`);
+  const openUrl = authToken ? url : `${url}/#token=${pageToken}`;
+  process.stderr.write(`flotilla ui: ${openUrl}${publicUrl ? ` (public: ${publicUrl.origin})` : ""}\n`);
   if (notifier) notifier.footer = `Open the page: ${publicUrl?.origin ?? url}`;
   return {
     url,
+    openUrl,
     token: pageToken,
     checkIn: () => look(true),
     watch: () => look(false),

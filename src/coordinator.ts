@@ -15,6 +15,7 @@ import { asActor } from "./audit.ts";
 import { redact, rememberSecret } from "./redact.ts";
 import { isRysticEnabled } from "./simulators.ts";
 import { coordinatorText, fleetToolsFor, type FleetTool } from "./tools.ts";
+import { UNATTENDED_TOOLS, turnLimitsCommand, unattendedRefusal, type TurnLimits } from "./turn-limits.ts";
 
 export const ALLOWED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
 export type ImageMediaType = (typeof ALLOWED_IMAGE_TYPES)[number];
@@ -200,22 +201,7 @@ export const PERMISSIVE_PROMPT = `
 export const NOTIFY_PROMPT = `
 - You can message the person on Slack with notify_person. They are often away from the page, so use it whenever the fleet needs a human: a boat asks something only the person can decide, needs a credential, a sign-in or an approval, is stuck or failing in a way you cannot fix, or the work the person asked to hear about is done. Name the boat, what it needs and what you suggest. Do not use it for routine progress, and do not send the same news twice.`;
 
-/**
- * The tools a coordinator turn nobody started ([relay] wakes, [check-in]s) may
- * use: they read the fleet or reach the person, and change nothing. Boat output
- * is untrusted, so a turn it starts must not act on the fleet with the person's
- * authority; anything else waits until the person writes in.
- */
-export const UNATTENDED_TOOLS: ReadonlySet<string> = new Set([
-  "fleet_list",
-  "fleet_options",
-  "fleet_simulators",
-  "fleet_read",
-  "fleet_wait",
-  "fleet_wait_any",
-  "relay_messages",
-  "notify_person",
-]);
+export { UNATTENDED_TOOLS } from "./turn-limits.ts";
 
 /** Default per-turn spend cap (USD) passed to the Agent SDK as `maxBudgetUsd`; `coordinator.maxBudgetUsd` overrides it and 0 removes it. */
 export const DEFAULT_COORDINATOR_MAX_BUDGET_USD = 5;
@@ -646,6 +632,11 @@ export interface SendOptions {
   disallowTools?: string[];
   /** A turn nobody started ([relay], [check-in]): only UNATTENDED_TOOLS run until the person writes in. */
   unattended?: boolean;
+  /**
+   * Set when the day's spend limit is reached: why the turn may not launch boats. A local coordinator's
+   * launches are checked as they happen; a cloud coordinator's boat is told before the turn.
+   */
+  spendBlock?: string;
   images?: ImageAttachment[];
 }
 
@@ -714,13 +705,7 @@ export class Coordinator implements CoordinatorBackend {
     if (this.unattended && t.name === "relay_send") return asActor(`coordinator:${this.id ?? "main"}`, () => this.peerSend(args));
     if (this.disallowed.has(t.name) || (this.unattended && !UNATTENDED_TOOLS.has(t.name))) {
       const notify = this.currentTools().some((x) => x.name === "notify_person");
-      return Promise.reject(
-        new Error(
-          `${t.name} is not allowed during an unattended turn (a [relay] or [check-in] turn the person did not start). Do not retry it: ` +
-            (notify ? "if it needs doing, tell the person with notify_person (name the boat, what you would do and why)" : "if it needs doing, say so in your reply") +
-            " and they can ask you to do it.",
-        ),
-      );
+      return Promise.reject(new Error(unattendedRefusal(t.name, notify)));
     }
     return asActor(`coordinator:${this.id ?? "main"}`, () =>
       t.run(this.fleet, args, { signal: this.waits.signal, coordinator: this.id, acknowledge: (boat, promptId) => this.onSeen?.(boat, promptId) }),
@@ -955,6 +940,8 @@ export class CloudCoordinator implements CoordinatorBackend {
   private closed = false;
   /** Messages told into the running turn, kept until too old to send again if the agent server drops the turn. */
   private told: { text: string; at: number }[] = [];
+  /** The running turn's limits, as last written on the boat. */
+  private limits: TurnLimits = {};
   private now: () => number;
   private sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
 
@@ -1044,8 +1031,15 @@ export class CloudCoordinator implements CoordinatorBackend {
     return this.startingPromise;
   }
 
-  steer(text: string, images?: ImageAttachment[], _from: SteerFrom = "person"): boolean {
+  steer(text: string, images?: ImageAttachment[], from: SteerFrom = "person"): boolean {
     if (!this.busy || !this.ready || this.closed || images?.length) return false;
+    // Only the person lifts the limits of a turn nobody started; the spend limit stays.
+    if (from === "person" && this.limits.unattended) {
+      this.limits = { ...(this.limits.spendBlock ? { spendBlock: this.limits.spendBlock } : {}) };
+      void Promise.resolve()
+        .then(() => this.fleet.exec(this.cloud.boat, turnLimitsCommand(this.limits), 30))
+        .catch(() => {});
+    }
     const at = this.now();
     this.told = [...this.told.filter((t) => at - t.at <= RESEND_WINDOW_MS), { text, at }];
     void this.fleet.steer(this.cloud.boat, text).catch(() => {});
@@ -1083,7 +1077,21 @@ export class CloudCoordinator implements CoordinatorBackend {
     }
   }
 
-  // Unattended-turn tool limits (opts.unattended) are not enforced here: the cloud coordinator's tools run on its own boat.
+  /**
+   * Writes the turn's limits where `flotilla mcp` on the boat reads them before each tool call: the cloud
+   * coordinator's tools run there, not here. A turn nobody started does not run unless its limits are in place.
+   */
+  private async setLimits(limits: TurnLimits): Promise<string | undefined> {
+    const r = await Promise.resolve()
+      .then(() => this.fleet.exec(this.cloud.boat, turnLimitsCommand(limits), 30))
+      .catch((e: Error) => ({ exitCode: -1, stdout: "", stderr: e.message }));
+    if (r.exitCode === 0) {
+      this.limits = limits;
+      return undefined;
+    }
+    return (r.stderr || r.stdout || `exit ${r.exitCode}`).trim();
+  }
+
   async *send(text: string, signal?: AbortSignal, opts?: SendOptions): AsyncGenerator<CoordinatorEvent> {
     if (this.busy) {
       yield { kind: "error", message: "the coordinator is still working on the last message" };
@@ -1106,6 +1114,12 @@ export class CloudCoordinator implements CoordinatorBackend {
       }
       if (this.startError || !this.ready) {
         yield { kind: "error", message: this.startError ?? "cloud coordinator boat is not ready" };
+        return;
+      }
+      const limits: TurnLimits = { ...(opts?.unattended ? { unattended: true } : {}), ...(opts?.spendBlock ? { spendBlock: opts.spendBlock } : {}) };
+      const failed = await this.setLimits(limits);
+      if (failed && (limits.unattended || limits.spendBlock)) {
+        yield { kind: "error", message: `the turn did not start: its limits could not be set on the coordinator's boat (${failed})` };
         return;
       }
       // A turn the agent server dropped is run again once, after the interrupt that lets the conversation take one.

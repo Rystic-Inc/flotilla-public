@@ -567,6 +567,17 @@ test("asking for env files where the pack has none says so instead of sending no
   assert.equal(info.warnings!.some((w) => /no env file was sent to alpha: pack work has no envFiles here/.test(w)), true);
 });
 
+test("a boat a cloud coordinator launches names it as launcher, not parent, and counts depth from the person", async () => {
+  const config = workPack();
+  const fake = fakeBoat();
+  const onCoord = new Fleet(boatConfig(config, ["anthropic"], { anthropic: { environment: "flotilla-anthropic", profile: "flotilla-anthropic" } }), new BoatClient({ apiKey: "boat_scoped_1", fetch: fake.fetchImpl }), { FLOTILLA_DEPTH: "0", FLOTILLA_COORDINATOR: "c1", FLOTILLA_COORDINATOR_BOAT: "coord-c1" }, async () => CATALOG);
+  onCoord.pollMs = 1;
+  const w = await onCoord.launch({ name: "w", agent: "claude" });
+  assert.deepEqual([w.parent, w.launcher, w.depth, w.coordinator], [undefined, "coord-c1", 1, "c1"]);
+  const create = fake.calls.find((c) => c.path === "/sandboxes")!.body;
+  assert.deepEqual([create.labels["flotilla.parent"], create.labels["flotilla.launcher"]], [undefined, "coord-c1"]);
+});
+
 test("a boat launched by a boat records who launched it, uses proxied environments with no secrets, and may not launch further", async () => {
   const config = workPack();
   config.packs.work.canLaunch = true;
@@ -800,6 +811,13 @@ test("pack directories and repositories are single-quoted in the repository scri
   assert.match(script, /^mkdir -p ~\/'a'\\''b \$\(touch x\)' && cd ~\/'a'\\''b \$\(touch x\)'\n/);
   assert.match(script, /for r in 'o\/r'; do/);
   for (const bad of ["-o/x", "o/r';touch x;'", "o/r x", "o"]) assert.throws(() => reposScript({ repos: [bad] }), /must be owner\/name/, bad);
+});
+
+test("pack repositories given as GitHub addresses are cloned as owner/name", () => {
+  const script = reposScript({ repos: ["https://github.com/org/api", "github.com/org/web.git", "http://github.com/org/cli/", "org/plain"] });
+  assert.match(script, /for r in 'org\/api' 'org\/web' 'org\/cli' 'org\/plain'; do/);
+  assert.equal(repoPath({ dir: "work" }, "https://github.com/org/web.git"), "work/web");
+  for (const bad of ["https://github.com/-o/x", "https://gitlab.com/org/api", "github.com/org/api;id"]) assert.throws(() => reposScript({ repos: [bad] }), /must be owner\/name/, bad);
 });
 
 test("a launch refuses a pack whose repository would be read as an option, before any boat is made", async () => {

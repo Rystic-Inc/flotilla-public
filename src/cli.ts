@@ -356,14 +356,13 @@ async function main(argv: string[]): Promise<void> {
         },
       });
       relay?.startBridge((line) => process.stderr.write(line + "\n"));
-      if (open) openBrowser(ui.url);
+      if (open) openBrowser(ui.openUrl);
       process.stderr.write("Leave this running; Ctrl-C stops the page. Boats keep going until they are stopped or expire.\n");
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EADDRINUSE") throw e;
       // Most likely this same page, started earlier.
       const url = `http://127.0.0.1:${port}`;
-      process.stderr.write(`flotilla is already running at ${url}${open ? "; opening it" : ""}. Use --port for a second one.\n`);
-      if (open) openBrowser(url);
+      process.stderr.write(`flotilla is already running at ${url}; open the address it printed when it started (it carries the page's token). Use --port for a second one.\n`);
       relay?.stop();
       process.exit(0);
     }

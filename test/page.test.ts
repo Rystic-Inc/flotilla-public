@@ -303,8 +303,10 @@ test("the page loads nothing from outside itself, as its content security policy
     assert.equal(res.headers.get("x-frame-options"), "DENY");
     assert.equal(res.headers.get("x-content-type-options"), "nosniff");
     assert.equal(res.headers.get("referrer-policy"), "no-referrer");
-    // The page is served as written, with this launch's token in place of the placeholder.
-    assert.equal(await res.text(), PAGE.replace("__FLOTILLA_PAGE_TOKEN__", p.ui.token));
+    // The page is served as written, with its mode in place of the placeholder and no token in it.
+    const html = await res.text();
+    assert.equal(html, PAGE.replace("__FLOTILLA_PAGE_MODE__", "local"));
+    assert.equal(html.includes(p.ui.token), false);
   } finally {
     await p.ui.close();
   }

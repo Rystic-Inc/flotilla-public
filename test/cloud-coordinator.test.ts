@@ -218,6 +218,7 @@ test("cloud coordinator launches a dedicated coordinator boat with coordinator p
     assert.equal(req.env.FLOTILLA_COORDINATOR, cc.id);
     assert.equal(req.env.FLOTILLA_DEPTH, "0");
     assert.equal(req.env.FLOTILLA_BOAT, undefined);
+    assert.equal(req.env.FLOTILLA_COORDINATOR_BOAT, cc.cloud.boat);
     assert.equal(req.env.MCP_TOOL_TIMEOUT, "660000");
     assert.equal(req.env.FLOTILLA_K_BOAT_API_KEY, "boat_full_secret");
     assert.equal(req.env.FLOTILLA_K_ANTHROPIC_ANTHROPIC_API_KEY, "sk-ant-test");

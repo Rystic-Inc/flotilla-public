@@ -3,7 +3,7 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 export type SecretRef = { fromEnv: string } | { fromFile: string } | { fromCommand: string };
 
@@ -61,11 +61,29 @@ export function trustFilePath(): string {
 const BUILTIN_COMMANDS = [
   /^security find-generic-password -s flotilla:[a-z0-9-]+:[A-Za-z0-9_]+ -w$/,
   /^secret-tool lookup service flotilla account [a-z0-9-]+ variable [A-Za-z0-9_]+$/,
-  /^powershell -NoProfile -NonInteractive -Command "\[Net\.NetworkCredential\]::new\('', \(ConvertTo-SecureString \(Get-Content -Raw -LiteralPath '(?:[^'"%\r\n]|'')+'\)\.Trim\(\)\)\)\.Password"$/,
 ];
 
+/**
+ * The Windows DPAPI lookup, only for a file in flotilla's own secrets directory named `<account>.<VAR>.dpapi`.
+ * PowerShell also ends a quoted string at curly quotes and expands `$(...)`, so the path may hold only plain
+ * ASCII path characters: any other path is a command the person must approve.
+ */
+const WIN_DPAPI_BUILTIN = /^powershell -NoProfile -NonInteractive -Command "\[Net\.NetworkCredential\]::new\('', \(ConvertTo-SecureString \(Get-Content -Raw -LiteralPath '([A-Za-z0-9 _.:\\/-]+)'\)\.Trim\(\)\)\)\.Password"$/;
+
+/** The directory windowsStore (src/accounts.ts) keeps its `.dpapi` files in. */
+export function dpapiSecretsDir(): string {
+  return join(dirname(expandHome(process.env.FLOTILLA_CONFIG ?? "~/.config/flotilla/config.json")), "secrets");
+}
+
+function isBuiltinDpapi(command: string): boolean {
+  const m = WIN_DPAPI_BUILTIN.exec(command);
+  if (!m) return false;
+  const path = m[1];
+  return dirname(path) === dpapiSecretsDir() && /^[a-z0-9-]+\.[A-Za-z0-9_]+\.dpapi$/.test(basename(path));
+}
+
 export function isBuiltinCommand(command: string): boolean {
-  return BUILTIN_COMMANDS.some((re) => re.test(command));
+  return BUILTIN_COMMANDS.some((re) => re.test(command)) || isBuiltinDpapi(command);
 }
 
 function readTrusted(): string[] {

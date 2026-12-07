@@ -177,6 +177,12 @@ export interface Config {
      * into the boat instead. Not recommended; set it only in the config.
      */
     launchMode?: "strict" | "permissive";
+    /**
+     * Lets flotilla install the Antigravity CLI (agy) on a boat that lacks it, by running Google's install script
+     * unpinned (no version or checksum). Off by default; FLOTILLA_ALLOW_AGY_INSTALL=1 does the same for one process.
+     * Being in the config, it reaches a cloud home boat and a cloud coordinator's boat too.
+     */
+    allowAntigravityInstall?: boolean;
     /** Outbound network policy for new boats. Defaults to an allow-list (model APIs, package registries, and GitHub). */
     network?: NetworkConfig;
     /** Extra allowed domains, wildcards, or public CIDRs added to the allow-list for all new boats. */

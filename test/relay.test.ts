@@ -179,7 +179,7 @@ test("the coordinator's relay tools send as the coordinator and read the log", a
 });
 
 /** A fleet that lists boats with parents and states, and records what was run on them. */
-function launchingFleet(boats: { name: string; parent?: string; state?: string }[]) {
+function launchingFleet(boats: { name: string; parent?: string; launcher?: string; role?: string; coordinator?: string; state?: string }[]) {
   const ran: { name: string; command: string }[] = [];
   let execFails = 0;
   const fleet = {
@@ -269,6 +269,33 @@ test("the operator's bridge puts boats launched by boats on the relay, each with
   await relay.enrolChildren!();
   assert.ok(!fake.agents.has("kid"));
   assert.ok(fake.agents.has("parent"));
+});
+
+test("the operator's bridge puts boats a cloud coordinator launched on the relay, though they have no parent", async () => {
+  const fake = fakeRelay();
+  const { fleet, ran } = launchingFleet([
+    { name: "coord-c1", role: "coordinator", state: "running" },
+    { name: "w", launcher: "coord-c1", coordinator: "c1", state: "running" },
+    { name: "by-hand", coordinator: "c1", state: "running" },
+  ]);
+  const relay = attachRelay(fleet, STATE, fake.fetchImpl, () => {});
+  const logs: string[] = [];
+  assert.deepEqual(await relay.enrolChildren!((l) => logs.push(l)), ["w"]);
+  assert.deepEqual(ran.map((r) => r.name), ["w"]);
+  assert.match(tokenOf(ran[0].command).token, /^tok-w-/);
+  assert.ok(logs.some((l) => /put w \(launched by coord-c1\) on the relay/.test(l)));
+  assert.ok(!fake.agents.has("coord-c1") && !fake.agents.has("by-hand"));
+});
+
+test("a boat a cloud coordinator launched cannot take over a name already on the relay", async () => {
+  const fake = fakeRelay();
+  const { fleet, ran } = launchingFleet([{ name: "taken", launcher: "coord-c1", state: "running" }]);
+  const relay = attachRelay(fleet, STATE, fake.fetchImpl, () => {});
+  await fleet.hooks.onLaunch!("taken");
+  const before = [...fake.agents];
+  assert.deepEqual(await relay.enrolChildren!(), []);
+  assert.deepEqual([...fake.agents], before);
+  assert.deepEqual(ran, []);
 });
 
 test("a boat launched by a boat cannot take over a name already on the relay", async () => {

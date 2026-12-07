@@ -14,3 +14,10 @@ Key trust boundaries:
 - **Untrusted:** Repositories, PRs, issues, web pages, dependencies, and outputs produced by agents running inside boats (including relay messages, tool logs, and command output).
 - **Semi-trusted / sandboxed:** Boats themselves (disposable Linux sandboxes, but holding credentials assigned to them).
 - **Trusted:** The operator's machine, `~/.config/flotilla/config.json`, local secret store/keychain, and the `flotilla ui` process.
+
+## Known Limitations
+
+- The fleet limits (`boat.maxBoats`, `boat.maxDepth`) are enforced from the operator's machine, which sees only boats carrying flotilla's labels. A compromised boat that holds a launch key can call the Boat API with that key directly and create unlabelled sandboxes that these checks do not see, and Boat has no per-key quota to stop it. Revoking the boat's launch key (stopping the boat does this) ends it.
+- Spend estimates, and the daily budget that relies on them, are best-effort: token usage is read from files on the boats, and an agent on a boat can change those files.
+- The loopback UI's page token keeps other websites and casual local callers out, not other programs running as the same OS user. Such a program can already read flotilla's config, secret files and process memory.
+- A cloud coordinator's limits on turns the person did not start are enforced by `flotilla mcp` on its own boat. They stop the coordinator's fleet tools, but an agent there with a shell could work around them.
