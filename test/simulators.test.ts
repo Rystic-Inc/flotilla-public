@@ -131,7 +131,7 @@ function fakeBoat(opts: { simsJson?: string } = {}) {
 const scripts = (calls: Call[]) =>
   calls
     .filter((c) => c.path.endsWith("/commands") && c.body.command.includes("FLOTILLA_STEP_EOF"))
-    .map((c) => /<<'FLOTILLA_STEP_EOF'\n([\s\S]*)\nFLOTILLA_STEP_EOF/.exec(c.body.command)![1]);
+    .map((c) => /<<'(FLOTILLA_STEP_EOF_[0-9a-f]+)'\n([\s\S]*)\n\1$/m.exec(c.body.command)![2]);
 
 function makeFleet(config: Config = defaultConfig("me-"), env: Record<string, string> = { ANTHROPIC_API_KEY: "sk-ant" }, fake = fakeBoat()) {
   const f = new Fleet(config, new BoatClient({ apiKey: "boat_k", fetch: fake.fetchImpl }), env, async () => CATALOG);

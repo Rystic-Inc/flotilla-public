@@ -159,8 +159,16 @@ export function setDefaultPack(config: Config, name: string | null): void {
 const TOKEN_FILE = "/tmp/flotilla-gh";
 const RYSTIC_TOKEN_FILE = "/tmp/flotilla-rystic";
 
+/**
+ * A pack as the image builder reads it. `prepareWithGitHubToken` is an
+ * explicit opt-in to leave the GitHub token in the shell while `prepare` runs
+ * (e.g. installing private dependencies); otherwise it is unset first, so a
+ * dependency's install script cannot read it.
+ */
+export type BuildPack = Pack & { prepareWithGitHubToken?: boolean };
+
 /** The builder's script: clone the repositories, pull any pack simulators, run `prepare`, and leave no token behind. */
-export function buildScript(pack: Pack, withToken: boolean, opts: { withRysticToken?: boolean; rystic?: RysticConfig } = {}): string {
+export function buildScript(pack: BuildPack, withToken: boolean, opts: { withRysticToken?: boolean; rystic?: RysticConfig } = {}): string {
   const sims = normalizeSims(pack.sims);
   return [
     "set -e",
@@ -171,6 +179,7 @@ export function buildScript(pack: Pack, withToken: boolean, opts: { withRysticTo
     ...(pack.repos?.length ? ["(", reposScript(pack), ")"] : []),
     ...(sims.length ? ["(", pullSimulatorsScript(sims, opts.rystic), ")"] : []),
     ...(opts.withRysticToken ? ["unset RYSTIC_TOKEN"] : []),
+    ...(withToken && pack.prepare && !pack.prepareWithGitHubToken ? ["unset GH_TOKEN GITHUB_TOKEN"] : []),
     ...(pack.prepare ? ["set +e", pack.prepare, "set -e"] : []),
     // A credential in a remote's address or in gh's / rystic's own config would be frozen into the image.
     `! grep -rIl --include=config -E "https://[^/@ ]+@github.com" ~ 2>/dev/null | grep -q . || { echo "a git remote holds a credential"; exit 1; }`,

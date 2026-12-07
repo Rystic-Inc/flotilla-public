@@ -9,7 +9,7 @@ import { defaultConfig, type Config } from "../src/config.ts";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BOAT_ENV_FILE, BOAT_PROXY_SENTINEL, FORWARDED_ENV_DIR, Fleet, alwaysSent, GIT_SETUP, LAUNCH_KEY_ACTIONS, SOURCE_ENV, boatConfig, houseRules, installFlotilla, kitVar, packEnvFile, repoPath, reposScript } from "../src/fleet.ts";
+import { BOAT_ENV_FILE, BOAT_PROXY_SENTINEL, FORWARDED_ENV_DIR, Fleet, alwaysSent, GIT_SETUP, LAUNCH_KEY_ACTIONS, SOURCE_ENV, boatConfig, houseRules, installFlotilla, isSafeGitSource, kitVar, packEnvFile, repoPath, reposScript } from "../src/fleet.ts";
 import { buildImage, buildScript, imageName, normalizeRepo, parsePackEnv, removePack, savePack, setDefaultPack } from "../src/packs.ts";
 import { serveUi } from "../src/ui/server.ts";
 
@@ -100,7 +100,7 @@ function fleet(config: Config, fake = fakeBoat()) {
 }
 
 /** The scripts a launch ran on the boat, as the text written to step.sh. */
-const scripts = (calls: Call[]) => calls.filter((c) => c.path.endsWith("/commands") && c.body.command.includes("FLOTILLA_STEP_EOF")).map((c) => /<<'FLOTILLA_STEP_EOF'\n([\s\S]*)\nFLOTILLA_STEP_EOF/.exec(c.body.command)![1]);
+const scripts = (calls: Call[]) => calls.filter((c) => c.path.endsWith("/commands") && c.body.command.includes("FLOTILLA_STEP_EOF")).map((c) => /<<'(FLOTILLA_STEP_EOF_[0-9a-f]+)'\n([\s\S]*)\n\1$/m.exec(c.body.command)![2]);
 
 test("a new boat is the large size unless told otherwise", async () => {
   const { fake, fleet: f } = fleet(defaultConfig("me-"));
@@ -140,7 +140,7 @@ test("the scripts clone what is missing, fast-forward what is there, and commit 
   assert.equal(repoPath(pack, "acme/app"), "work/app");
   assert.equal(repoPath({}, "o/site"), "site");
   const script = reposScript(pack);
-  assert.match(script, /^mkdir -p ~\/work && cd ~\/work\n/);
+  assert.match(script, /^mkdir -p ~\/'work' && cd ~\/'work'\n/);
   assert.match(script, /git -C "\$name" pull --quiet --ff-only/);
   assert.match(script, /gh repo clone "\$1" "\$name"/);
   assert.match(script, /for r in 'acme\/app' 'o\/site'; do sync "\$r" &/);
@@ -793,4 +793,133 @@ test("CLI `flotilla pack` manages starter workspaces without requiring a Boat ke
   assert.match(run("pack", "default", "none"), /default starter workspace cleared/);
   assert.match(run("pack", "rm", "my-app"), /removed starter workspace my-app/);
   assert.match(run("pack", "ls"), /no starter workspaces yet/);
+});
+
+test("pack directories and repositories are single-quoted in the repository script, and a repository that reads as an option is refused", () => {
+  const script = reposScript({ dir: "a'b $(touch x)", repos: ["o/r"] });
+  assert.match(script, /^mkdir -p ~\/'a'\\''b \$\(touch x\)' && cd ~\/'a'\\''b \$\(touch x\)'\n/);
+  assert.match(script, /for r in 'o\/r'; do/);
+  for (const bad of ["-o/x", "o/r';touch x;'", "o/r x", "o"]) assert.throws(() => reposScript({ repos: [bad] }), /must be owner\/name/, bad);
+});
+
+test("a launch refuses a pack whose repository would be read as an option, before any boat is made", async () => {
+  const config = workPack();
+  config.packs.work.repos = ["--upload-pack=x/y"];
+  const { fake, fleet: f } = fleet(config);
+  await assert.rejects(f.launch({ name: "alpha", agent: "claude" }), /must be owner\/name/);
+  assert.equal(fake.calls.some((c) => c.path === "/sandboxes" && c.method === "POST"), false);
+});
+
+test("flotilla is cloned on a boat only from an https:// or git@ address, after --", () => {
+  for (const ok of ["https://github.com/acme/flotilla.git", "https://git.example.test:8443/a/b", "git@github.com:acme/flotilla.git"]) assert.equal(isSafeGitSource(ok), true, ok);
+  for (const bad of ["--upload-pack=touch /tmp/x", "-oProxyCommand=x", "ext::sh -c touch% /tmp/x", "file:///etc", "/home/me/flotilla", "http://github.com/a/b", "ssh://h/x", "https://h/a'b", "https://h/a b", "https://h/$(x)", "git@h:-x;y", ""]) {
+    assert.equal(isSafeGitSource(bad), false, bad);
+    assert.throws(() => installFlotilla(bad), /must be an https:\/\/ or git@host:path address/);
+  }
+  assert.match(installFlotilla("https://github.com/acme/flotilla.git", "abc123"), /git clone --quiet -- 'https:\/\/github\.com\/acme\/flotilla\.git' ~\/\.flotilla\/src/);
+});
+
+test("a launching boat whose flotilla address is not https or git@ is warned about and nothing is cloned", async () => {
+  const config = workPack();
+  config.packs.work.canLaunch = true;
+  config.boat.source = "--upload-pack=touch /tmp/pwned";
+  const { fake, fleet: f } = fleet(config);
+  f.boatKey = "boat-admin-key";
+  const info = await f.launch({ name: "alpha", agent: "claude" });
+  assert.ok(info.warnings?.some((w) => /git address .* is not an https:\/\/ or git@host:path address/.test(w)), JSON.stringify(info.warnings));
+  assert.equal(JSON.stringify(fake.calls.filter((c) => c.path.endsWith("/commands"))).includes("upload-pack"), false);
+});
+
+test("each script on a boat ends its heredoc with a random delimiter the script cannot close early", async () => {
+  const { fake, fleet: f } = fleet(workPack());
+  const evil = "echo one\nFLOTILLA_STEP_EOF\necho two";
+  await f.runScript("bx_1", evil, 5);
+  await f.runScript("bx_1", "true", 5);
+  const starts = fake.calls.filter((c) => c.path.endsWith("/commands") && c.body.command.startsWith("mkdir -p ~/.flotilla"));
+  const delims = starts.map((c) => /<<'(FLOTILLA_STEP_EOF_[0-9a-f]{24})'\n/.exec(c.body.command)![1]);
+  assert.equal(delims.length, 2);
+  assert.notEqual(delims[0], delims[1]);
+  assert.equal(starts[0].body.command.includes(`\n${evil}\n${delims[0]}\n`), true);
+});
+
+test("a pack's prepare script runs without the GitHub token unless the pack opts in", () => {
+  const off = buildScript({ repos: ["o/r"], prepare: "npm ci" }, true);
+  assert.match(off, /\nunset GH_TOKEN GITHUB_TOKEN\nset \+e\nnpm ci\nset -e\n/);
+  assert.ok(off.indexOf("unset GH_TOKEN") > off.indexOf("gh repo clone"));
+  const on = buildScript({ repos: ["o/r"], prepare: "npm ci", prepareWithGitHubToken: true } as any, true);
+  assert.equal(on.includes("unset GH_TOKEN"), false);
+  assert.equal(buildScript({ prepare: "npm ci" }, false).includes("GH_TOKEN"), false);
+});
+
+test("concurrent launches are admitted one at a time, so they cannot pass boat.maxBoats together", async () => {
+  const config = workPack();
+  config.boat.maxBoats = 2;
+  const { fake, fleet: f } = fleet(config);
+  const results = await Promise.allSettled(["a", "b", "c", "d"].map((name) => f.launch({ name, agent: "claude", pack: "none" })));
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 2);
+  for (const r of results.filter((r) => r.status === "rejected")) assert.match(String((r as PromiseRejectedResult).reason), /boat.maxBoats is 2/);
+  assert.equal(fake.calls.filter((c) => c.path === "/sandboxes" && c.method === "POST").length, 2);
+  // The same name twice at once is refused too.
+  const twice = await Promise.allSettled([f.launch({ name: "x", agent: "claude", pack: "none" }), f.launch({ name: "x", agent: "claude", pack: "none" })]);
+  assert.equal(twice.every((r) => r.status === "rejected"), true);
+});
+
+test("a worker boat that may launch boats is given only its own accounts and its own pack; a coordinator's boat all of them", async () => {
+  const config = workPack();
+  config.packs.work.canLaunch = true;
+  config.packs.other = { repos: ["acme/other"] };
+  config.boat.source = "https://example.test/flotilla.git";
+  config.accounts.openai = { vendor: "openai", env: { OPENAI_API_KEY: { fromEnv: "OAI" } } };
+  const fake = fakeBoat();
+  const f = new Fleet(config, new BoatClient({ apiKey: "k", fetch: fake.fetchImpl }), { ANTHROPIC_API_KEY: "sk-ant", MY_GH: "gho_secret", OAI: "sk-oai" }, async () => CATALOG);
+  f.pollMs = 1;
+  f.boatKey = "boat-admin-key";
+  await f.launch({ name: "alpha", agent: "claude" });
+  const worker = JSON.parse(fake.calls.find((c) => c.path === "/sandboxes" && c.body.name === "me-alpha")!.body.files.find((x: any) => x.path === ".config/flotilla/config.json").content);
+  assert.deepEqual(Object.keys(worker.accounts), ["anthropic"]);
+  assert.deepEqual(Object.keys(worker.packs), ["work"]);
+  // No proxy environment was made for an account the worker does not get.
+  assert.equal(fake.calls.some((c) => c.path === "/credential-profiles" && c.method === "POST" && /openai/.test(c.body.name)), false);
+
+  await f.launch({ name: "coord", agent: "claude", pack: "none", canLaunch: true, role: "coordinator", coordinatorIdentity: "ab12" });
+  const coord = JSON.parse(fake.calls.find((c) => c.path === "/sandboxes" && c.body.name === "me-coord")!.body.files.find((x: any) => x.path === ".config/flotilla/config.json").content);
+  assert.deepEqual(Object.keys(coord.accounts).sort(), ["anthropic", "openai"]);
+  assert.deepEqual(Object.keys(coord.packs).sort(), ["other", "work"]);
+});
+
+test("a boat that unsets FLOTILLA_DEPTH still counts its depth from its own Boat label", async () => {
+  const config = workPack();
+  const fake = fakeBoat();
+  fake.boxes.set("bx_p", { id: "bx_p", name: "me-alpha", state: "ready", labels: { flotilla: "1", "flotilla.name": "alpha", "flotilla.depth": "2" } });
+  const onBoat = new Fleet(boatConfig(config, ["anthropic"], { anthropic: { environment: "flotilla-anthropic" } }), new BoatClient({ apiKey: "boat_scoped_1", fetch: fake.fetchImpl }), { FLOTILLA_BOAT: "alpha" }, async () => CATALOG);
+  await assert.rejects(onBoat.launch({ name: "beta", agent: "claude", pack: "none" }), /boat.maxDepth is 2/);
+});
+
+test("the person's machine stops boats launched past the limits and revokes the launch key of a boat that went too deep", async () => {
+  const config = workPack();
+  config.boat.maxBoats = 3;
+  const fake = fakeBoat();
+  const box = (id: string, name: string, extra: Record<string, string>, createdAt: string) =>
+    fake.boxes.set(id, { id, name: `me-${name}`, state: "ready", createdAt, labels: { flotilla: "1", "flotilla.name": name, ...extra } });
+  box("b1", "root", { "flotilla.depth": "1", "flotilla.keyId": "sak_root" }, "2026-01-01T00:00:00Z");
+  box("b2", "kid", { "flotilla.depth": "2", "flotilla.parent": "root", "flotilla.keyId": "sak_kid" }, "2026-01-01T00:01:00Z");
+  box("b3", "deep", { "flotilla.depth": "3", "flotilla.parent": "kid" }, "2026-01-01T00:02:00Z");
+  box("b4", "kid2", { "flotilla.depth": "2", "flotilla.parent": "root" }, "2026-01-01T00:03:00Z");
+  box("b5", "kid3", { "flotilla.depth": "2", "flotilla.parent": "root" }, "2026-01-01T00:04:00Z");
+  box("b6", "mine", { "flotilla.depth": "1" }, "2026-01-01T00:05:00Z");
+  // On a boat the check does nothing.
+  const onBoat = new Fleet(config, new BoatClient({ apiKey: "k", fetch: fake.fetchImpl }), { FLOTILLA_BOAT: "root" }, async () => CATALOG);
+  assert.deepEqual(await onBoat.enforceLimits(), []);
+  const { fleet: f } = fleet(config, fake);
+  const notices: string[] = [];
+  f.hooks = { onNotice: (name, text) => notices.push(`${name}: ${text}`) };
+  const done = await f.enforceLimits();
+  assert.deepEqual((await f.list()).map((b) => b.name), ["kid", "mine", "root"]);
+  assert.ok(done.some((d) => /stopped deep: it is 3 launches deep/.test(d)), JSON.stringify(done));
+  assert.ok(done.some((d) => /stopped kid3: the fleet held more than boat.maxBoats \(3\)/.test(d)));
+  assert.ok(done.some((d) => /stopped kid2:/.test(d)));
+  // The launcher of the boat that went too deep loses its launch key.
+  assert.deepEqual(fake.revokedKeys, ["sak_kid"]);
+  assert.ok(done.some((d) => /revoked kid's launch key: it launched past boat.maxDepth \(2\)/.test(d)));
+  assert.ok(notices.some((n) => n.startsWith("kid: [flotilla] Stopped deep")));
 });
