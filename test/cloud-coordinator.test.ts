@@ -163,16 +163,16 @@ async function openUi(fake: ReturnType<typeof fakeCloudBoat>, opts: { aiProxy?: 
   const dir = opts.coordinators ?? join(mkdtempSync(join(tmpdir(), "flotilla-cc-")), "coordinators");
   const ui = await serveUi(fleet, { port: 0, saveConfig: () => {}, coordinators: dir });
   const post = async (path: string, body: unknown = {}) => {
-    const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) });
+    const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": ui.token }, body: JSON.stringify(body) });
     return { status: res.status, body: (await res.json()) as any };
   };
   const get = async (path: string) => {
-    const res = await fetch(ui.url + path);
+    const res = await fetch(ui.url + path, { headers: { "x-flotilla": ui.token } });
     return { status: res.status, body: (await res.json()) as any };
   };
   const chat = async (id: string) => {
     const stop = new AbortController();
-    const res = await fetch(`${ui.url}/api/coordinators/${id}/stream`, { signal: stop.signal });
+    const res = await fetch(`${ui.url}/api/coordinators/${id}/stream`, { signal: stop.signal, headers: { "x-flotilla": ui.token } });
     const reader = res.body!.getReader();
     setTimeout(() => stop.abort(), 80);
     let text = "";

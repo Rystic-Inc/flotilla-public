@@ -79,14 +79,14 @@ async function page(opts: Partial<Parameters<typeof serveUi>[1]> = {}) {
   const dir = join(mkdtempSync(join(tmpdir(), "flotilla-coords-")), "coordinators");
   const ui = await serveUi(f.fleet, { port: 0, saveConfig: () => {}, coordinators: dir, runCoordinator: q.run, ...opts });
   const post = async (path: string, body: unknown = {}) => {
-    const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) });
+    const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": ui.token }, body: JSON.stringify(body) });
     return { status: res.status, body: (await res.json()) as any };
   };
-  const list = async () => ((await (await fetch(`${ui.url}/api/coordinators`)).json()) as any).coordinators as any[];
+  const list = async () => ((await (await fetch(`${ui.url}/api/coordinators`, { headers: { "x-flotilla": ui.token } })).json()) as any).coordinators as any[];
   /** What a page opening this coordinator's chat is sent. */
   const chat = async (id: string) => {
     const stop = new AbortController();
-    const res = await fetch(`${ui.url}/api/coordinators/${id}/stream`, { signal: stop.signal });
+    const res = await fetch(`${ui.url}/api/coordinators/${id}/stream`, { signal: stop.signal, headers: { "x-flotilla": ui.token } });
     const reader = res.body!.getReader();
     setTimeout(() => stop.abort(), 60);
     let text = "";
@@ -141,7 +141,7 @@ test("coordinators run side by side with concise unique names, keep them across 
     await p.ui.close();
     const again = await serveUi(p.fleet, { port: 0, saveConfig: () => {}, coordinators: p.dir, runCoordinator: p.q.run });
     try {
-      const back = ((await (await fetch(`${again.url}/api/coordinators`)).json()) as any).coordinators;
+      const back = ((await (await fetch(`${again.url}/api/coordinators`, { headers: { "x-flotilla": again.token } })).json()) as any).coordinators;
       assert.deepEqual(back.map((c: any) => [c.id, c.name]), [[first.id, first.name], [second.id, "PR review"]]);
     } finally {
       await again.close();
@@ -312,7 +312,7 @@ test("the page launches a boat for a coordinator, moves boats between them, and 
     assert.equal((await p.post("/api/boats", { name: "x", harness: "claude", model: "m", coordinator: a.id })).status, 202);
     await settle();
     assert.equal(p.launched[0].coordinator, a.id);
-    assert.deepEqual(((await (await fetch(`${p.ui.url}/api/boats`)).json()) as any[]).map((x) => [x.name, x.coordinator]), [["x", a.id]]);
+    assert.deepEqual(((await (await fetch(`${p.ui.url}/api/boats`, { headers: { "x-flotilla": p.ui.token } })).json()) as any[]).map((x) => [x.name, x.coordinator]), [["x", a.id]]);
 
     assert.deepEqual((await p.post("/api/boats/x/coordinator", { coordinator: b.id })).body, { moved: ["x"], coordinator: b.id });
     assert.equal((await p.post("/api/boats/x/coordinator", { coordinator: "nope" })).status, 400);

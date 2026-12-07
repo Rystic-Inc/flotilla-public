@@ -326,12 +326,12 @@ test("end-to-end with no Agent Relay: boat-to-boat, boat-to-coordinator routing,
   const ui = await serveUi(f.fleet, { port: 0, saveConfig: () => {}, coordinators: dir, runCoordinator: q.run, relay: relay.hub, tools });
 
   const post = async (path: string, body: unknown = {}) => {
-    const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) });
+    const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": ui.token }, body: JSON.stringify(body) });
     return { status: res.status, body: (await res.json()) as any };
   };
   const chat = async (id: string) => {
     const stop = new AbortController();
-    const res = await fetch(`${ui.url}/api/coordinators/${id}/stream`, { signal: stop.signal });
+    const res = await fetch(`${ui.url}/api/coordinators/${id}/stream`, { signal: stop.signal, headers: { "x-flotilla": ui.token } });
     const reader = res.body!.getReader();
     setTimeout(() => stop.abort(), 50);
     let text = "";
@@ -348,7 +348,7 @@ test("end-to-end with no Agent Relay: boat-to-boat, boat-to-coordinator routing,
   };
 
   try {
-    const [coordA] = ((await (await fetch(`${ui.url}/api/coordinators`)).json()) as any).coordinators;
+    const [coordA] = ((await (await fetch(`${ui.url}/api/coordinators`, { headers: { "x-flotilla": ui.token } })).json()) as any).coordinators;
     const coordB = (await post("/api/coordinators", { name: "B" })).body.created;
 
     const a = await f.addBoat("alpha", { coordinator: coordA.id });
@@ -391,9 +391,9 @@ test("end-to-end with no Agent Relay: boat-to-boat, boat-to-coordinator routing,
     assert.match(logText, /beta -> coordinator: PR is ready/);
     assert.match(logText, /coordinator -> beta: ship it/);
 
-    const status = (await (await fetch(`${ui.url}/api/relay/status`)).json()) as any;
+    const status = (await (await fetch(`${ui.url}/api/relay/status`, { headers: { "x-flotilla": ui.token } })).json()) as any;
     assert.deepEqual(status, { up: true, mode: "mailbox", agents: ["alpha", "beta", "coordinator"] });
-    const uiMsgs = (await (await fetch(`${ui.url}/api/relay/messages`)).json()) as any[];
+    const uiMsgs = (await (await fetch(`${ui.url}/api/relay/messages`, { headers: { "x-flotilla": ui.token } })).json()) as any[];
     assert.deepEqual(uiMsgs.map((m) => `${m.from}->${m.to}:${m.text}`), [
       "alpha->beta:can you run the tests?",
       "beta->coordinator:PR is ready",
@@ -410,10 +410,10 @@ test("what Flotilla does to a boat on its own reaches that boat's coordinator, o
   const q = recordingQuery();
   const dir = join(tmp("flotilla-notice-"), "coordinators");
   const ui = await serveUi(f.fleet, { port: 0, saveConfig: () => {}, coordinators: dir, runCoordinator: q.run });
-  const post = async (path: string, body: unknown) => (await fetch(`${ui.url}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) })).json() as Promise<any>;
+  const post = async (path: string, body: unknown) => (await fetch(`${ui.url}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": ui.token }, body: JSON.stringify(body) })).json() as Promise<any>;
   const chat = async (id: string) => {
     const stop = new AbortController();
-    const res = await fetch(`${ui.url}/api/coordinators/${id}/stream`, { signal: stop.signal });
+    const res = await fetch(`${ui.url}/api/coordinators/${id}/stream`, { signal: stop.signal, headers: { "x-flotilla": ui.token } });
     const reader = res.body!.getReader();
     setTimeout(() => stop.abort(), 50);
     let text = "";

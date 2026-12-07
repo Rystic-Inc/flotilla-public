@@ -209,7 +209,7 @@ test("Rystic is off by default: no Rystic hosts, no UI, no tool params, and no b
   // UI catalog exposes no simulators when Rystic is off.
   const ui = await serveUi(fleet, { port: 0, saveConfig: () => {} });
   try {
-    const cat = (await (await fetch(`${ui.url}/api/catalog`)).json()) as any;
+    const cat = (await (await fetch(`${ui.url}/api/catalog`, { headers: { "x-flotilla": ui.token } })).json()) as any;
     assert.equal(cat.rystic.enabled, false);
     assert.deepEqual(cat.simulators, []);
     assert.equal("simulatorBillingNote" in cat, false);
@@ -298,14 +298,14 @@ test("turning Rystic on requires a key, stores it via SecretStore, probes /api/c
   try {
     const noKey = await fetch(`${ui.url}/api/rystic`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-flotilla": "1" },
+      headers: { "content-type": "application/json", "x-flotilla": ui.token },
       body: JSON.stringify({ enabled: true }),
     });
     assert.equal(noKey.status, 400);
 
     const onRes = await fetch(`${ui.url}/api/rystic`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-flotilla": "1" },
+      headers: { "content-type": "application/json", "x-flotilla": ui.token },
       body: JSON.stringify({ enabled: true, secret: "rys_ui_secret" }),
     });
     assert.equal(onRes.status, 200);
@@ -316,7 +316,7 @@ test("turning Rystic on requires a key, stores it via SecretStore, probes /api/c
 
     const offRes = await fetch(`${ui.url}/api/rystic`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-flotilla": "1" },
+      headers: { "content-type": "application/json", "x-flotilla": ui.token },
       body: JSON.stringify({ enabled: false }),
     });
     assert.equal(offRes.status, 200);
@@ -602,21 +602,21 @@ test("when Rystic is on, coordinator tools and UI routes expose simulators, laun
 
   const ui = await serveUi(fleet, { port: 0, saveConfig: () => {} });
   try {
-    const pageRes = await fetch(ui.url);
+    const pageRes = await fetch(ui.url, { headers: { "x-flotilla": ui.token } });
     assert.match(pageRes.headers.get("content-security-policy") ?? "", /img-src data:/);
     const html = await pageRes.text();
     assert.match(html, /id="simsBar"/);
     assert.match(html, /id="simLinks"/);
     assert.match(html, /id="rysticSettings"/);
 
-    const cat = (await (await fetch(`${ui.url}/api/catalog`)).json()) as any;
+    const cat = (await (await fetch(`${ui.url}/api/catalog`, { headers: { "x-flotilla": ui.token } })).json()) as any;
     assert.equal(cat.rystic.enabled, true);
     assert.equal("simulatorBillingNote" in cat, false);
     assert.ok(cat.simulators.some((s: any) => s.id === "stripe" && s.logo.startsWith("data:image/svg+xml,")));
 
     const launchRes = await fetch(`${ui.url}/api/boats`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-flotilla": "1" },
+      headers: { "content-type": "application/json", "x-flotilla": ui.token },
       body: JSON.stringify({ name: "ui-pay", agent: "claude", sims: ["stripe", "slack"] }),
     });
     assert.equal(launchRes.status, 202);
@@ -624,8 +624,8 @@ test("when Rystic is on, coordinator tools and UI routes expose simulators, laun
     assert.deepEqual(launchBody.sims, ["stripe", "slack"]);
 
     const beforeHost = fake.calls.filter((c) => c.path.endsWith("/host")).length;
-    const first = (await (await fetch(`${ui.url}/api/boats/pay/simulators`)).json()) as any;
-    const second = (await (await fetch(`${ui.url}/api/boats/pay/simulators`)).json()) as any;
+    const first = (await (await fetch(`${ui.url}/api/boats/pay/simulators`, { headers: { "x-flotilla": ui.token } })).json()) as any;
+    const second = (await (await fetch(`${ui.url}/api/boats/pay/simulators`, { headers: { "x-flotilla": ui.token } })).json()) as any;
     assert.equal(first.simulators[0].uiLabel, "Stripe dashboard");
     assert.deepEqual(second, first);
     assert.equal(fake.calls.filter((c) => c.path.endsWith("/host")).length, beforeHost + 1);

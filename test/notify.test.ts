@@ -189,7 +189,7 @@ test("/api/boats includes each boat's glance and marks boats mentioned in notify
   } as unknown as Fleet;
   const ui = await serveUi(fleet, { port: 0, saveConfig: () => {}, coordinators: dir });
   try {
-    const list = (await (await fetch(`${ui.url}/api/boats`)).json()) as any[];
+    const list = (await (await fetch(`${ui.url}/api/boats`, { headers: { "x-flotilla": ui.token } })).json()) as any[];
     const alpha = list.find((b) => b.name === "alpha");
     const beta = list.find((b) => b.name === "beta");
     assert.equal(alpha.glance.status, "needs_you");

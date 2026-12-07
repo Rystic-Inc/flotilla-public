@@ -706,11 +706,11 @@ test("UI pack routes create, edit, set default, and remove starter workspaces cl
   const post = (path: string, body: unknown) =>
     fetch(`${ui.url}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-flotilla": "1", origin: ui.url },
+      headers: { "content-type": "application/json", "x-flotilla": ui.token, origin: ui.url },
       body: JSON.stringify(body),
     });
   try {
-    const initial = await (await fetch(`${ui.url}/api/catalog`)).json() as any;
+    const initial = await (await fetch(`${ui.url}/api/catalog`, { headers: { "x-flotilla": ui.token } })).json() as any;
     assert.deepEqual(initial.packs, []);
     assert.equal(initial.defaultPack, null);
 

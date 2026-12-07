@@ -284,10 +284,10 @@ test("the page's usage and coordinator-account routes", async () => {
   tracker.addCoordinatorTurn("plan", [use("coordinator", "claude-opus-5-5", 1e6, 0)], { id: "kq2m", name: "Fix imports" });
   const saved: Config[] = [];
   const ui = await serveUi(f.fleet, { port: 0, usage: tracker, saveConfig: (c) => saved.push(structuredClone(c)) });
-  const post = (path: string, body: unknown, headers: Record<string, string> = { "x-flotilla": "1" }) =>
+  const post = (path: string, body: unknown, headers: Record<string, string> = { "x-flotilla": ui.token }) =>
     fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
   try {
-    const usage = await (await fetch(`${ui.url}/api/usage?days=1`)).json();
+    const usage = await (await fetch(`${ui.url}/api/usage?days=1`, { headers: { "x-flotilla": ui.token } })).json();
     assert.equal(usage.tracked, true);
     assert.equal(usage.days, 1);
     assert.equal(usage.billedCost, 2);
@@ -302,16 +302,16 @@ test("the page's usage and coordinator-account routes", async () => {
 
     // Refresh rereads the boats; a plain load soon after does not.
     assert.equal((await (await post("/api/usage", {})).json()).billedCost, 2);
-    await fetch(`${ui.url}/api/usage`);
+    await fetch(`${ui.url}/api/usage`, { headers: { "x-flotilla": ui.token } });
     assert.deepEqual(f.log, ["read alpha", "read alpha"]);
 
     const id = usage.coordinators[0].id;
-    assert.equal((await post(`/api/coordinators/${id}/account`, { account: "plan" }, {})).status, 403);
+    assert.equal((await post(`/api/coordinators/${id}/account`, { account: "plan" }, {})).status, 401);
     assert.equal((await post(`/api/coordinators/${id}/account`, { account: "google" })).status, 400);
     const changed = await (await post(`/api/coordinators/${id}/account`, { account: "plan" })).json();
     assert.deepEqual([changed.account, changed.kind], ["plan", "login"]);
     assert.deepEqual(saved.at(-1)!.coordinator, { account: "plan" });
-    assert.equal((await (await fetch(`${ui.url}/api/coordinators/${id}/account`)).json()).account, "plan");
+    assert.equal((await (await fetch(`${ui.url}/api/coordinators/${id}/account`, { headers: { "x-flotilla": ui.token } })).json()).account, "plan");
   } finally {
     await ui.close();
   }
@@ -320,7 +320,7 @@ test("the page's usage and coordinator-account routes", async () => {
 test("without a tracker the page is told usage is not tracked", async () => {
   const ui = await serveUi(fakeFleet().fleet, { port: 0, saveConfig: () => {} });
   try {
-    assert.deepEqual(await (await fetch(`${ui.url}/api/usage`)).json(), { tracked: false });
+    assert.deepEqual(await (await fetch(`${ui.url}/api/usage`, { headers: { "x-flotilla": ui.token } })).json(), { tracked: false });
   } finally {
     await ui.close();
   }
@@ -343,10 +343,10 @@ test("a page started on an older flotilla's one conversation shows it as a coord
   Object.assign(f.fleet, { release: async () => [], claim: async (id: string) => (claimed.push(id), []) });
   const ui = await serveUi(f.fleet, { port: 0, saveConfig: () => {}, coordinators: dir, legacyCoordinator: path });
   try {
-    const [c] = ((await (await fetch(`${ui.url}/api/coordinators`)).json()) as any).coordinators;
+    const [c] = ((await (await fetch(`${ui.url}/api/coordinators`, { headers: { "x-flotilla": ui.token } })).json()) as any).coordinators;
     assert.equal(c.name, "Coordinator");
     assert.deepEqual(claimed, [c.id], "it keeps the boats it looked after");
-    const res = await fetch(`${ui.url}/api/coordinators/${c.id}/stream`);
+    const res = await fetch(`${ui.url}/api/coordinators/${c.id}/stream`, { headers: { "x-flotilla": ui.token } });
     const reader = res.body!.getReader();
     let text = "";
     while (!text.includes('"seq":5')) text += new TextDecoder().decode((await reader.read()).value);
@@ -355,7 +355,7 @@ test("a page started on an older flotilla's one conversation shows it as a coord
     assert.deepEqual(got, log);
 
     assert.deepEqual(readdirSync(root).sort(), ["coordinator.json.moved", "coordinators"]);
-    const closed = (await (await fetch(`${ui.url}/api/coordinators/${c.id}/close`, { method: "POST", headers: { "x-flotilla": "1" } })).json()) as any;
+    const closed = (await (await fetch(`${ui.url}/api/coordinators/${c.id}/close`, { method: "POST", headers: { "x-flotilla": ui.token } })).json()) as any;
     assert.equal(closed.closed, c.id);
     const fresh = closed.coordinators[0];
     assert.deepEqual(readdirSync(dir), [`${fresh.id}.json`]);
@@ -585,7 +585,7 @@ test("a day's total reconciles with Boat's meters to the cent (proxy on, expired
   // `/api/usage` exposes Boat meter totals with no simulatorCost alongside existing `coordinators` view.
   const ui = await serveUi(fleet, { port: 0, usage: tracker, saveConfig: () => {} });
   try {
-    const api = (await (await fetch(`${ui.url}/api/usage?days=1`)).json()) as any;
+    const api = (await (await fetch(`${ui.url}/api/usage?days=1`, { headers: { "x-flotilla": ui.token } })).json()) as any;
     assert.equal(api.boatCost, 3.475);
     assert.equal("simulatorCost" in api, false);
     assert.equal(api.byDay[0].boatCost, 3.475);
