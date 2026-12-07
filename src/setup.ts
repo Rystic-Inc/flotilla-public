@@ -31,7 +31,7 @@ import { CONFIG_PATH, defaultConfig, loadConfig, saveConfig, type Config } from 
 import { DEFAULT_CHECK_IN_MINUTES, DEFAULT_WATCH_SECONDS } from "./checkin.ts";
 import { coordinatorAuth } from "./coordinator.ts";
 import { describeSlack } from "./slack-setup.ts";
-import { expandHome, loadEnv, resolveSecret, type SecretRef } from "./env.ts";
+import { commandsIn, expandHome, isTrustedCommand, loadEnv, resolveSecret, trustCommand, trustFilePath, untrustCommand, type SecretRef } from "./env.ts";
 import { loadRelayState } from "./relay/relaycast.ts";
 import { findRysticAccount, isRysticEnabled } from "./simulators.ts";
 
@@ -217,6 +217,7 @@ async function addCommand(config: Config, nameArg: string | undefined, flags: Ac
       // This machine already holds it: the account reads it afresh each time a boat needs it.
       process.stderr.write(`${kind.how}.\n`);
       account.ref = { fromCommand: kind.source };
+      trustCommand(kind.source);
     } else if (tty) {
       if (kind) process.stderr.write(`${kind.how}.\n`);
       account.secret = await readHidden(`Paste the ${kind?.billing === "plan" ? "token" : "key"} (it is not shown): `);
@@ -718,6 +719,55 @@ export async function checkSetup(config: Config, opts: CheckSetupOptions = {}): 
     checks,
     starterTasks: STARTER_TASKS,
   };
+}
+
+/**
+ * `flotilla trust-command [<command>] [--delete]`: approve (or forget) a `fromCommand`
+ * this machine may run. With no command it walks the config's commands and asks.
+ */
+export async function trustCommandCommand(
+  positionals: string[],
+  flags: { delete?: boolean },
+  io: { config?: () => unknown; tty?: boolean; ask?: (q: string) => Promise<string>; write?: (s: string) => void } = {},
+): Promise<void> {
+  const write = io.write ?? ((s: string) => void process.stdout.write(s + "\n"));
+  const command = positionals.join(" ");
+  if (flags.delete) {
+    if (!command) throw new Error("say which command to forget: flotilla trust-command --delete '<command>'");
+    write(untrustCommand(command) ? `forgot ${JSON.stringify(command)}` : `${JSON.stringify(command)} was not approved`);
+    return;
+  }
+  if (command) {
+    trustCommand(command);
+    write(`approved ${JSON.stringify(command)} in ${trustFilePath()}`);
+    return;
+  }
+  const config = io.config ? io.config() : JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
+  const pending = commandsIn(config).filter((c) => !isTrustedCommand(c));
+  if (!pending.length) return write("every command in the config is approved");
+  const tty = io.tty ?? Boolean(process.stdin.isTTY && process.stderr.isTTY);
+  if (!tty) {
+    write(`not yet approved (each runs on this machine when a secret is needed):\n${pending.map((c, i) => `  ${i + 1}. ${c}`).join("\n")}`);
+    throw new Error("approve each with `flotilla trust-command '<command>'`, or run `flotilla trust-command` in a terminal");
+  }
+  const ask =
+    io.ask ??
+    (async (q: string) => {
+      const rl = createInterface({ input: process.stdin, output: process.stderr });
+      try {
+        return (await rl.question(q)).trim();
+      } finally {
+        rl.close();
+      }
+    });
+  write("config.json is code: approve a command only if you would run it yourself.");
+  for (const c of pending) {
+    const answer = await ask(`Run this on your machine when flotilla needs the secret?\n  ${c}\n[y/N] `);
+    if (/^y(es)?$/i.test(answer)) {
+      trustCommand(c);
+      write("approved");
+    } else write("not approved");
+  }
 }
 
 export async function doctorCommand(): Promise<void> {

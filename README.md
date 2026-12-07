@@ -291,7 +291,13 @@ each sees, reads and stops only their own boats.
 
 The config holds no secrets, only where each one is, so a team can pass one
 around. What stays local is the prefix, anything kept in a machine's secret
-store, and a Claude login's config directory.
+store, a Claude login's config directory, and which commands you approved.
+
+> **Warning: `config.json` is code, not just settings.** A `fromCommand`
+> secret runs on your machine, and a pack's `setup` and `prepare` run in boats
+> that hold your credentials. Only use a config file you would run as a script.
+> Flotilla runs a `fromCommand` only after you approve that exact command with
+> `flotilla trust-command` (see [Safety](#safety)).
 
 ## The relay
 
@@ -548,6 +554,17 @@ today's figure.
 
 ## Safety
 
+- **`config.json` is trust-critical, executable configuration.** A
+  `fromCommand` secret runs through the shell on your machine, and a pack's
+  `setup` and `prepare` run in boats with your credentials, so a config from
+  someone else can run anything you can. Read one as you would a script before
+  using it. Flotilla runs a `fromCommand` only if it is one flotilla wrote
+  itself (an OS keychain or keyring lookup), one you passed with
+  `--from-command`, or one you approved with `flotilla trust-command
+  '<command>'` (with no command, it asks about each one in your config).
+  Approvals are kept, per exact command string, in
+  `~/.config/flotilla/trusted-commands.json` (mode 600), never in the config;
+  `flotilla trust-command --delete '<command>'` forgets one.
 - **No real model keys in boats by default.** Model API keys (Anthropic,
   OpenAI, OpenRouter, Mistral, xAI, DeepSeek, and other Boat-proxied providers)
   go through Boat's AI credentials proxy: Flotilla stores each account's key in

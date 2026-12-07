@@ -77,6 +77,7 @@ More
   flotilla rystic <on|status|off>                       optional BYOK Rystic simulators (off by default)
   flotilla mcp                                          serve the fleet as an MCP stdio server
   flotilla audit                                        where the audit log is, and whether each month's chain is intact
+  flotilla trust-command ['<command>'] [--delete]      approve a config's fromCommand to run on this machine (no command: review each)
   flotilla options                                      presets, accounts and models, as the coordinator sees them
   flotilla signin <name>                                how to sign in to Google on an Antigravity boat
   flotilla install [dir]                                link \`flotilla\` into ~/.local/bin
@@ -188,6 +189,9 @@ async function main(argv: string[]): Promise<void> {
     process.stdout.write(`wrote ${CONFIG_PATH}\n`);
     return;
   }
+  // A command typed on this person's own command line is theirs: it may run when a secret is read.
+  if (values["from-command"]) (await import("./env.ts")).trustCommand(values["from-command"]);
+  if (command === "trust-command") return (await import("./setup.ts")).trustCommandCommand(positionals, values);
   // Setting up and opening the page need no Boat key first.
   if (command === "setup") return (await import("./setup.ts")).setupCommand(values);
   if (command === "account" || command === "accounts") return (await import("./setup.ts")).accountCommand(positionals, values);
