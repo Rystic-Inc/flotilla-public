@@ -147,7 +147,7 @@ async function up(fake: ReturnType<typeof fakeBoat>, change: (c: Config) => void
   const config = defaultConfig("test-");
   change(config);
   const boat = new BoatClient({ apiKey: "boat_admin_key", apiUrl: "https://boat.test/api/v1", fetch: fake.fetch });
-  const fleet = new Fleet(config, boat, { BOAT_API_KEY: "boat_admin_key", ANTHROPIC_API_KEY: "sk-ant-real-key" });
+  const fleet = new Fleet(config, boat, { BOAT_API_KEY: "boat_admin_key", ANTHROPIC_API_KEY: "sk-ant-real-key", LOCAL_GH: "ghp_local_github_token" });
   fleet.pollMs = 5;
   try {
     return await cloudUp(fleet, {
@@ -163,18 +163,22 @@ async function up(fake: ReturnType<typeof fakeBoat>, change: (c: Config) => void
   }
 }
 
-test("cloud up with no flags uploads the checkout's bundle through files/upload-url and keeps the create under 256 KB", async () => {
+test("cloud up with no flags uploads the checkout's bundle through files/upload-url, keeps the create under 256 KB, and still carries service accounts", async () => {
   const bundle = bundleLocalFlotilla()!;
   assert.ok(bundle.content.length > INLINE_LIMIT, "the checkout's bundle is bigger than Boat takes inline: the case this covers");
 
   const fake = fakeBoat();
-  const r = await up(fake);
+  const r = await up(fake, (c) => {
+    c.accounts.github = { vendor: "github", env: { GH_TOKEN: { fromEnv: "LOCAL_GH" } } };
+  });
   assert.equal(r.action, "created");
 
   // The create carries only the small files, well under Boat's inline cap, and no bundle.
   const files = fake.created.files as { path: string; content: string }[];
   assert.ok(JSON.stringify(files).length < INLINE_LIMIT, `create request files are ${JSON.stringify(files).length} bytes`);
   assert.equal(files.some((f) => f.path === CLOUD_BUNDLE_FILE), false);
+  // Service accounts' secret files (RYS-9478) still go inline with the create, next to the bundle upload.
+  assert.equal(files.find((f) => f.path === ".config/flotilla/secrets/github.GH_TOKEN")?.content, "ghp_local_github_token\n");
 
   // Then the bundle goes up through an upload URL for its path on the boat...
   const ask = fake.calls.find((c) => c.path.endsWith("/files/upload-url"));
