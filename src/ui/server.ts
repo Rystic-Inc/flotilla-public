@@ -61,6 +61,7 @@ import { GOAL_FIRST, fleetToolsFor, goalTool, type FleetTool, type ToolContext }
 import type { UsageTracker } from "../usage/tracker.ts";
 import { WORK_STATES, WorkStore, isWorkState, type ItemChange, type PullRequest, type WorkItem, type WorkState } from "../work.ts";
 import { WORK_SYNC_SECONDS, WorkTracker, type WorkTrackerOptions } from "../work-tracker.ts";
+import { buildTree, treeHtml, type Tree, type TreeBoat } from "../tree.ts";
 
 const PAGE = new URL("./index.html", import.meta.url);
 /** The group of a coordinator's plan that holds its goal's end step. */
@@ -481,7 +482,7 @@ async function login(token) {
     headers: { "content-type": "application/json", "x-flotilla": "1" },
     body: JSON.stringify({ token }),
   });
-  if (r.ok) { location.replace("/"); return; }
+  if (r.ok) { location.replace(location.pathname === "/tree" ? "/tree" : "/"); return; }
   const d = await r.json().catch(() => ({}));
   err.textContent = d.error || "Invalid access token.";
 }
@@ -593,6 +594,8 @@ export interface UiOptions {
   steerDelayMs?: number;
   /** How long a boats list waits for boats' histories before answering without the slow ones; tests give their own. */
   glanceWaitMs?: number;
+  /** How often `/api/tree/stream` rebuilds the tree to see whether it changed (default 5 s); tests give their own. */
+  treeTickMs?: number;
   /** Runs coordinator turns; the default is the Agent SDK, and tests give their own. */
   runCoordinator?: typeof query;
   /** Fetch implementation for setup checks and vendor probes; tests give their own. */
@@ -1261,6 +1264,56 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
       ...[...launching.values()].filter((l) => !known.has(l.name) && (!l.doneAt || l.error)).map((l) => ({ id: "", name: l.name, state: l.error ? "failed" : "launching", harness: l.harness, model: l.model, accounts: l.accounts, ...(l.sims?.length ? { sims: l.sims } : {}), ...(l.coordinator ? { coordinator: l.coordinator } : {}), ...(l.error ? { error: l.error } : {}) })),
     ];
   };
+  // The work tree (src/tree.ts) from the coordinators, the boats and the work items. A boats list that
+  // fails (Boat not answering) keeps the last one, so its items do not all read as gone for a moment.
+  // Kept at most two minutes: after that the boats stay listed, but none reads as working on what is no longer known.
+  const TREE_BOATS_KEEP_MS = 120_000;
+  let treeBoats: TreeBoat[] = [];
+  let treeBoatsAt = 0;
+  const treeNow = async (): Promise<Tree> => {
+    try {
+      treeBoats = (await boatsView()) as TreeBoat[];
+      treeBoatsAt = Date.now();
+    } catch (e) {
+      logLine(`tree: boats list failed, keeping the last one: ${(e as Error).message}`);
+      if (Date.now() - treeBoatsAt > TREE_BOATS_KEEP_MS) treeBoats = treeBoats.map(({ glance, ...b }) => ({ ...b, state: "unknown" }));
+    }
+    return buildTree({
+      coordinators: [...seats.values()].map((s) => ({
+        id: s.info.id,
+        name: s.info.name,
+        busy: s.channel.busy,
+        // Keeps a coordinator's own goal on its info.
+        goal: (s.info as { goal?: { text: string; met?: boolean; setAt?: number; metAt?: number } }).goal ?? null,
+        createdAt: s.info.createdAt,
+      })),
+      boats: treeBoats,
+      items: workStore().list(),
+    });
+  };
+  // One loop serves every open /tree page: it rebuilds the tree every few seconds while a page listens and
+  // sends it only when it changed. Each page gets the current tree when it connects.
+  const TREE_TICK_MS = opts.treeTickMs ?? 5_000;
+  const treeWatchers = new Set<(tree: Tree, changedAt: string) => void>();
+  let treeLast: { json: string; tree: Tree; changedAt: string } | undefined;
+  let treeTimer: NodeJS.Timeout | undefined;
+  let treeBuilding: Promise<void> | undefined;
+  const treeTick = (): Promise<void> =>
+    (treeBuilding ??= treeNow()
+      .then((tree) => {
+        const json = JSON.stringify(tree);
+        if (treeLast?.json === json) return;
+        treeLast = { json, tree, changedAt: new Date().toISOString() };
+        for (const w of treeWatchers) w(tree, treeLast.changedAt);
+      })
+      .catch((e) => logLine(`tree: ${(e as Error).message}`))
+      .finally(() => (treeBuilding = undefined)));
+  const treeLoop = (): void => {
+    clearTimeout(treeTimer);
+    if (!treeWatchers.size) return void (treeTimer = undefined);
+    treeTimer = setTimeout(() => void treeTick().finally(treeLoop), TREE_TICK_MS);
+    treeTimer.unref();
+  };
   const run = (name: string, args: unknown, ctx?: ToolContext) => {
     if (!fleet) throw new Error("Connect your Boat API key first (open Setup).");
     const tool = currentTools().find((t) => t.name === name);
@@ -1322,7 +1375,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
           return void res.end(JSON.stringify({ ok: true }));
         }
         if (!isAuthenticated(req, authToken)) {
-          if (req.method === "GET" && path === "/") {
+          if (req.method === "GET" && (path === "/" || path === "/tree")) {
             res.writeHead(401, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
             return void res.end(LOGIN_PAGE);
           }
@@ -1333,6 +1386,10 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
       if (req.method === "GET" && path === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
         return void res.end(readFileSync(PAGE));
+      }
+      if (req.method === "GET" && path === "/tree") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
+        return void res.end(treeHtml());
       }
       if (req.method === "GET" && path === "/api/setup") {
         const probe = url.searchParams.get("probe") === "1";
@@ -1939,6 +1996,28 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         return send(res, 200, { tracked: true, budget: config.budget ?? null, ...(await usage.report(days, fresh)), coordinators: [...seats.values()].map(viewOf) });
       }
 
+      if (path === "/api/tree" && req.method === "GET") return send(res, 200, await treeNow());
+      if (path === "/api/tree/stream" && req.method === "GET") {
+        const push = sse(res);
+        let sent = false;
+        const watcher = (tree: Tree, changedAt: string) => {
+          sent = true;
+          push({ tree, changedAt });
+        };
+        // A comment now and then keeps proxies (Boat's edge on a cloud page) from closing a quiet stream.
+        const ping = setInterval(() => res.write(": ping\n\n"), 25_000);
+        ping.unref();
+        treeWatchers.add(watcher);
+        req.on("close", () => {
+          clearInterval(ping);
+          treeWatchers.delete(watcher);
+        });
+        // A page that connects is sent the tree as it is now, not the one the loop last saw.
+        await treeTick();
+        if (treeLast && !sent && treeWatchers.has(watcher)) watcher(treeLast.tree, treeLast.changedAt);
+        if (!treeTimer) treeLoop();
+        return;
+      }
       if (path === "/api/work" && req.method === "GET") {
         const coordinator = url.searchParams.get("coordinator") ?? undefined;
         const state = (url.searchParams.get("state") ?? undefined) as WorkState | undefined;
@@ -2033,6 +2112,8 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         closing = true;
         clearTimeout(workTimer);
         workTracker?.dispose();
+        clearTimeout(treeTimer);
+        treeWatchers.clear();
         relayOff?.();
         clearInterval(sweep);
         clearTimeout(lookTimer);

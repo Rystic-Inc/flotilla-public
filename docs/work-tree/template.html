@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<title>Work Tree</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Layout: one column. Count line, legend, then one left-to-right tree: person, agent on its Boat box, goal, state (Done, Now, On you, Left), branch, ticket or run, pull request or result. An agent with no goal skips the goal column. */
+:root {
+  --paper: #ffffff;
+  --ink: #000000;
+  --soft: #555555;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+}
+:root, :root[data-theme="dark"] { color-scheme: light; }
+
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.45;
+  padding-block: 32px 48px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+main { max-width: 900px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
+h1 { font-size: 22px; font-weight: 600; margin: 0; text-wrap: balance; }
+p { margin: 0; max-width: 65ch; }
+h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--ink); }
+section[hidden] { display: none; }
+.sub { color: var(--soft); }
+.counts { display: flex; flex-wrap: wrap; gap: 8px 28px; border-block: 1px solid var(--ink); padding-block: 12px; }
+.counts div { display: flex; flex-direction: column; min-width: 0; }
+.counts b { font-family: var(--mono); font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.1; }
+.counts span { font-size: 12px; color: var(--soft); }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 13px; }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.key { display: inline-block; width: 28px; height: 14px; border: 1px solid var(--ink); }
+.key.person { background: var(--ink); }
+.key.none { border-style: dashed; }
+.tree { overflow-x: auto; }
+.tree svg { display: block; width: 100%; min-width: 860px; height: auto; }
+.tree text { font-family: var(--mono); font-size: 10.5px; dominant-baseline: central; }
+.tree .col { font-family: var(--sans); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; fill: var(--soft); }
+.tree .edge { stroke: var(--ink); stroke-width: 1; fill: none; }
+.tree .agent rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; }
+.tree .agent text { fill: var(--ink); }
+.tree .person rect { fill: var(--ink); stroke: var(--ink); stroke-width: 1; }
+.tree .person text { fill: var(--paper); }
+.tree .none rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; stroke-dasharray: 3 3; }
+.tree .none text { fill: var(--soft); }
+.tree .wait rect { fill: var(--ink); stroke: var(--ink); stroke-width: 1; }
+.tree .wait .ring { fill: none; stroke: var(--ink); stroke-width: 1.5; }
+.tree .wait text { fill: var(--paper); font-weight: 700; }
+.tree .future { opacity: 0.35; }
+.tree .future rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; }
+.tree .future text { fill: var(--ink); }
+.key.wait { background: var(--ink); outline: 1.5px solid var(--ink); outline-offset: 2px; }
+.key.future { opacity: 0.35; }
+.tree .goal rect { fill: var(--paper); stroke: var(--ink); stroke-width: 2.5; }
+.tree .goal text { fill: var(--ink); font-weight: 700; }
+.tree .goalmet rect { fill: var(--ink); stroke: var(--ink); stroke-width: 2.5; }
+.tree .goalmet text { fill: var(--paper); font-weight: 700; }
+.key.goal { border-width: 2.5px; border-radius: 7px; }
+.key.goal.met { background: var(--ink); }
+.run rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; stroke-dasharray: 3 3; animation: march 0.9s linear infinite; }
+.tree .run text { fill: var(--ink); }
+.tree .flash rect { animation: flash 2.5s ease-out 1; }
+@keyframes march { to { stroke-dashoffset: -6; } }
+@keyframes flash { from { stroke-width: 4; } to { stroke-width: 1; } }
+.live { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--soft); margin-top: 6px; }
+.live i { width: 8px; height: 8px; border-radius: 50%; border: 1px solid var(--ink); }
+.live.on i { background: var(--ink); animation: beat 2s ease-in-out infinite; }
+@keyframes beat { 50% { opacity: 0.25; } }
+@media (prefers-reduced-motion: reduce) { .run rect, .tree .flash rect, .live.on i { animation: none; } }
+.note { font-size: 12px; color: var(--soft); }
+.toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; user-select: none; }
+.toggle input { width: 16px; height: 16px; margin: 0; accent-color: var(--ink); }
+.tree .fold { cursor: pointer; }
+.tree .fold:hover rect { stroke-width: 2; }
+</style>
+
+<main>
+  <header>
+    <h1 id="h1"></h1>
+    <p class="sub" id="sub"></p>
+    <div class="live" id="live"><i></i><span id="livetext">Connecting to live data</span></div>
+  </header>
+  <div class="counts" id="counts"></div>
+  <div class="legend">
+    <span><i class="key person"></i>Asked for or ruled by the person</span>
+    <span><i class="key"></i>Done by an agent</span>
+    <span><i class="key wait"></i>Waiting on you</span>
+    <span><i class="key none"></i>Failed or open</span>
+    <span><i class="key future"></i>Not started yet</span>
+    <span><i class="key goal"></i>Goal, not met yet</span>
+    <span><i class="key goal met"></i>Goal met</span>
+    <span><svg width="30" height="16" aria-hidden="true"><g class="run"><rect x="1" y="1" width="28" height="14"/></g></svg>Running now</span>
+  </div>
+  <label class="toggle"><input type="checkbox" id="showdone">Show finished work</label>
+  <div class="tree" id="tree"></div>
+  <p class="note" id="note"></p>
+</main>
+
+<script>
+// ===== Fallback snapshot, shown only when the live database cannot be reached. Live rows replace it. =====
+// Box style: "person" (black: the person asked for or ruled it), "wait" (black with a ring: waiting on the person), "agent" (white), "none" (dashed: failed or open), "future" (faded: not started yet), "run" (moving dashes: running now).
+// item: [ticket or run, pull request or result (or null), hover title, left style, right style]
+// owner: may carry goals: [{label, cls: "goal" or "goalmet", title}]; a branch may name its goal in "goal".
+// No saved snapshot: the page shows live rows only, so stale sample data can never appear.
+var DATA = { "h1": "Work Tree", "sub": "", "note": "", "counts": [], "owners": [] };
+// ===== end of DATA =====
+(function () {
+  var NS = "http://www.w3.org/2000/svg";
+  var X = [8, 86, 196, 338, 414, 544, 690], W = [60, 92, 124, 58, 112, 128, 104], VW = 802;
+  var COLS = ["Person", "Agent", "Goal", "State", "Branch", "Ticket or run", "Pull request"];
+  var STATES = [["done", "Done", "agent"], ["now", "Now", "run"], ["you", "On you", "wait"], ["left", "Left", "future"]];
+  var rowH = 22, boxH = 16, gap = 14, ownerGap = 18, top = 30;
+  var STYLES = { person: 1, agent: 1, none: 1, run: 1, wait: 1, future: 1, goal: 1, goalmet: 1 };
+  var prev = null, lastRaw = null, opened = {};
+  var DONE = { person: 1, agent: 1, goalmet: 1 };
+  var box = document.getElementById("showdone");
+  try { box.checked = localStorage.getItem("showdone") === "1"; } catch (e) {}
+  box.addEventListener("change", function () {
+    try { localStorage.setItem("showdone", box.checked ? "1" : "0"); } catch (e) {}
+    opened = {}; if (lastRaw) render(lastRaw);
+  });
+  function done1(it) { return DONE[it.lc] && (!it.r || DONE[it.rc]); }
+  // A branch is finished when every ticket and pull request box under it is done (black or white).
+  function finished(b) { return b.items.every(done1); }
+
+  function cls(v, d) { return STYLES[v] ? v : (d || "agent"); }
+  function str(v) { return v == null ? "" : String(v); }
+  // Rows arrive as arrays (fallback) or objects (database); both become plain objects here.
+  function item(it) {
+    if (Array.isArray(it)) return { l: str(it[0]), r: it[1] == null ? null : str(it[1]), t: str(it[2]), lc: cls(it[3]), rc: cls(it[4]) };
+    it = it || {};
+    return { l: str(it.l), r: it.r == null || it.r === "" ? null : str(it.r), t: str(it.t), lc: cls(it.lc), rc: cls(it.rc), s: str(it.s) };
+  }
+  // An item's state: its own "s" (done, now, you, left), else read from its box styles.
+  function stateOf(it) {
+    if (it.s === "done" || it.s === "now" || it.s === "you" || it.s === "left") return it.s;
+    if (it.lc === "wait" || it.rc === "wait") return "you";
+    if (done1(it)) return "done";
+    if (it.lc === "future" && (!it.r || it.rc === "future")) return "left";
+    return "now";
+  }
+  function count(p) { return Array.isArray(p) ? { n: str(p[0]), label: str(p[1]) } : { n: str((p || {}).n), label: str((p || {}).label) }; }
+  // An owner row may carry goals: [{label, cls, title}]. Each of its branches sits behind a goal: the one its
+  // own "goal" field names, else the owner's first goal; goal "" (or an owner with no goals) means no goal,
+  // and the states then hang straight off the agent. Under a goal (or agent) the items are split by state:
+  // Done, Now, On you, Left, always in that order; a branch shows under each state it has items in.
+  function owner(o) {
+    var groups = (o.goals || []).map(function (g) {
+      g = g || {};
+      return { goal: { label: str(g.label), cls: g.cls === "goalmet" ? "goalmet" : "goal", title: str(g.title) }, raw: [] };
+    }).filter(function (g) { return g.goal.label; });
+    var none = { goal: null, raw: [] };
+    (o.branches || []).forEach(function (b) {
+      var nb = { label: str(b.label), title: str(b.title), items: (b.items || []).map(item) };
+      if (!nb.items.length) return;
+      var g = none;
+      if (groups.length && b.goal !== "" && b.goal !== false) {
+        g = groups[0];
+        if (b.goal != null) groups.forEach(function (x) { if (x.goal.label === str(b.goal)) g = x; });
+      }
+      g.raw.push(nb);
+    });
+    groups.push(none);
+    groups.forEach(function (g) {
+      g.states = STATES.map(function (S) {
+        var bs = [];
+        g.raw.forEach(function (b) {
+          var its = b.items.filter(function (it) { return stateOf(it) === S[0]; });
+          if (its.length) bs.push({ label: b.label, cls: S[2], title: b.title, items: its });
+        });
+        return { id: S[0], label: S[1], cls: S[2], branches: bs };
+      }).filter(function (st) { return st.branches.length; });
+    });
+    return { label: str(o.label), title: str(o.title), cls: cls(o.cls),
+      groups: groups.filter(function (g) { return g.states.length; }) };
+  }
+  function normalize(D) {
+    return {
+      h1: str(D.h1), sub: str(D.sub), note: str(D.note),
+      person: { label: str((D.person || {}).label || "Person"), title: str((D.person || {}).title) },
+      counts: (D.counts || []).map(count),
+      owners: (D.owners || []).map(owner).filter(function (o) { return o.groups.length; })
+    };
+  }
+
+  // Fold finished work: finished branches of one goal (or of one agent) become one line, a single finished
+  // branch becomes one row, and runs of finished rows inside an open branch become one row. A click opens each.
+  function names(items) { return items.map(function (it) { return it.l + (it.r ? " → " + it.r : ""); }).join(", "); }
+  function summary(items, key) {
+    return { l: "✓ " + items.length + " done", r: null, lc: "agent", rc: "agent", fold: key, t: "Finished; click to show. " + names(items) };
+  }
+  function foldList(list, key) {
+    list.forEach(function (b) { b.key = key + "/" + b.label; });
+    if (box.checked) return list;
+    var out = [], dones = list.filter(finished), gk = key + "/#done";
+    var merged = dones.length > 1 && !opened[gk], placed = false;
+    list.forEach(function (b) {
+      if (finished(b)) {
+        if (merged) {
+          if (placed) return;
+          placed = true;
+          var all = [].concat.apply([], dones.map(function (d) { return d.items; }));
+          out.push({ label: "✓ " + dones.length + " branches", cls: "agent", key: gk, fold: gk,
+            title: "Finished; click to show. " + dones.map(function (d) { return d.label; }).join(", "), items: [summary(all, gk)] });
+          return;
+        }
+        if (!opened[b.key]) { b.fold = b.key; b.items = [summary(b.items, b.key)]; }
+        out.push(b); return;
+      }
+      if (!opened[b.key]) {
+        var rows = [], runStart = 0;
+        b.items.forEach(function (it, i) {
+          var nextDone = i + 1 < b.items.length && done1(b.items[i + 1]);
+          if (!done1(it)) { rows.push(it); runStart = i + 1; return; }
+          if (nextDone) return;
+          var run = b.items.slice(runStart, i + 1), rk = b.key + "/" + runStart;
+          if (run.length > 1 && !opened[rk]) rows.push(summary(run, rk)); else rows.push.apply(rows, run);
+          runStart = i + 1;
+        });
+        b.items = rows;
+      }
+      out.push(b);
+    });
+    return out;
+  }
+
+  function render(raw) {
+    lastRaw = raw;
+    var D = normalize(raw), seen = {}, owners = D.owners;
+    owners.forEach(function (o) {
+      o.groups.forEach(function (g) {
+        g.key = o.label + "/" + (g.goal ? g.goal.label : "");
+        g.states.forEach(function (st) { st.key = g.key + "/" + st.id; st.branches = foldList(st.branches, st.key); });
+      });
+    });
+    document.getElementById("h1").textContent = D.h1;
+    document.getElementById("sub").textContent = D.sub;
+    document.getElementById("note").textContent = D.note;
+    var c = document.getElementById("counts"); c.textContent = "";
+    D.counts.forEach(function (p) { var d = document.createElement("div"); var b = document.createElement("b"); b.textContent = p.n; var s = document.createElement("span"); s.textContent = p.label; d.appendChild(b); d.appendChild(s); c.appendChild(d); });
+    var holder = document.getElementById("tree"); holder.textContent = "";
+    if (!owners.length) return;
+    var svg = document.createElementNS(NS, "svg");
+    var edges = document.createElementNS(NS, "g"), nodes = document.createElementNS(NS, "g");
+
+    function node(col, y, label, k, key, title, fold) {
+      var g = document.createElementNS(NS, "g");
+      var sig = label + "|" + k + "|" + title;
+      seen[key] = sig;
+      g.setAttribute("class", k + (fold ? " fold" : "") + (prev && prev[key] !== sig ? " flash" : ""));
+      if (fold) g.addEventListener("click", function () { opened[fold] = 1; render(lastRaw); });
+      var r = document.createElementNS(NS, "rect");
+      r.setAttribute("x", X[col]); r.setAttribute("y", y - boxH / 2);
+      r.setAttribute("width", W[col]); r.setAttribute("height", boxH);
+      if (k === "goal" || k === "goalmet") { r.setAttribute("rx", 8); r.setAttribute("ry", 8); }
+      var t = document.createElementNS(NS, "text");
+      t.setAttribute("x", X[col] + 6); t.setAttribute("y", y + 0.5);
+      t.textContent = label;
+      if (k === "wait") {
+        var ring = document.createElementNS(NS, "rect");
+        ring.setAttribute("class", "ring");
+        ring.setAttribute("x", X[col] - 3); ring.setAttribute("y", y - boxH / 2 - 3);
+        ring.setAttribute("width", W[col] + 6); ring.setAttribute("height", boxH + 6);
+        g.appendChild(ring);
+      }
+      g.appendChild(r); g.appendChild(t);
+      if (title) { var tt = document.createElementNS(NS, "title"); tt.textContent = title; g.appendChild(tt); }
+      nodes.appendChild(g);
+    }
+    // The elbow turns just after the parent, so a line that skips a column runs clear of that column's boxes.
+    function edge(colA, yA, colB, yB) {
+      var x1 = X[colA] + W[colA], x2 = X[colB], mid = x1 + 9;
+      var p = document.createElementNS(NS, "path");
+      p.setAttribute("class", "edge");
+      p.setAttribute("d", "M" + x1 + " " + yA + "H" + mid + "V" + yB + "H" + x2);
+      edges.appendChild(p);
+    }
+
+    var y = top + boxH;
+    function lay(b) {
+      var first = y, last = y;
+      b.items.forEach(function (it) { it.y = y; last = y; y += rowH; });
+      b.y = (first + last) / 2;
+      y += gap;
+    }
+    owners.forEach(function (o) {
+      var kids = [];
+      o.groups.forEach(function (g) {
+        g.states.forEach(function (st) {
+          st.branches.forEach(lay);
+          st.y = (st.branches[0].y + st.branches[st.branches.length - 1].y) / 2;
+          if (!g.goal) kids.push(st.y);
+        });
+        g.y = (g.states[0].y + g.states[g.states.length - 1].y) / 2;
+        if (g.goal) kids.push(g.y);
+      });
+      o.y = (kids[0] + kids[kids.length - 1]) / 2;
+      y += ownerGap;
+    });
+    var height = y - gap - ownerGap + 10;
+    var rootY = (owners[0].y + owners[owners.length - 1].y) / 2;
+
+    COLS.forEach(function (name, i) {
+      var t = document.createElementNS(NS, "text");
+      t.setAttribute("class", "col"); t.setAttribute("x", X[i]); t.setAttribute("y", 10);
+      t.textContent = name; nodes.appendChild(t);
+    });
+
+    function branch(b, fromY) {
+      node(4, b.y, b.label, b.cls, b.key, b.title, b.fold);
+      edge(3, fromY, 4, b.y);
+      b.items.forEach(function (it) {
+        node(5, it.y, it.l, it.lc, b.key + "/" + it.l + "/5", it.t, it.fold);
+        edge(4, b.y, 5, it.y);
+        if (it.r) { node(6, it.y, it.r, it.rc, b.key + "/" + it.l + "/6", it.t); edge(5, it.y, 6, it.y); }
+      });
+    }
+    node(0, rootY, D.person.label, "person", "root", D.person.title);
+    owners.forEach(function (o) {
+      node(1, o.y, o.label, o.cls, o.label, o.title);
+      edge(0, rootY, 1, o.y);
+      o.groups.forEach(function (g) {
+        if (g.goal) { node(2, g.y, g.goal.label, g.goal.cls, g.key + "/goal", g.goal.title); edge(1, o.y, 2, g.y); }
+        g.states.forEach(function (st) {
+          node(3, st.y, st.label, st.cls, st.key, st.label + (g.goal ? ": " + g.goal.label : ""));
+          if (g.goal) edge(2, g.y, 3, st.y); else edge(1, o.y, 3, st.y);
+          st.branches.forEach(function (b) { branch(b, st.y); });
+        });
+      });
+    });
+
+    svg.setAttribute("viewBox", "0 0 " + VW + " " + height);
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", D.h1 + ": tree from person to agents, goals, states, branches, tickets and pull requests");
+    svg.appendChild(edges); svg.appendChild(nodes);
+    holder.appendChild(svg);
+    prev = seen;
+  }
+
+  // ----- live status line
+  var liveEl = document.getElementById("live"), liveText = document.getElementById("livetext");
+  var mode = "connecting", newest = 0;
+  function ago(ms) {
+    var m = Math.round((Date.now() - ms) / 60000);
+    if (m < 1) return "just now";
+    if (m < 60) return m + " min ago";
+    var h = Math.floor(m / 60);
+    return h < 24 ? h + " h " + (m % 60) + " min ago" : Math.floor(h / 24) + " d ago";
+  }
+  function status() {
+    liveEl.className = "live" + (mode === "live" ? " on" : "");
+    if (mode === "live") liveText.textContent = "Live. " + (newest ? "Last change " + ago(newest) + "." : "No changes yet.");
+    else if (mode === "connecting") liveText.textContent = "Connecting to live data";
+    else if (mode === "slow") liveText.textContent = "Live data can't be reached yet; what you see may be out of date.";
+    else liveText.textContent = "Live data is not available in this view, so there is nothing to show. Open the page on claude.ai.";
+  }
+
+  render(DATA);
+  status();
+  setInterval(status, 30000);
+
+  (async function () {
+    var slow = setTimeout(function () { if (mode === "connecting") { mode = "slow"; status(); } }, 10000);
+    var db = null;
+    try { db = window.claude && window.claude.use ? await window.claude.use("db") : null; } catch (e) { db = null; }
+    if (!db) { clearTimeout(slow); mode = "off"; status(); return; }
+    var meta = null, owners = null;
+    function stamp(v) { var t = Date.parse(str(v && v.at)); if (t && t > newest) newest = t; }
+    function redraw(fresh) {
+      if (fresh) { clearTimeout(slow); mode = "live"; }
+      var D = JSON.parse(JSON.stringify(meta || DATA));
+      D.owners = owners && owners.length ? JSON.parse(JSON.stringify(owners)) : DATA.owners;
+      if (!meta) { D.h1 = DATA.h1; D.sub = DATA.sub; D.note = DATA.note; D.counts = DATA.counts; D.person = DATA.person; }
+      try { render(D); status(); }
+      catch (e) { liveEl.className = "live"; liveText.textContent = "The page could not draw the live rows: " + (e && e.message); }
+    }
+    function fail() { clearTimeout(slow); mode = "off"; status(); }
+    db.doc("meta/page").onSnapshot(function (s) {
+      meta = s.exists ? s.data() : null; stamp(meta); redraw(!s.metadata.fromCache);
+    }, fail);
+    db.collection("owners").onSnapshot(function (s) {
+      owners = s.docs.map(function (d) { return d.data() || {}; }).sort(function (a, b) { return (Number(a.order) || 0) - (Number(b.order) || 0); });
+      owners.forEach(stamp); redraw(!s.metadata.fromCache);
+    }, fail);
+  })();
+})();
+</script>

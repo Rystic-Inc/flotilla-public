@@ -44,6 +44,8 @@ Work items (the plan, and each boat's branch and pull request after the boat is 
   flotilla work add "<title>" [--group <name>] [--goal <text>] [--note <text>] [--coordinator <id>]
   flotilla work set <id> [--state left|now|you|done] [--title <t>] [--group <g>] [--goal <g>] [--note <n>]
   flotilla work rm <id>
+  flotilla tree [--json | --html] [--remote]            the work tree: coordinator, goal, state, branch, item, pull request
+      flotilla tree --html > tree.html                 a copy of the /tree page that opens with no server
 
 Accounts and models
   flotilla account [ls]                                 your accounts and whether each is ready
@@ -72,10 +74,10 @@ Cloud
   flotilla cloud up [name] [--type <size>] [--port <n>] [--ttl <minutes>] [--default] [--open]
       Launch (or resume) a long-lived home boat running the page, coordinators, mailbox bridge, and check-ins.
   flotilla cloud status [--json]                        home boat status, service health, and persistence
-  flotilla cloud open [--forward] [--port <n>] [--no-open]   open the authenticated cloud page (or SSH port forward)
+  flotilla cloud open [--tree] [--forward] [--port <n>] [--no-open]   open the authenticated cloud page (--tree: the work tree)
   flotilla cloud down [--snapshot <name>] [--delete]    stop the home boat (keeps Boat disk snapshot) or --delete
   flotilla cloud use <remote|local>                     choose whether CLI commands target cloud by default
-      Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, sims, options, usage.
+      Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, sims, options, usage, tree.
 
 More
   flotilla ui [--port <n>] [--open]                     the page, without opening a browser unless --open
@@ -146,6 +148,7 @@ async function main(argv: string[]): Promise<void> {
       wait: { type: "boolean" },
       fresh: { type: "boolean" },
       json: { type: "boolean" },
+      html: { type: "boolean" },
       all: { type: "boolean" },
       last: { type: "string" },
       port: { type: "string" },
@@ -184,6 +187,7 @@ async function main(argv: string[]): Promise<void> {
       delete: { type: "boolean" },
       snapshot: { type: "string" },
       forward: { type: "boolean" },
+      tree: { type: "boolean" },
       default: { type: "boolean" },
       source: { type: "string" },
       "public-url": { type: "string" },
@@ -406,7 +410,7 @@ async function main(argv: string[]): Promise<void> {
     return cloudCommand(cloudFleet, positionals, values, openBrowser);
   }
 
-  const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "network", "sims", "options", "usage"]);
+  const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "network", "sims", "options", "usage", "tree"]);
   const { resolveRemoteTarget, RemoteClient } = await import("./remote.ts");
   const remoteTarget = REMOTE_COMMANDS.has(command)
     ? resolveRemoteTarget(config, { remote: Boolean(values.remote || leadingRemote), local: Boolean(values.local || leadingLocal) })
@@ -520,7 +524,32 @@ async function main(argv: string[]): Promise<void> {
         process.stdout.write((await import("./usage/tracker.ts")).renderReport(report) + "\n");
         return;
       }
+      case "tree":
+        return printTree(await remote.tree(), values);
     }
+  }
+  if (command === "tree") {
+    // Without the page's server, a coordinator's chat is read as idle; boats and items are read as the page reads them.
+    const { CoordinatorStore } = await import("./coordinator.ts");
+    const { WorkStore } = await import("./work.ts");
+    const { buildTree } = await import("./tree.ts");
+    const { glanceFleet } = await import("./checkin.ts");
+    let boats: import("./tree.ts").TreeBoat[] = [];
+    try {
+      const f = Fleet.open(config);
+      const list = (await f.list()).filter((b) => b.role !== "coordinator");
+      const glances = new Map((await glanceFleet(f, list)).map((g) => [g.name, g]));
+      boats = list.map((b) => ({ ...b, ...(glances.get(b.name) ? { glance: glances.get(b.name) } : {}) }));
+    } catch (e) {
+      process.stderr.write(`flotilla: the tree has no boats: ${(e as Error).message}\n`);
+    }
+    const coordinators = new CoordinatorStore().list().map((s) => ({
+      id: s.info.id,
+      name: s.info.name,
+      goal: (s.info as { goal?: { text: string; met?: boolean; setAt?: number; metAt?: number } }).goal ?? null,
+      createdAt: s.info.createdAt,
+    }));
+    return printTree(buildTree({ coordinators, boats, items: new WorkStore().list() }), values);
   }
 
   let fleet: Fleet;
@@ -709,6 +738,14 @@ async function workCommand(positionals: string[], values: Record<string, string 
     default:
       fail(`unknown work command ${sub}. Run \`flotilla help\`.`);
   }
+}
+
+/** `flotilla tree`: the tree as JSON, as a page that opens with no server, or as an outline. */
+async function printTree(tree: import("./tree.ts").Tree, values: Record<string, string | boolean | string[] | undefined>): Promise<void> {
+  if (values.json && values.html) fail("tree takes --json or --html, not both");
+  if (values.json) return void process.stdout.write(JSON.stringify(tree, null, 2) + "\n");
+  const { treeHtml, treeText } = await import("./tree.ts");
+  process.stdout.write(values.html ? treeHtml(tree) : treeText(tree));
 }
 
 main(process.argv.slice(2)).catch((e) => fail((e as Error).message));

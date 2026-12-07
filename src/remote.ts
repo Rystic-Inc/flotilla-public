@@ -214,6 +214,11 @@ export class RemoteClient {
     return this.call("GET", "/api/options");
   }
 
+  /** The work tree (src/tree.ts), as the cloud page draws it. */
+  tree(): Promise<import("./tree.ts").Tree> {
+    return this.call("GET", "/api/tree");
+  }
+
   usage(days?: number, fresh = true): Promise<UsageReport & { tracked: boolean }> {
     const q = days ? `?days=${encodeURIComponent(String(days))}` : "";
     return this.call(fresh ? "POST" : "GET", `/api/usage${q}`, fresh ? {} : undefined);
