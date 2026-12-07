@@ -26,7 +26,7 @@ An item is `{l, r, t, lc, rc, s}`.
 
 1. **One item, one place.** An item sits on the agent whose chat does the work, in one branch. It never appears twice on the page; it changes state in place.
 2. **`s` is always set:** `done`, `now`, `you` or `left`.
-3. **`l`** is the work's short name, 13 characters or fewer, not a ticket number.
+3. **`l`** is the work's short name, 26 characters or fewer, not a ticket number.
 4. **`lc`** is who it belongs to: `person` if the person asked for it or ruled on it, `agent` otherwise; `future` while `s` is `left`; `wait` while `s` is `you`.
 5. **`r` and `rc` come from this table and nowhere else:**
 

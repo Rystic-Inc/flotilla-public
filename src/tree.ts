@@ -106,7 +106,7 @@ export interface TreeInput {
 }
 
 // Column widths of the page, in characters (DISPLAY-RULES.md).
-const MAX = { agent: 14, goal: 17, branch: 16, item: 13 };
+const MAX = { agent: 28, goal: 34, branch: 32, item: 26 };
 const GONE = new Set(["stopped", "archived", "deleted"]);
 const FAILED = new Set(["failed", "error"]);
 const BY_HAND = "by-hand";
