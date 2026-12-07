@@ -567,6 +567,23 @@ flotilla work set w1a2b3c --state done --note "no PR needed"
 flotilla launch api --agent claude --item w1a2b3c --task "…"
 ```
 
+### The work tree
+
+The tree draws the whole fleet in black and white: you, each coordinator, its goal, the
+states (Done, Now, On you, Left), the branches of its plan, each item and its pull request.
+Running work has moving dashes, what waits on you is black with a ring, and a box that
+changed flashes. The rules for every box are in
+[`docs/work-tree/DISPLAY-RULES.md`](docs/work-tree/DISPLAY-RULES.md).
+
+- `/tree` on the page is live: it updates within seconds of a change, and after a restart
+  of the server. `flotilla cloud open --tree` opens it on the cloud page.
+- `GET /api/tree` (and `flotilla tree --json`) gives the rows as JSON.
+- `flotilla tree --html > tree.html` writes the same page with the tree in it. It opens
+  with no server, shows finished work, and ends with the tree as plain text.
+- `flotilla tree` prints that text. Add `--remote` to read the cloud page's tree.
+
+Secrets are redacted in all of them, as everywhere in flotilla.
+
 ## Usage and limits
 
 The page's **Usage** tab and `flotilla usage [--days <n>] [--json]` show, per

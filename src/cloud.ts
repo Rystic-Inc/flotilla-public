@@ -63,10 +63,10 @@ export function splitHostedUrl(rawUrl: string): { origin: string; hostToken?: st
  * - Flotilla's auth token travels in `#token=...` (URL fragment — never sent over HTTP or logged by proxies)
  *   and is exchanged immediately by the login page for an `HttpOnly; SameSite=Lax; Secure` session cookie.
  */
-export function buildCloudOpenUrl(origin: string, authToken: string, hostToken?: string): string {
+export function buildCloudOpenUrl(origin: string, authToken: string, hostToken?: string, path = "/"): string {
   const base = origin.replace(/\/+$/, "");
   const query = hostToken ? `?_token=${encodeURIComponent(hostToken)}` : "";
-  return `${base}/${query}#token=${encodeURIComponent(authToken)}`;
+  return `${base}${path}${query}#token=${encodeURIComponent(authToken)}`;
 }
 
 export interface CloudHomeConfigInput {
@@ -826,7 +826,7 @@ export async function cloudDown(fleet: Fleet, opts: CloudDownOptions = {}): Prom
 }
 
 /** Resolves the browser open URL for the configured cloud home boat. */
-export function resolveCloudOpen(config: Pick<Config, "cloud" | "envFiles">): {
+export function resolveCloudOpen(config: Pick<Config, "cloud" | "envFiles">, path = "/"): {
   url: string;
   openUrl: string;
   sandboxId?: string;
@@ -842,7 +842,7 @@ export function resolveCloudOpen(config: Pick<Config, "cloud" | "envFiles">): {
   const hostToken = cloud.hostToken ? resolveSecret(cloud.hostToken, env).trim() : undefined;
   return {
     url: cloud.url,
-    openUrl: buildCloudOpenUrl(cloud.url, authToken, hostToken),
+    openUrl: buildCloudOpenUrl(cloud.url, authToken, hostToken, path),
     sandboxId: cloud.sandboxId,
     port: cloud.port ?? CLOUD_DEFAULT_PORT,
     authToken,
@@ -920,11 +920,12 @@ export async function cloudCommand(
       return;
     }
     case "open": {
-      const resolved = resolveCloudOpen(fleet.config);
+      const page = values.tree ? "/tree" : "/";
+      const resolved = resolveCloudOpen(fleet.config, page);
       if (values.forward) {
         if (!resolved.sandboxId) throw new Error("cloud sandboxId is missing; run `flotilla cloud up`");
         const localPort = values.port !== undefined ? Number(values.port) : resolved.port;
-        const localUrl = `http://127.0.0.1:${localPort}/#token=${encodeURIComponent(resolved.authToken)}`;
+        const localUrl = `http://127.0.0.1:${localPort}${page}#token=${encodeURIComponent(resolved.authToken)}`;
         out(`forwarding 127.0.0.1:${localPort} -> ${resolved.sandboxId}:${resolved.port} via boat ssh...`);
         out(localUrl);
         if (!values["no-open"]) openBrowser(localUrl);
