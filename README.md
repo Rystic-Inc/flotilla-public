@@ -640,9 +640,10 @@ today's figure.
   operator's. What the coordinator sends a boat is the operator's word and goes
   from your machine to the boat directly, never over the relay. With the default
   built-in mailbox, no boat holds a relay key and the host sets the sender from
-  the boat it polled; with `flotilla relay up`, boats that can launch boats hold
-  the relay workspace key so their children can join the workspace, which is
-  another reason coordinator messages never travel through the relay.
+  the boat it polled; with `flotilla relay up`, only your machine (or your
+  cloud home boat) holds the relay workspace key: it registers each boat and
+  gives that boat only its own agent token, including the children of boats
+  that launch boats.
 
 ### What a boat can and cannot reach
 

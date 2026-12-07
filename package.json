@@ -4,13 +4,13 @@
   "description": "Launch coding agents in Boat sandboxes, let them talk over Agent Relay, and watch and steer them from one place.",
   "license": "Apache-2.0",
   "author": "Rystic, Inc.",
-  "homepage": "https://github.com/Rystic-Inc/flotilla#readme",
+  "homepage": "https://github.com/Rystic-Inc/flotilla-public#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Rystic-Inc/flotilla.git"
+    "url": "git+https://github.com/Rystic-Inc/flotilla-public.git"
   },
   "bugs": {
-    "url": "https://github.com/Rystic-Inc/flotilla/issues"
+    "url": "https://github.com/Rystic-Inc/flotilla-public/issues"
   },
   "keywords": [
     "flotilla",

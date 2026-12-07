@@ -10,7 +10,7 @@ Thanks for your interest in contributing to Flotilla!
 ## Local setup
 
 ```bash
-git clone https://github.com/Rystic-Inc/flotilla.git
+git clone https://github.com/Rystic-Inc/flotilla-public.git
 cd flotilla
 npm ci
 npm run typecheck

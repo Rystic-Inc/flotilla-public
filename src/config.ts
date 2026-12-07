@@ -102,6 +102,8 @@ export interface Pack {
    * model keys also come through Boat's AI credentials proxy.
    */
   canLaunch?: boolean;
+  /** Keep GH_TOKEN / GITHUB_TOKEN set while `prepare` runs in `flotilla pack build` (off by default). */
+  prepareWithGitHubToken?: boolean;
   /** Outbound network policy override for boats of this pack. */
   network?: NetworkConfig;
   /** Extra allowed domains, wildcards, or public CIDRs added to the allow-list for boats of this pack. */

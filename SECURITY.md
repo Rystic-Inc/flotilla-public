@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in Flotilla, please report it privately to the maintainers (via GitHub Security Advisories on `Rystic-Inc/flotilla`) rather than opening a public issue. Include reproduction steps and the affected commit or version.
+If you discover a security vulnerability in Flotilla, please report it privately to the maintainers (via GitHub Security Advisories on `Rystic-Inc/flotilla-public`) rather than opening a public issue. Include reproduction steps and the affected commit or version.
 
 ---
 

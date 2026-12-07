@@ -44,6 +44,7 @@ import {
   type SteerFrom,
   type StoredImage,
 } from "../coordinator.ts";
+import { trustCommand } from "../env.ts";
 import { Fleet, type BoatInfo } from "../fleet.ts";
 import { DELIVERY_TIMING } from "../relay/bridge.ts";
 import type { RelayHub, RelayMessage } from "../relay/hub.ts";
@@ -653,6 +654,7 @@ interface Seat {
 const USAGE_STALE_MS = 45_000;
 /** With no page open, boats are still read this often, so one that expires loses little. */
 const USAGE_SWEEP_MS = 5 * 60_000;
+const LIMITS_SWEEP_MS = 60_000;
 
 export async function serveUi(
   initialFleet: Fleet | undefined,
@@ -817,6 +819,10 @@ export async function serveUi(
     });
   };
   let sweep: NodeJS.Timeout | undefined;
+  // Boats that launch boats hold a key that can reach Boat directly, so the host also
+  // re-checks boat.maxDepth / boat.maxBoats on a timer, not only when it launches.
+  const limits = setInterval(() => void Promise.resolve().then(() => fleet?.enforceLimits()).catch(() => {}), LIMITS_SWEEP_MS);
+  limits.unref();
   let routing = Promise.resolve();
   /** The boats as last listed, for routing a relay message while Boat does not answer. */
   let knownBoats: BoatInfo[] = [];
@@ -1397,7 +1403,7 @@ export async function serveUi(
         }
         try {
           // A credential this machine already holds is read from it; any other is the secret typed in.
-          const held = kind?.source && !body.secret ? { ref: { fromCommand: kind.source } } : { secret: String(body.secret ?? "") };
+          const held = kind?.source && !body.secret ? (trustCommand(kind.source), { ref: { fromCommand: kind.source } }) : { secret: String(body.secret ?? "") };
           addAccount(config, { name, kind, variables, ...held, replace, claudeConfigDir: body.claudeConfigDir ? String(body.claudeConfigDir) : undefined }, opts.secrets);
         } catch (e) {
           return send(res, 400, { error: (e as Error).message });
@@ -1862,6 +1868,7 @@ export async function serveUi(
         closing = true;
         relayOff?.();
         clearInterval(sweep);
+        clearInterval(limits);
         clearTimeout(lookTimer);
         server.closeAllConnections();
         server.close(() => resolve());
