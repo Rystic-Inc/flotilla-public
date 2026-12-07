@@ -48,6 +48,7 @@ export const CLOUD_SECRETS_DIR = "~/.config/flotilla/secrets";
 const LIVE_STATES = new Set(["ready", "idle", "running"]);
 const ARCHIVED_STATES = new Set(["archived", "stopped"]);
 const HOME_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const CLOUD_TYPES: readonly string[] = ["small", "default", "large", "xlarge"];
 
 /** Boat API scopes granted to the cloud home boat: launch/operate its own worker boats, never admin or network widening. */
 export function cloudKeyActions(config: Pick<Config, "rystic">): string[] {
@@ -473,9 +474,78 @@ async function waitForRemoteHealth(
   throw new Error(`cloud Flotilla at ${origin} did not become ready within ${Math.round(timeoutMs / 1000)}s (${lastError})`);
 }
 
+/** Polls until a boat asked to stop is stopped, which is when Boat has snapshotted its disk and it can be resumed. */
+async function waitStopped(fleet: Fleet, id: string, timeoutMs = 600_000): Promise<Sandbox> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const sb = await fleet.boat.get(id);
+    if (ARCHIVED_STATES.has(sb.state)) return sb;
+    if (["error", "failed", "deleted"].includes(sb.state)) throw new Error(`home boat ${id} is ${sb.state} after it was asked to stop${sb.error ? `: ${sb.error}` : ""}`);
+    if (Date.now() > deadline) {
+      throw new Error(`home boat ${id} was still ${sb.state} ${Math.round(timeoutMs / 1000)}s after it was asked to stop; once it is stopped, run \`flotilla cloud up\` again to resume it`);
+    }
+    await new Promise((r) => setTimeout(r, fleet.pollMs));
+  }
+}
+
+/**
+ * Moves the home boat to another machine size and keeps its disk. A running boat
+ * is stopped, so Boat snapshots its disk, then it is resumed from that snapshot on
+ * the new size. If Boat refuses the new size (the plan does not allow it, or the
+ * data does not fit a smaller one), the boat is resumed on its old size so it is
+ * not left stopped, and a warning says so.
+ */
+async function resizeHomeBoat(
+  fleet: Fleet,
+  sb: Sandbox,
+  size: { from: string; to: string },
+  ttl: { ttlSeconds?: number | null },
+  log: (line: string) => void,
+  warnings: string[],
+): Promise<{ sandbox: Sandbox; resized: boolean }> {
+  if (LIVE_STATES.has(sb.state)) {
+    log(`Stopping cloud home boat ${sb.name} (${sb.id}) to resize it from ${size.from} to ${size.to}; Boat snapshots its disk...`);
+    await fleet.boat.stop(sb.id);
+    await waitStopped(fleet, sb.id);
+  }
+  log(`Resuming cloud home boat ${sb.name} (${sb.id}) on ${size.to} from its disk snapshot...`);
+  try {
+    await fleet.boat.resume(sb.id, { ...ttl, type: size.to });
+  } catch (e) {
+    const refused = (e as Error).message;
+    log(`Boat would not resume it on ${size.to}; resuming it on ${size.from}...`);
+    try {
+      await fleet.boat.resume(sb.id, ttl);
+    } catch (e2) {
+      throw new Error(`home boat ${sb.id} is stopped: Boat would not resume it on ${size.to} (${refused}) nor on ${size.from} (${(e2 as Error).message}); its disk is kept in its snapshot`);
+    }
+    warnings.push(`home boat was not resized: Boat would not resume it on ${size.to} (${refused}), so it was resumed on ${size.from} with its disk`);
+    return { sandbox: await fleet.boat.waitReady(sb.id), resized: false };
+  }
+  return { sandbox: await fleet.boat.waitReady(sb.id), resized: true };
+}
+
+/** A command that sets `boat.maxBoats` in the home boat's config, leaving the rest of the config as it is. */
+export function cloudMaxBoatsScript(maxBoats: number): string {
+  if (!Number.isInteger(maxBoats) || maxBoats < 1) throw new Error(`maxBoats must be a whole number, 1 or more (got ${maxBoats})`);
+  const js = [
+    'const fs=require("fs"),f=process.env.HOME+"/.config/flotilla/config.json";',
+    'const c=JSON.parse(fs.readFileSync(f,"utf8"));',
+    `c.boat={...c.boat,maxBoats:${maxBoats}};`,
+    'fs.writeFileSync(f+".tmp",JSON.stringify(c,null,2)+"\\n",{mode:0o600});fs.renameSync(f+".tmp",f);',
+  ].join("");
+  return `node -e '${js}'`;
+}
+
 export interface CloudUpOptions {
   name?: string;
+  /**
+   * Machine size. A new home boat defaults to the config's boat.type. An existing home boat of another
+   * size is resized to it, keeping its disk; without it, an existing home boat keeps its size.
+   */
   type?: "small" | "default" | "large" | "xlarge";
+  /** The home boat's `boat.maxBoats`: the most boats its fleet holds at once. Saved as `cloud.maxBoats` and set on each `cloud up`. */
+  maxBoats?: number;
   port?: number;
   /** Lifetime in seconds; omit (undefined) for no auto-stop on paid Boat plans. */
   ttlSeconds?: number | null;
@@ -495,7 +565,7 @@ export interface CloudUpOptions {
 }
 
 export interface CloudUpResult {
-  action: "created" | "reused" | "resumed";
+  action: "created" | "reused" | "resumed" | "resized";
   sandboxId: string;
   name: string;
   state: string;
@@ -503,6 +573,23 @@ export interface CloudUpResult {
   openUrl: string;
   port: number;
   warnings: string[];
+  /** What `type` did to an existing home boat: its size before and after (the same when it was already that size). */
+  resize?: { from: string; to: string };
+  /** The `boat.maxBoats` set on the home boat by this run. */
+  maxBoats?: number;
+}
+
+/** The lines `flotilla cloud up` prints about what it did. */
+export function cloudUpReport(r: CloudUpResult): string[] {
+  return [
+    `cloud home boat ${r.name} (${r.sandboxId}) ${r.action}`,
+    ...(r.resize ? [`  type:    ${r.resize.from === r.resize.to ? `already ${r.resize.to}` : `${r.resize.from} -> ${r.resize.to} (disk kept)`}`] : []),
+    ...(r.maxBoats !== undefined ? [`  boats:   at most ${r.maxBoats} at once (boat.maxBoats on the home boat)`] : []),
+    `  url:     ${r.url}`,
+    `  open:    flotilla cloud open`,
+    `  cli:     flotilla --remote ls   (or \`flotilla cloud use remote\`)`,
+    `  state:   persisted on the home boat via Boat disk snapshots`,
+  ];
 }
 
 /** Launches (or reuses / resumes) the long-lived cloud home boat running the full Flotilla stack. */
@@ -513,7 +600,16 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     throw new Error(`cloud home boat name ${JSON.stringify(name)} must be lower-case letters, digits and dashes, at most 40`);
   }
   const port = opts.port ?? config.cloud?.port ?? CLOUD_DEFAULT_PORT;
+  if (opts.type !== undefined && !CLOUD_TYPES.includes(opts.type)) {
+    throw new Error(`--type must be one of ${CLOUD_TYPES.join(", ")} (got ${JSON.stringify(opts.type)})`);
+  }
+  // The home boat's size: --type, else the config's boat.type, else Boat's default. A new home boat is made
+  // at it; an existing one of another size is resized only when --type asks, so a plain `cloud up` never stops it.
   const type = opts.type ?? config.boat.type ?? CLOUD_DEFAULT_TYPE;
+  const maxBoats = opts.maxBoats ?? config.cloud?.maxBoats;
+  if (maxBoats !== undefined && (!Number.isInteger(maxBoats) || maxBoats < 1)) {
+    throw new Error(`--max-boats must be a whole number, 1 or more (got ${maxBoats})`);
+  }
   const store = opts.secrets ?? defaultStore();
   const save = opts.saveConfig ?? saveConfig;
   const fetchImpl = opts.fetch ?? fetch;
@@ -525,15 +621,45 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
 
   // Reuse or resume an existing home boat while keeping all disk state intact.
   if (existing && (LIVE_STATES.has(existing.state) || ARCHIVED_STATES.has(existing.state))) {
-    let action: "reused" | "resumed" = "reused";
+    let action: CloudUpResult["action"] = "reused";
     let sandbox = existing;
-    if (ARCHIVED_STATES.has(existing.state)) {
-      log(`Resuming cloud home boat ${existing.name} (${existing.id}) from its Boat disk snapshot...`);
-      await fleet.boat.resume(existing.id, opts.ttlSeconds !== undefined ? { ttlSeconds: opts.ttlSeconds } : {});
-      sandbox = await fleet.boat.waitReady(existing.id);
-      action = "resumed";
+    let resize: CloudUpResult["resize"];
+    const ttl = opts.ttlSeconds !== undefined ? { ttlSeconds: opts.ttlSeconds } : {};
+    const from = opts.type ? existing.type ?? (await fleet.boat.get(existing.id)).type : existing.type;
+    if (opts.type && !from) warnings.push(`Boat did not say what size the home boat is, so it was not resized to ${opts.type}`);
+    if (!opts.type && from && config.boat.type && from !== config.boat.type) {
+      warnings.push(
+        `the home boat is ${from} but boat.type in the config is ${config.boat.type}; it was not resized. Pass --type ${config.boat.type} to resize it (it is stopped and resumed on that size, keeping its disk)`,
+      );
+    }
+    if (opts.type && from && from !== opts.type) {
+      const r = await resizeHomeBoat(fleet, existing, { from, to: opts.type }, ttl, log, warnings);
+      sandbox = r.sandbox;
+      action = r.resized ? "resized" : "resumed";
+      if (r.resized) {
+        resize = { from, to: sandbox.type ?? opts.type };
+        if (resize.to !== opts.type) warnings.push(`Boat reports the home boat as ${resize.to} after resizing it to ${opts.type}`);
+      }
     } else {
-      log(`Reusing running cloud home boat ${existing.name} (${existing.id})...`);
+      if (opts.type && from) resize = { from, to: from };
+      if (ARCHIVED_STATES.has(existing.state)) {
+        log(`Resuming cloud home boat ${existing.name} (${existing.id}) from its Boat disk snapshot...`);
+        await fleet.boat.resume(existing.id, ttl);
+        sandbox = await fleet.boat.waitReady(existing.id);
+        action = "resumed";
+      } else {
+        log(`Reusing running cloud home boat ${existing.name} (${existing.id})...`);
+      }
+    }
+
+    // Set the home boat's boat.maxBoats; the service restart below makes its fleet take it.
+    let appliedMaxBoats: number | undefined;
+    if (maxBoats !== undefined) {
+      const set = await fleet.boat
+        .exec(sandbox.id, cloudMaxBoatsScript(maxBoats), 30)
+        .catch((e) => ({ exitCode: -1, stdout: "", stderr: (e as Error).message }));
+      if (set.exitCode === 0) appliedMaxBoats = maxBoats;
+      else warnings.push(`could not set boat.maxBoats to ${maxBoats} on the cloud home boat: ${(set.stderr || set.stdout).trim().slice(-300)}`);
     }
 
     const hosted = await fleet.boat.hostPort(sandbox.id, { port, localhost: true, title: "Flotilla" });
@@ -617,6 +743,7 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
       authToken: authRef,
       ...(hostRef ? { hostToken: hostRef } : {}),
       ...(opts.defaultRemote !== undefined ? { defaultRemote: opts.defaultRemote } : {}),
+      ...(maxBoats !== undefined ? { maxBoats } : {}),
     };
     save(config);
 
@@ -629,6 +756,8 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
       openUrl: buildCloudOpenUrl(origin, authToken, hostToken),
       port,
       warnings,
+      ...(resize ? { resize } : {}),
+      ...(appliedMaxBoats !== undefined ? { maxBoats: appliedMaxBoats } : {}),
     };
   }
 
@@ -740,6 +869,7 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     person: fleet.person,
     home: newHomeId(),
   });
+  if (maxBoats !== undefined) homeConfig.boat.maxBoats = maxBoats;
 
   // The bundle is bigger than the 256 KB Boat takes inline with a create, so it is uploaded once the boat is up.
   const bundle = gitSource ? undefined : bundleLocalFlotilla();
@@ -843,6 +973,7 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
       authToken: authRef,
       ...(hostRef ? { hostToken: hostRef } : {}),
       ...(opts.defaultRemote !== undefined ? { defaultRemote: opts.defaultRemote } : {}),
+      ...(maxBoats !== undefined ? { maxBoats } : {}),
     };
     config.cloud = cloud;
     save(config);
@@ -856,6 +987,7 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
       openUrl: buildCloudOpenUrl(origin, authToken, hostToken),
       port,
       warnings,
+      ...(maxBoats !== undefined ? { maxBoats } : {}),
     };
   } catch (e) {
     // Clean up partially created home boat + scoped key on setup failure so nothing leaks.
@@ -1047,6 +1179,7 @@ export async function cloudCommand(
       const r = await cloudUp(fleet, {
         name: rest[0],
         type: values.type,
+        maxBoats: values["max-boats"] !== undefined ? Number(values["max-boats"]) : undefined,
         port: values.port !== undefined ? Number(values.port) : undefined,
         ttlSeconds,
         defaultRemote: values.default ? true : undefined,
@@ -1055,11 +1188,7 @@ export async function cloudCommand(
       });
       for (const w of r.warnings) err(`warning: ${w}`);
       if (values.json) return out(JSON.stringify({ ...r, openUrl: undefined }, null, 2));
-      out(`cloud home boat ${r.name} (${r.sandboxId}) ${r.action}`);
-      out(`  url:     ${r.url}`);
-      out(`  open:    flotilla cloud open`);
-      out(`  cli:     flotilla --remote ls   (or \`flotilla cloud use remote\`)`);
-      out(`  state:   persisted on the home boat via Boat disk snapshots`);
+      for (const line of cloudUpReport(r)) out(line);
       if (values.open) openBrowser(r.openUrl);
       return;
     }

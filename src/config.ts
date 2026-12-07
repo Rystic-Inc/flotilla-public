@@ -152,6 +152,8 @@ export interface CloudConfig {
   defaultRemote?: boolean;
   /** Optional saved snapshot name created for long-term persistence beyond Boat's 14-day retention. */
   snapshot?: string;
+  /** The home boat's `boat.maxBoats`, set by `cloud up --max-boats` and written to the home boat on each `cloud up`. */
+  maxBoats?: number;
 }
 
 export interface Config {
