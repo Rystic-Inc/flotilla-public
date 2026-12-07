@@ -1,0 +1,374 @@
+// The fleet's operations as tools, defined once: the MCP server and the
+// coordinator embedded in the UI both serve exactly these.
+import { z } from "zod";
+import type { AgentEvent } from "./boat.ts";
+import { launchChoices } from "./catalog.ts";
+import { glanceFleet } from "./checkin.ts";
+import type { Config } from "./config.ts";
+import type { BoatInfo, Fleet } from "./fleet.ts";
+import { redactDeep } from "./redact.ts";
+import { SIMULATORS, isRysticEnabled } from "./simulators.ts";
+
+/** Who is calling a tool and how long they will wait. */
+export interface ToolContext {
+  /** Ends a long wait early; only the coordinator's own turns pass one. */
+  signal?: AbortSignal;
+  /** The coordinator calling: it launches boats as its own, and may not steer another coordinator's. */
+  coordinator?: string;
+  /** Tells the caller's check-ins it saw this turn end, so they do not report it again. */
+  acknowledge?: (boat: string, promptId: string) => void;
+}
+
+/** The longest one wait runs, so a coordinator waiting on one boat still looks over the others. */
+export const WAIT_MAX_SECONDS = 600;
+/** Said when a prompt found the boat's conversation stuck and reset it first. */
+const RESET_NOTE =
+  'The boat\'s conversation was stuck: its last turn had failed with "Operation aborted", a fault in Boat\'s agent server that fails every later turn too. Flotilla reset it before this turn and told the agent its previous turn was cut off.';
+
+/** Why a wait came back with turns still running: the signal's reason (the person or the page), or its time ran out. */
+function stoppedNote(signal: AbortSignal | undefined, seconds: number): string {
+  if (signal?.aborted) {
+    return signal.reason === "page"
+      ? "Stopped waiting early because news from your boats arrived; it follows as a [check-in] or [relay] message, which is not from the person. Turns still running carry on."
+      : "Stopped waiting early because the person sent a message, which follows. Turns still running carry on.";
+  }
+  const span = seconds >= 60 && seconds % 60 === 0 ? `${seconds / 60} minute${seconds === 60 ? "" : "s"}` : `${seconds} seconds`;
+  return `Waited ${span}${seconds >= WAIT_MAX_SECONDS ? ", the longest one wait runs" : ""}. Turns still running carry on: look at your other boats, then wait again.`;
+}
+
+const waitSeconds = (asked: unknown): number => Math.max(1, Math.min(typeof asked === "number" ? asked : WAIT_MAX_SECONDS, WAIT_MAX_SECONDS));
+
+export interface WaitAnyResult {
+  ended: { name: string; status: string; text: string; error?: string }[];
+  still_working: string[];
+  not_running: { name: string; status: string; reason?: string }[];
+  note?: string;
+}
+
+/**
+ * Waits for the first of these boats' turns to end, by default every boat of
+ * the coordinator's with a turn running. Boats with no turn running are listed
+ * as they are. A turn whose end it reports is acknowledged.
+ */
+export async function waitAny(
+  fleet: Fleet,
+  names: string[] | undefined,
+  opts: { coordinator?: string; timeoutMs: number; signal?: AbortSignal; pollMs?: number; acknowledge?: (boat: string, promptId: string) => void },
+): Promise<WaitAnyResult> {
+  const all = await fleet.list();
+  const boats: BoatInfo[] = [];
+  for (const n of names ?? []) {
+    const b = all.find((x) => x.name === n);
+    if (!b) throw new Error(`no boat named ${n}`);
+    boats.push(b);
+  }
+  if (!names?.length) boats.push(...all.filter((b) => b.role !== "coordinator" && (!opts.coordinator || b.coordinator === opts.coordinator)));
+  const glances = await glanceFleet(fleet, boats);
+  const running = glances.filter((g) => g.working && g.promptId);
+  const not_running = glances
+    .filter((g) => !running.includes(g))
+    .map((g) => {
+      if (g.promptId) opts.acknowledge?.(g.name, g.promptId);
+      return { name: g.name, status: g.status ?? "idle", ...(g.reason ? { reason: g.reason } : {}) };
+    });
+  if (!running.length) return { ended: [], still_working: [], not_running, note: "None of these boats has a turn running." };
+  const ids = new Map(boats.map((b) => [b.name, b.id]));
+  const deadline = Date.now() + opts.timeoutMs;
+  for (;;) {
+    const runs = await Promise.all(running.map(async (g) => ({ g, run: await fleet.boat.promptStatus(ids.get(g.name)!, g.promptId!).catch(() => undefined) })));
+    const done = runs.filter((r) => r.run?.done);
+    if (done.length) {
+      const ended = await Promise.all(
+        done.map(async ({ g, run }) => {
+          const text = clip(await fleet.lastResponse(g.name, run!.conversationId).catch(() => ""), 3000);
+          const error = run!.status === "finished" ? undefined : await fleet.turnError(g.name, g.promptId!, run!.conversationId).catch(() => undefined);
+          opts.acknowledge?.(g.name, g.promptId!);
+          return { name: g.name, status: run!.status, text, ...(error ? { error } : {}) };
+        }),
+      );
+      return { ended, still_working: running.filter((g) => !ended.some((e) => e.name === g.name)).map((g) => g.name), not_running };
+    }
+    const still_working = running.map((g) => g.name);
+    if (opts.signal?.aborted) return { ended: [], still_working, not_running, note: stoppedNote(opts.signal, 0) };
+    if (Date.now() >= deadline) return { ended: [], still_working, not_running, note: stoppedNote(undefined, Math.round(opts.timeoutMs / 1000)) };
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.max(0, Math.min(opts.pollMs ?? 5000, deadline - Date.now())));
+      opts.signal?.addEventListener("abort", done, { once: true });
+    });
+  }
+}
+
+export interface FleetTool {
+  name: string;
+  description: string;
+  shape: z.ZodRawShape;
+  run(fleet: Fleet, args: any, ctx?: ToolContext): Promise<unknown>;
+}
+
+function clip(s: string, n: number): string {
+  return s.length > n ? s.slice(0, n) + ` … (${s.length - n} more characters)` : s;
+}
+
+/** What a tool call was given, in a line: harnesses differ in which field holds it. */
+export function toolInput(input: unknown): string {
+  if (!input || typeof input !== "object") return String(input ?? "");
+  const i = input as Record<string, unknown>;
+  for (const key of ["command", "description", "file_path", "path"]) {
+    if (typeof i[key] === "string" && i[key]) return i[key] as string;
+  }
+  return JSON.stringify(input);
+}
+
+/** One line per event, short enough to read fifty at a time. */
+export function describeEvent(e: AgentEvent): string | null {
+  switch (e.kind) {
+    case "prompt":
+      return `asked: ${clip(e.text, 300)}${e.error ? `\n  failed: ${clip(e.error, 300)}` : ""}`;
+    case "steer":
+      return `told mid-turn: ${clip(e.text, 300)}`;
+    case "response": {
+      const tools = e.tools.map((t) => {
+        return `  ran ${t.name}: ${clip(toolInput(t.input), 160)}`;
+      });
+      const said = e.text.trim() ? [`said: ${clip(e.text.trim(), 600)}`] : [];
+      return [...tools, ...said].join("\n") || null;
+    }
+    case "done":
+      return `turn ${e.status}`;
+    case "error":
+      return `error: ${e.message}`;
+    case "lost":
+      return `live stream lost (${e.message}); reopening it, the turn carries on`;
+    default:
+      return null;
+  }
+}
+
+/** Builds the fleet tools for the current config; Rystic simulator params and tools appear only when enabled. */
+export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
+  const rysticOn = isRysticEnabled(config);
+  const launchShape: z.ZodRawShape = {
+    name: z.string().describe("Short lower-case name, e.g. api-tests"),
+    agent: z.string().optional().describe("Agent preset or harness from fleet_options"),
+    harness: z.string().optional().describe("claude, codex, antigravity, pi, opencode, prime or kimi"),
+    model: z.string().optional().describe("A model id from fleet_options, or a distinct part of one, e.g. neon"),
+    effort: z.string().optional().describe("Reasoning effort, e.g. low, medium, high"),
+    accounts: z
+      .array(z.string())
+      .optional()
+      .describe("Account names from fleet_options (model accounts and/or service credentials such as linear or github; naming only a service account keeps the default model account)"),
+    pack: z.string().optional().describe("Starter workspace (pack) name from fleet_options, or 'none' for a blank machine"),
+    ...(rysticOn
+      ? {
+          sims: z
+            .array(z.string())
+            .optional()
+            .describe("Opt-in Rystic simulators to start on the boat, e.g. [\"stripe\", \"slack\"]. Do not pass the boat's own model vendor unless specifically testing it."),
+        }
+      : {}),
+    task: z.string().optional().describe("First prompt for the agent"),
+    type: z.enum(["small", "default", "large", "xlarge"]).optional(),
+    ttl_minutes: z.number().positive().max(1440).optional().describe("Minutes before the boat is removed (at most 1440)"),
+    network: z.enum(["allow", "open", "deny"]).optional().describe("Outbound network policy: allow (default allow-list), open (unrestricted, opt-in), or deny"),
+    network_allow: z
+      .array(z.string())
+      .optional()
+      .describe("Extra outbound hostnames, wildcards, or public CIDRs added to this boat's allow-list (service accounts with declared hosts add theirs automatically)"),
+    allow_env_files: z.boolean().optional().describe("Explicitly opt in to sending the pack's envFiles as real secrets (off by default)"),
+  };
+
+  return [
+    {
+      name: "fleet_list",
+      description:
+        "List the boats in the fleet: name, state (idle, running, ...), agent harness, model, accounts, when each expires, and whose it is (`coordinator`: you, none, or another coordinator). You see your own boats and those no coordinator has; all: true lists other coordinators' boats too.",
+      shape: { all: z.boolean().optional().describe("Also list other coordinators' boats") },
+      run: async (fleet, a, ctx) => {
+        const boats = await fleet.list();
+        const me = ctx?.coordinator;
+        if (!me) return boats;
+        return boats
+          .filter((b) => b.role !== "coordinator" && (a?.all || !b.coordinator || b.coordinator === me))
+          .map((b) => ({ ...b, coordinator: b.coordinator === me ? "you" : (b.coordinator ?? "none") }));
+      },
+    },
+    {
+      name: "fleet_options",
+      description: rysticOn
+        ? "Show what a boat can be launched with: agent presets (harness + model + accounts), the accounts and what each is, the models each harness can run on those accounts, packs, and optional Rystic simulators."
+        : "Show what a boat can be launched with: agent presets (harness + model + accounts), the accounts and what each is, the models each harness can run on those accounts, and packs.",
+      shape: {},
+      run: async (fleet) => {
+        const choices = launchChoices(fleet.config, await fleet.catalog(), (name) => fleet.accountProblem(name));
+        return {
+          agents: fleet.config.agents,
+          accounts: Object.fromEntries(
+            choices.accounts.map(({ name, label, vendor, billing, ready, why, hosts }) => {
+              const packs =
+                billing === "none"
+                  ? Object.entries(fleet.config.packs)
+                      .filter(([, p]) => p.accounts?.includes(name))
+                      .map(([packName]) => packName)
+                  : undefined;
+              return [
+                name,
+                {
+                  is: label,
+                  vendor,
+                  billing,
+                  available: ready,
+                  ...(hosts?.length ? { hosts } : {}),
+                  ...(packs !== undefined ? { packs } : {}),
+                  ...(why ? { why } : {}),
+                },
+              ];
+            }),
+          ),
+          // Only what an account here can run; a model takes the first account listed unless told otherwise.
+          harnesses: Object.fromEntries(
+            choices.harnesses
+              .map((h) => [h.id, { default: h.default, ...(h.effort ? { default_effort: h.effort } : {}), models: Object.fromEntries(h.models.filter((m) => !m.needs).map((m) => [m.id, m.accounts.join(", ")])) }] as const)
+              .filter(([, h]) => Object.keys(h.models).length),
+          ),
+          packs: Object.keys(fleet.config.packs),
+          ...(isRysticEnabled(fleet.config)
+            ? {
+                simulators: Object.fromEntries(
+                  SIMULATORS.map((s) => [s.id, { label: s.label, hosts: s.hosts, ...(s.modelVendor ? { model_vendor: s.modelVendor } : {}) }]),
+                ),
+              }
+            : {}),
+        };
+      },
+    },
+    {
+      name: "fleet_launch",
+      description: rysticOn
+        ? "Launch a new boat (a cloud sandbox running one coding agent). Give a name and any of: an agent preset, a harness, a model. A model alone picks its harness; a harness alone gets its default model; the account is the first that can run the model unless `accounts` names one. Pass `sims` (e.g. [\"stripe\", \"slack\"]) to include Rystic simulators (using your Rystic API key; no real third-party vendor API keys needed). `task` is sent as the first prompt. Returns the boat and, with a task, the prompt_id to wait on."
+        : "Launch a new boat (a cloud sandbox running one coding agent). Give a name and any of: an agent preset, a harness, a model. A model alone picks its harness; a harness alone gets its default model; the account is the first that can run the model unless `accounts` names one. `task` is sent as the first prompt. Returns the boat and, with a task, the prompt_id to wait on.",
+      shape: launchShape,
+      run: async (fleet, a, ctx) => {
+        const networkAllow = [
+          ...(Array.isArray(a.network_allow) ? a.network_allow : []),
+          ...(Array.isArray(a.networkAllow) ? a.networkAllow : []),
+        ];
+        const r = await fleet.launch({
+          ...a,
+          ttlSeconds: a.ttl_minutes ? Math.round(a.ttl_minutes * 60) : undefined,
+          allowEnvFiles: a.allow_env_files,
+          ...(networkAllow.length ? { networkAllow } : {}),
+          ...(ctx?.coordinator ? { coordinator: ctx.coordinator } : {}),
+        });
+        return { boat: r.name, id: r.id, state: r.state, harness: r.harness, model: r.model, accounts: r.accounts, ...(r.sims?.length ? { sims: r.sims } : {}), ...(r.network ? { network: r.network } : {}), prompt_id: r.turn?.promptId, ...(r.warnings ? { warnings: r.warnings } : {}) };
+      },
+    },
+    ...(rysticOn
+      ? [
+          {
+            name: "fleet_simulators",
+            description: "List the hosted HTTPS dashboard URLs for the Rystic simulators running on a boat.",
+            shape: { name: z.string().describe("Boat name") },
+            run: async (fleet: Fleet, a: any) => fleet.simulatorUis(a.name),
+          },
+        ]
+      : []),
+    {
+      name: "fleet_prompt",
+      description: "Give a boat's agent a new task or follow-up when it is idle. Continues its conversation unless fresh is true. Returns a prompt_id for fleet_wait.",
+      shape: { name: z.string(), text: z.string(), fresh: z.boolean().optional().describe("Start a new conversation with no memory of the last") },
+      run: async (fleet, a, ctx) => {
+        await fleet.guard(a.name, ctx?.coordinator);
+        const t = await fleet.prompt(a.name, a.text, { fresh: a.fresh });
+        return { prompt_id: t.promptId, ...(t.reset ? { note: RESET_NOTE } : {}) };
+      },
+    },
+    {
+      name: "fleet_tell",
+      description: "Get a message to a boat's agent whatever it is doing: steered into the turn it is running, or sent as a new turn if it is idle. Use this to redirect or add information.",
+      shape: { name: z.string(), text: z.string() },
+      run: async (fleet, a, ctx) => {
+        await fleet.guard(a.name, ctx?.coordinator);
+        const r = await fleet.tell(a.name, a.text);
+        return r.how === "steered" ? { delivered: "into the running turn" } : { delivered: "as a new turn", prompt_id: r.promptId, ...(r.reset ? { note: RESET_NOTE } : {}) };
+      },
+    },
+    {
+      name: "fleet_wait",
+      description: `Wait for a boat's turn to end and return how it ended and the agent's final message. A wait lasts at most ${WAIT_MAX_SECONDS / 60} minutes; a turn still running then comes back as "still running". To wait on several boats at once, use fleet_wait_any.`,
+      shape: { name: z.string(), prompt_id: z.string(), timeout_seconds: z.number().optional().describe(`Default and most ${WAIT_MAX_SECONDS}`) },
+      run: async (fleet, a, ctx) => {
+        const seconds = waitSeconds(a.timeout_seconds);
+        const r = await fleet.wait(a.name, a.prompt_id, seconds * 1000, ctx?.signal);
+        const bounded = { ...r, text: clip(r.text, 6000) };
+        if (r.status === "still running" || r.status === "timeout") return { ...bounded, status: "still running", note: stoppedNote(ctx?.signal, seconds) };
+        ctx?.acknowledge?.(a.name, a.prompt_id);
+        return bounded;
+      },
+    },
+    {
+      name: "fleet_wait_any",
+      description: `Wait until the first of several boats' turns ends: by default every boat of yours with a turn running. Returns the turns that ended with each agent's final message, the boats still working, and those with no turn running. A wait lasts at most ${WAIT_MAX_SECONDS / 60} minutes.`,
+      shape: {
+        names: z.array(z.string()).optional().describe("Boats to wait on; the default is all of yours with a turn running"),
+        timeout_seconds: z.number().optional().describe(`Default and most ${WAIT_MAX_SECONDS}`),
+      },
+      run: async (fleet, a, ctx) =>
+        waitAny(fleet, a.names, { coordinator: ctx?.coordinator, timeoutMs: waitSeconds(a.timeout_seconds) * 1000, signal: ctx?.signal, acknowledge: ctx?.acknowledge }),
+    },
+    {
+      name: "fleet_read",
+      description: "Read what a boat's agent has done in its current conversation: prompts, tool calls and messages, newest last.",
+      shape: { name: z.string(), last: z.number().optional().describe("How many recent events, default 30") },
+      run: async (fleet, a) => {
+        const lines = (await fleet.history(a.name)).map(describeEvent).filter((s): s is string => s !== null);
+        return lines.slice(-(a.last ?? 30)).join("\n") || "nothing yet";
+      },
+    },
+    {
+      name: "fleet_interrupt",
+      description: "Stop the turn a boat's agent is running. Files it already changed stay.",
+      shape: { name: z.string() },
+      run: async (fleet, a, ctx) => {
+        await fleet.guard(a.name, ctx?.coordinator);
+        await fleet.interrupt(a.name);
+        return { interrupted: a.name };
+      },
+    },
+    {
+      name: "fleet_exec",
+      description: "Run a shell command on a boat yourself (not through its agent), e.g. to check a file or a test result.",
+      shape: { name: z.string(), command: z.string(), timeout_seconds: z.number().optional() },
+      run: async (fleet, a, ctx) => {
+        await fleet.guard(a.name, ctx?.coordinator);
+        const r = await fleet.exec(a.name, a.command, a.timeout_seconds);
+        return { exit_code: r.exitCode, stdout: clip(r.stdout, 6000), stderr: clip(r.stderr, 2000) };
+      },
+    },
+    {
+      name: "fleet_stop",
+      description: "Remove a boat for good. Its files are not kept.",
+      shape: { name: z.string() },
+      run: async (fleet, a, ctx) => {
+        await fleet.guard(a.name, ctx?.coordinator);
+        await fleet.stop(a.name);
+        return { stopped: a.name };
+      },
+    },
+  ];
+}
+
+export const fleetTools: FleetTool[] = fleetToolsFor();
+
+export function toText(result: unknown): string {
+  return typeof result === "string" ? result : JSON.stringify(result, null, 2);
+}
+
+/** A tool result as a coordinator reads it: with the secrets flotilla knows, and well-known token shapes, redacted. */
+export function coordinatorText(result: unknown): string {
+  return toText(redactDeep(result));
+}

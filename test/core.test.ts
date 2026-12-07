@@ -1,0 +1,593 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BoatClient, dropSteerEchoes, normalizeEvent, parseStreamLine, unwrapSteer, type AgentEvent } from "../src/boat.ts";
+import { defaultConfig } from "../src/config.ts";
+import { parseEnvFile, resolveSecret } from "../src/env.ts";
+import { readFileSync } from "node:fs";
+import { parseCatalog } from "../src/catalog.ts";
+import { Fleet, INSTALL_AGY, houseRules, toInfo } from "../src/fleet.ts";
+import { fleetTools } from "../src/tools.ts";
+
+const CATALOG = parseCatalog(JSON.parse(readFileSync(new URL("./fixtures/provider-models.json", import.meta.url), "utf8")));
+
+type Call = { method: string; path: string; body?: any };
+
+/** A Boat API that keeps sandboxes in memory and records every call. */
+function fakeBoat() {
+  const calls: Call[] = [];
+  const boxes = new Map<string, any>();
+  const profiles = new Map<string, any>();
+  const environments = new Map<string, any>();
+  let aiProxyEnabled = false;
+  let n = 0;
+  let steerStatus = 200;
+  let failTurn = false;
+  const snapshots = new Map<string, string>();
+  let scriptExit = "0";
+  let events: unknown[] | undefined;
+  let turnRunning = false;
+  const fetchImpl = (async (url: string | URL, init: RequestInit = {}) => {
+    const u = new URL(String(url));
+    const path = u.pathname.replace("/api/v1", "") + u.search;
+    const method = init.method ?? "GET";
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ method, path, body });
+    const json = (status: number, data: unknown) => new Response(JSON.stringify(data), { status });
+    if (path === "/ai-proxy" && method === "GET") return json(200, { enabled: aiProxyEnabled });
+    if (path === "/ai-proxy" && method === "PUT") return (aiProxyEnabled = Boolean(body.enabled)), json(200, { enabled: aiProxyEnabled });
+    if (path === "/credential-profiles" && method === "GET") return json(200, { profiles: [...profiles.values()] });
+    if (path === "/credential-profiles" && method === "POST") {
+      const p = { id: `prof_${body.name}`, name: body.name, connected: [] as string[] };
+      profiles.set(body.name, p);
+      return json(201, { profile: p });
+    }
+    const pm = /^\/credential-profiles\/([^/]+)\/keys\/([^/]+)$/.exec(path);
+    if (pm && method === "PUT") {
+      const p = profiles.get(decodeURIComponent(pm[1]));
+      if (p && !p.connected.includes(decodeURIComponent(pm[2]))) p.connected.push(decodeURIComponent(pm[2]));
+      return json(200, { ok: true });
+    }
+    if (path === "/environments" && method === "GET") return json(200, { environments: [...environments.values()] });
+    if (path === "/environments" && method === "POST") {
+      const e = { id: `env_${body.name}`, name: body.name, safeForThirdParties: body.safeForThirdParties ?? true, proxyAiCredentials: false, credentialProfileId: null };
+      environments.set(e.id, e);
+      return json(200, { environments: [...environments.values()] });
+    }
+    const em = /^\/environments\/([^/]+)$/.exec(path);
+    if (em && method === "PUT") {
+      const e = environments.get(decodeURIComponent(em[1]));
+      if (e) Object.assign(e, body);
+      return json(200, { environment: e });
+    }
+    const m = /^\/sandboxes\/([^/?]+)(\/[a-z]+(?:\/p)?)?/.exec(path);
+    if (method === "POST" && path === "/saved-snapshots") {
+      snapshots.set(body.name, "ready");
+      return json(202, { snapshot: { name: body.name, status: "saving" } });
+    }
+    if (method === "GET" && path.startsWith("/saved-snapshots/")) {
+      const name = path.slice("/saved-snapshots/".length);
+      return snapshots.has(name) ? json(200, { snapshot: { name, status: snapshots.get(name) } }) : json(404, { code: "snapshot_not_found" });
+    }
+    if (method === "POST" && path === "/sandboxes" && body.from && !snapshots.has(body.from)) return json(404, { code: "snapshot_not_found", message: "no saved snapshot of that name" });
+    if (method === "POST" && path === "/sandboxes") {
+      const id = `bx_${++n}`;
+      boxes.set(id, { id, name: body.name, state: "ready", labels: body.labels });
+      return json(202, { id, state: "cloning" });
+    }
+    if (method === "GET" && path.startsWith("/sandboxes?")) {
+      return json(200, { sandboxes: [...boxes.values()], pageInfo: { hasMore: false } });
+    }
+    if (m && !m[2] && method === "GET") return json(200, boxes.get(m[1]));
+    if (m && !m[2] && method === "PATCH") {
+      Object.assign(boxes.get(m[1]), body);
+      return json(200, {});
+    }
+    if (m && !m[2] && method === "DELETE") {
+      const confirm = new Headers(init.headers).get("x-ascii-confirm-delete");
+      if (confirm !== m[1]) return json(409, { code: "delete_confirmation_required" });
+      boxes.delete(m[1]);
+      return json(200, {});
+    }
+    if (m && m[2] === "/prompts/p" && turnRunning) return json(200, { promptRun: { promptId: "p1", conversationId: "c-new", status: "running", done: false } });
+    if (m && m[2] === "/prompts/p") return json(200, { promptRun: { promptId: "p1", conversationId: "c-new", status: failTurn ? "failed" : "finished", done: true } });
+    if (m && m[2] === "/events") {
+      return json(200, { events: events ?? [{ id: "e", type: "prompt", taskId: "p1", timestamp: 1, data: { prompt: "x", status: "failed", error: "No API key found for anthropic." } }] });
+    }
+    // A long script's exit code is polled for; any other command is answered at once.
+    if (m && m[2] === "/commands") return json(200, { exitCode: 0, stdout: body.command.startsWith("cat ~/.flotilla/step.exit") ? `${scriptExit}\nlast line of output\n` : "1.5.19\n", stderr: "" });
+    if (m && m[2] === "/prompt") return json(202, { promptId: "p1", conversationId: body.conversationId ?? "c-new", status: "queued" });
+    if (m && m[2] === "/steer") {
+      return steerStatus === 200 ? json(200, { status: "steered" }) : json(409, { code: "no_running_turn" });
+    }
+    return json(404, { path });
+  }) as typeof fetch;
+  return { calls, boxes, snapshots, fetchImpl, setSteerStatus: (s: number) => (steerStatus = s), setEvents: (e: unknown[]) => (events = e), setTurnRunning: (v: boolean) => (turnRunning = v), setFailTurn: (v: boolean) => (failTurn = v), setScriptExit: (v: string) => (scriptExit = v) };
+}
+
+function fleet(fake = fakeBoat()) {
+  const config = defaultConfig("me-");
+  const env = { ANTHROPIC_API_KEY: "sk-ant", OPENAI_API_KEY: "sk-oai" };
+  return { fake, fleet: new Fleet(config, new BoatClient({ apiKey: "k", fetch: fake.fetchImpl }), env, async () => CATALOG) };
+}
+
+test("an env file is read with export, quotes and escaped quotes", () => {
+  const env = parseEnvFile("# c\nexport A='one'\nB=\"t\\\"wo\"\nC='it'\\''s'\nD=plain\nnot a line\n");
+  assert.deepEqual(env, { A: "one", B: 't"wo', C: "it's", D: "plain" });
+});
+
+test("a missing secret names the variable", () => {
+  assert.throws(() => resolveSecret({ fromEnv: "NOPE" }, {}), /NOPE is not set/);
+});
+
+test("launch routes model keys through Boat's AI proxy, applies the default allow-list, and labels say what it runs", async () => {
+  const { fake, fleet: f } = fleet();
+  const info = await f.launch({ name: "alpha", agent: "claude" });
+  const create = fake.calls.find((c) => c.method === "POST" && c.path === "/sandboxes")!.body;
+  assert.equal(create.name, "me-alpha");
+  assert.equal(create.environment, "flotilla-anthropic");
+  assert.equal(create.noEnv, undefined);
+  assert.equal(create.snapshots, false);
+  // Real model key never enters the boat's env; it was stored in Boat's credential profile instead.
+  assert.deepEqual(create.env, { FLOTILLA_BOAT: "alpha", FLOTILLA_DEPTH: "1" });
+  assert.equal(create.network.mode, "allow");
+  assert.ok(create.network.allow.includes("github.com"));
+  assert.equal(create.labels.flotilla, "1");
+  assert.equal(create.labels["flotilla.harness"], "claude");
+  assert.equal(create.labels["flotilla.accounts"], "anthropic");
+  assert.equal(create.labels["flotilla.network"], "allow");
+  assert.deepEqual(create.files.map((x: any) => x.path), ["AGENTS.md", "CLAUDE.md"]);
+  assert.equal(info.name, "alpha");
+  assert.equal(info.model, "opus-5-5");
+  assert.equal(info.effort, "xhigh");
+  assert.equal(info.network, "allow");
+});
+
+test("launch refuses an account whose secret is missing, before creating anything", async () => {
+  const { fake, fleet: f } = fleet();
+  await assert.rejects(f.launch({ name: "g", agent: "neon" }), /account google: GEMINI_API_KEY is not set/);
+  assert.equal(fake.calls.filter((c) => c.method === "POST").length, 0);
+});
+
+test("launch refuses a second boat of the same name and a bad name", async () => {
+  const { fleet: f } = fleet();
+  await f.launch({ name: "alpha", agent: "claude" });
+  await assert.rejects(f.launch({ name: "alpha", agent: "codex" }), /already in the fleet/);
+  await assert.rejects(f.launch({ name: "Bad Name", agent: "codex" }), /lower-case/);
+});
+
+test("the first prompt starts a conversation and later ones continue it", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "alpha", agent: "codex", model: "gpt-5.4-mini" });
+  await f.prompt("alpha", "one");
+  await f.prompt("alpha", "two");
+  const prompts = fake.calls.filter((c) => c.path.endsWith("/prompt")).map((c) => c.body);
+  assert.deepEqual(prompts[0], { prompt: "one", provider: "codex", model: "gpt-5.4-mini", new: true });
+  assert.deepEqual(prompts[1], { prompt: "two", provider: "codex", model: "gpt-5.4-mini", conversationId: "c-new" });
+});
+
+test("tell steers a running turn and prompts when none is running", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "alpha", agent: "claude", task: "start" });
+  assert.deepEqual(await f.tell("alpha", "hi"), { how: "steered" });
+  fake.setSteerStatus(409);
+  const r = await f.tell("alpha", "hi again");
+  assert.equal(r.how, "prompted");
+  assert.equal(fake.calls.filter((c) => c.path.endsWith("/prompt")).at(-1)!.body.conversationId, "c-new");
+});
+
+test("stop deletes the boat and it leaves the fleet", async () => {
+  const { fleet: f } = fleet();
+  await f.launch({ name: "alpha", agent: "claude" });
+  await f.stop("alpha");
+  assert.deepEqual(await f.list(), []);
+  await assert.rejects(f.find("alpha"), /no boat named alpha; fleet: empty/);
+});
+
+test("a stream line becomes an event with its tool calls", () => {
+  const line = JSON.stringify({
+    type: "event",
+    cursor: "c1",
+    event: { id: "e1", type: "response", timestamp: 5, conversationId: "c", data: { content: "ok", model: "m", tools: [{ use: { name: "Bash", input: { command: "ls" } }, result: { content: "a\nb" } }] } },
+  });
+  assert.deepEqual(parseStreamLine(line), {
+    cursor: "c1",
+    event: { kind: "response", id: "e1", at: 5, conversationId: "c", text: "ok", model: "m", tools: [{ name: "Bash", input: { command: "ls" }, result: "a\nb" }] },
+  });
+  assert.deepEqual(parseStreamLine('{"type":"heartbeat"}').event, null);
+  assert.deepEqual(parseStreamLine('{"type":"done","promptRun":{"status":"finished","promptId":"p"}}').event, { kind: "done", status: "finished", promptId: "p", conversationId: undefined });
+  assert.equal(normalizeEvent({ id: "x", type: "prompt", timestamp: 1, data: { prompt: "do it", status: "running" } }).kind, "prompt");
+});
+
+test("house rules name the boat and carry the pack's rules", () => {
+  const rules = houseRules("alpha", { rules: "Run the tests." }, "Peers: beta.");
+  assert.match(rules, /boat `alpha`/);
+  assert.match(rules, /Peers: beta\.\nRun the tests\./);
+});
+
+test("a boat with no flotilla labels still reads as a claude boat by its Boat name", () => {
+  assert.deepEqual(toInfo({ id: "bx_9", name: "raw", state: "idle" }).harness, "claude");
+});
+
+test("a failed turn reports the harness's own error", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "alpha", agent: "claude", task: "start" });
+  fake.setFailTurn(true);
+  const r = await f.wait("alpha", "p1");
+  assert.equal(r.status, "failed");
+  assert.match(r.error ?? "", /No API key found for anthropic/);
+});
+
+test("a wait told to stop comes back at once and says the turn is still running", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "alpha", agent: "claude", task: "start" });
+  fake.setTurnRunning(true);
+  const stop = new AbortController();
+  const started = Date.now();
+  setTimeout(() => stop.abort(), 30);
+  const r = await f.wait("alpha", "p1", 60_000, stop.signal);
+  assert.equal(r.status, "still running");
+  assert.ok(Date.now() - started < 1500, "the wait ended with the signal, not at its next poll");
+
+  const out = (await fleetTools.find((t) => t.name === "fleet_wait")!.run(f, { name: "alpha", prompt_id: "p1" }, { signal: stop.signal })) as { status: string; note: string };
+  assert.equal(out.status, "still running");
+  assert.match(out.note, /the person sent a message/);
+
+  // A turn that has ended is reported as ended, signal or not.
+  fake.setTurnRunning(false);
+  assert.equal((await f.wait("alpha", "p1", 60_000, stop.signal)).status, "finished");
+});
+
+test("a wait runs at most ten minutes, then says the turn is still running", async () => {
+  const asked: number[] = [];
+  const f = { wait: async (_n: string, _p: string, ms: number) => (asked.push(ms), { status: "timeout", text: "halfway" }) } as unknown as Fleet;
+  const wait = fleetTools.find((t) => t.name === "fleet_wait")!;
+  const out = (await wait.run(f, { name: "alpha", prompt_id: "p1", timeout_seconds: 2400 })) as { status: string; note: string };
+  assert.equal(asked[0], 600_000);
+  assert.equal(out.status, "still running");
+  assert.match(out.note, /Waited 10 minutes, the longest one wait runs[\s\S]*wait again/);
+  await wait.run(f, { name: "alpha", prompt_id: "p1", timeout_seconds: 90 });
+  assert.equal(asked[1], 90_000);
+});
+
+test("a wait ended by news of the boats says so, and a finished one is marked seen", async () => {
+  const f = { wait: async () => ({ status: "still running", text: "" }) } as unknown as Fleet;
+  const wait = fleetTools.find((t) => t.name === "fleet_wait")!;
+  const stop = new AbortController();
+  stop.abort("page");
+  const out = (await wait.run(f, { name: "alpha", prompt_id: "p1" }, { signal: stop.signal })) as { note: string };
+  assert.match(out.note, /news from your boats arrived/);
+  assert.doesNotMatch(out.note, /person sent/);
+
+  const acks: string[][] = [];
+  const finished = { wait: async () => ({ status: "finished", text: "done" }) } as unknown as Fleet;
+  await wait.run(finished, { name: "alpha", prompt_id: "p1" }, { acknowledge: (b, p) => acks.push([b, p]) });
+  await wait.run(f, { name: "beta", prompt_id: "p2" }, { acknowledge: (b, p) => acks.push([b, p]) });
+  assert.deepEqual(acks, [["alpha", "p1"]]);
+});
+
+test("a steered turn's prompt shows the instruction, not Boat's preamble", () => {
+  const wrapped = "This is a message from the user, the same person who gave you the original task. They\ntyped it while your last command was running.\n\nContinue.\n\nThe user's instruction: Also append STEERED.";
+  assert.equal(unwrapSteer(wrapped), "Also append STEERED.");
+  assert.equal(unwrapSteer("Write a file."), "Write a file.");
+});
+
+test("a message told mid-turn is listed once, not again as the prompt Boat rewrites around it", () => {
+  const wrap = (text: string) => `This is a message from the user, the same person who gave you the original task. They\ntyped it while your last command was running.\n\nContinue.\n\nThe user's instruction: ${text}`;
+  const raw = [
+    { id: "p0", type: "prompt", timestamp: 1, taskId: "t0", data: { prompt: "Write a file.", status: "finished" } },
+    { id: "steer-1", type: "steer", timestamp: 2, taskId: "s1", data: { message: "Also append STEERED.", native: true } },
+    { id: "p1", type: "prompt", timestamp: 3, taskId: "t1", data: { prompt: wrap("Also append STEERED."), status: "running" } },
+  ];
+  const shown = dropSteerEchoes(raw.map(normalizeEvent));
+  assert.deepEqual(shown.map((e) => (e as { id: string }).id), ["p0", "steer-1"]);
+
+  // Live, the steer and its echo arrive apart: the set carries what was told between calls.
+  const told = new Set<string>();
+  const live = raw.flatMap((r) => dropSteerEchoes([normalizeEvent(r)], told));
+  assert.deepEqual(live.map((e) => (e as { id: string }).id), ["p0", "steer-1"]);
+});
+
+test("a boat's history and its log say a message told mid-turn once", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "alpha", agent: "claude", task: "start" });
+  fake.setEvents([
+    { id: "steer-1", type: "steer", timestamp: 2, data: { message: "Also append STEERED." } },
+    { id: "p1", type: "prompt", timestamp: 3, data: { prompt: "This is a message from the user, the same person who gave you the original task.\n\nThe user's instruction: Also append STEERED.", status: "running" } },
+  ]);
+  assert.deepEqual((await f.history("alpha")).map((e) => e.kind), ["steer"]);
+  const log = String(await fleetTools.find((t) => t.name === "fleet_read")!.run(f, { name: "alpha" }));
+  assert.equal(log.split("Also append STEERED.").length - 1, 1);
+});
+
+test("a rewritten prompt stays when no steer is listed for it, or when its turn failed", () => {
+  const wrap = (text: string) => `This is a message from the user, the same person who gave you the original task.\n\nThe user's instruction: ${text}`;
+  const lone: AgentEvent[] = [normalizeEvent({ id: "p1", type: "prompt", timestamp: 3, data: { prompt: wrap("Do it."), status: "running" } })];
+  assert.equal(dropSteerEchoes(lone).length, 1);
+  const failed = [
+    normalizeEvent({ id: "steer-1", type: "steer", timestamp: 2, data: { message: "Do it." } }),
+    normalizeEvent({ id: "p1", type: "prompt", timestamp: 3, data: { prompt: wrap("Do it."), status: "failed", error: "No API key found" } }),
+  ];
+  assert.equal(dropSteerEchoes(failed).length, 2);
+  // A task that happens to repeat a steer's words is a task, not an echo.
+  const plain = [failed[0], normalizeEvent({ id: "p2", type: "prompt", timestamp: 4, data: { prompt: "Do it.", status: "running" } })];
+  assert.equal(dropSteerEchoes(plain).length, 2);
+});
+
+test("an Antigravity boat gets the CLI installed before its first prompt, and other harnesses do not", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "n", agent: "neon-signin", task: "go" });
+  const paths = fake.calls.filter((c) => c.method === "POST").map((c) => c.path.replace(/^\/sandboxes\/[^/]+/, ""));
+  assert.deepEqual(paths, ["/sandboxes", "/commands", "/prompt"]);
+  assert.equal(fake.calls.find((c) => c.path.endsWith("/commands"))!.body.command, INSTALL_AGY);
+  assert.match(INSTALL_AGY, /^command -v agy >\/dev\/null && exit 0; curl /);
+  assert.match(INSTALL_AGY, /tail -n 30 \/tmp\/agy-install\.log >&2/);
+  assert.deepEqual(fake.calls.find((c) => c.path === "/sandboxes")!.body.env, { FLOTILLA_BOAT: "n", FLOTILLA_DEPTH: "1" });
+  assert.equal(fake.calls.find((c) => c.path.endsWith("/prompt"))!.body.provider, "antigravity");
+  await f.launch({ name: "c", agent: "claude" });
+  assert.equal(fake.calls.filter((c) => c.path.endsWith("/commands")).length, 1);
+});
+
+test("a failed Antigravity CLI install reports its output and deletes the sandbox instead of leaving it behind", async () => {
+  const fake = fakeBoat();
+  const inner = fake.fetchImpl;
+  fake.fetchImpl = (async (url: string | URL, init: RequestInit = {}) => {
+    const path = new URL(String(url)).pathname.replace("/api/v1", "");
+    if (path.endsWith("/commands")) {
+      fake.calls.push({ method: init.method ?? "GET", path, body: init.body ? JSON.parse(String(init.body)) : undefined });
+      return new Response(JSON.stringify({ exitCode: 1, stdout: "", stderr: "Fatal: Could not connect to the release server" }), { status: 200 });
+    }
+    return inner(url, init);
+  }) as typeof fetch;
+  const { fleet: f } = fleet(fake);
+  const stopped: string[] = [];
+  f.hooks = { onStop: async (name) => { stopped.push(name); } };
+  await assert.rejects(
+    f.launch({ name: "broken-agy", agent: "neon-signin" }),
+    /installing the Antigravity CLI failed \(exit 1\): Fatal: Could not connect to the release server/,
+  );
+  // Sandbox was deleted and not left behind in the fleet.
+  assert.deepEqual(await f.list(), []);
+  assert.equal(fake.calls.some((c) => c.method === "DELETE" && c.path.startsWith("/sandboxes/")), true);
+  assert.deepEqual(stopped, ["broken-agy"]);
+});
+
+test("a tool call's line uses whichever field the harness filled in", async () => {
+  const { toolInput } = await import("../src/tools.ts");
+  assert.equal(toolInput({ command: "ls -la" }), "ls -la");
+  assert.equal(toolInput({ command: "", description: "sleep 25 && wc -l f" }), "sleep 25 && wc -l f");
+  assert.equal(toolInput({ file_path: "/a.txt" }), "/a.txt");
+  assert.equal(toolInput({ file_path: "" }), '{"file_path":""}');
+  assert.equal(toolInput("raw"), "raw");
+});
+
+test("a boat works for the coordinator that launched it, and a boat's boats for its launcher's", async () => {
+  const { fake, fleet: f } = fleet();
+  const a = await f.launch({ name: "alpha", agent: "claude", coordinator: "kq2m" });
+  assert.equal(a.coordinator, "kq2m");
+  assert.equal(fake.calls.find((c) => c.path === "/sandboxes")!.body.labels["flotilla.coordinator"], "kq2m");
+  assert.equal("FLOTILLA_COORDINATOR" in fake.calls.find((c) => c.path === "/sandboxes")!.body.env, false);
+  await f.launch({ name: "loose", agent: "claude" });
+  assert.deepEqual((await f.list()).map((b) => [b.name, b.coordinator]), [["alpha", "kq2m"], ["loose", undefined]]);
+  await assert.rejects(f.launch({ name: "bad", agent: "claude", coordinator: "Not Ok" }), /coordinator "Not Ok" must be lower-case/);
+
+  // On alpha, a launch takes alpha's coordinator as it is now, not as it was when alpha started.
+  const onAlpha = new Fleet(f.config, new BoatClient({ apiKey: "k", fetch: fake.fetchImpl }), { ANTHROPIC_API_KEY: "sk-ant", FLOTILLA_BOAT: "alpha", FLOTILLA_DEPTH: "1" }, async () => CATALOG);
+  assert.equal((await onAlpha.launch({ name: "kid", agent: "claude" })).coordinator, "kq2m");
+  await f.assign("alpha", "zz9p");
+  assert.equal((await onAlpha.launch({ name: "kid-2", agent: "claude" })).coordinator, "zz9p");
+  // A terminal or MCP server names its coordinator in FLOTILLA_COORDINATOR.
+  const named = new Fleet(f.config, new BoatClient({ apiKey: "k", fetch: fake.fetchImpl }), { ANTHROPIC_API_KEY: "sk-ant", FLOTILLA_COORDINATOR: "term-cli" }, async () => CATALOG);
+  assert.equal((await named.launch({ name: "cli", agent: "claude" })).coordinator, "term-cli");
+});
+
+test("a coordinator steers its own boats and those with none, and only reads another's", async () => {
+  const { fleet: f } = fleet();
+  await f.launch({ name: "mine", agent: "claude", coordinator: "c1" });
+  await f.launch({ name: "theirs", agent: "claude", coordinator: "c2", task: "go" });
+  await f.launch({ name: "loose", agent: "claude" });
+  const tool = (n: string) => fleetTools.find((t) => t.name === n)!;
+  const me = { coordinator: "c1" };
+
+  assert.deepEqual(((await tool("fleet_list").run(f, {}, me)) as any[]).map((b) => [b.name, b.coordinator]), [["loose", "none"], ["mine", "you"]]);
+  assert.deepEqual(((await tool("fleet_list").run(f, { all: true }, me)) as any[]).map((b) => [b.name, b.coordinator]), [["loose", "none"], ["mine", "you"], ["theirs", "c2"]]);
+  assert.equal(((await tool("fleet_list").run(f, {})) as any[]).length, 3, "a terminal sees every boat");
+
+  for (const [name, args] of [["fleet_tell", { text: "x" }], ["fleet_prompt", { text: "x" }], ["fleet_interrupt", {}], ["fleet_exec", { command: "ls" }], ["fleet_stop", {}]] as const) {
+    await assert.rejects(tool(name).run(f, { name: "theirs", ...args }, me), /theirs is another coordinator's boat \(c2\)/, name);
+  }
+  assert.match(String(await tool("fleet_read").run(f, { name: "theirs" }, me)), /asked/);
+  assert.equal(((await tool("fleet_tell").run(f, { name: "loose", text: "x" }, me)) as any).delivered, "as a new turn");
+  assert.deepEqual(await tool("fleet_stop").run(f, { name: "mine" }, me), { stopped: "mine" });
+  assert.deepEqual(await tool("fleet_stop").run(f, { name: "theirs" }), { stopped: "theirs" }, "a terminal may stop any boat");
+
+  const r = (await tool("fleet_launch").run(f, { name: "new", agent: "claude" }, me)) as any;
+  assert.equal((await f.find(r.boat)).coordinator, "c1");
+});
+
+test("moving a boat moves the boats it launched, and closing a coordinator leaves its boats with none", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "alpha", agent: "claude", coordinator: "c1" });
+  const onAlpha = new Fleet(f.config, new BoatClient({ apiKey: "k", fetch: fake.fetchImpl }), { ANTHROPIC_API_KEY: "sk-ant", FLOTILLA_BOAT: "alpha", FLOTILLA_DEPTH: "1" }, async () => CATALOG);
+  await onAlpha.launch({ name: "kid", agent: "claude" });
+  await f.launch({ name: "other", agent: "claude", coordinator: "c1", task: "go" });
+  const whose = async () => Object.fromEntries((await f.list()).map((b) => [b.name, b.coordinator ?? null]));
+
+  assert.deepEqual(await f.assign("alpha", "c2"), ["alpha", "kid"]);
+  assert.deepEqual(await whose(), { alpha: "c2", kid: "c2", other: "c1" });
+  assert.deepEqual(await f.assign("alpha", "c2"), [], "nothing to move");
+  // A move keeps what else the labels say.
+  assert.equal((await f.find("other")).conversationId, "c-new");
+  await f.assign("other", "c2");
+  assert.equal((await f.find("other")).conversationId, "c-new");
+  await assert.rejects(f.assign("nope", "c2"), /no boat named nope/);
+
+  assert.deepEqual((await f.release("c2")).sort(), ["alpha", "kid", "other"]);
+  assert.deepEqual(await whose(), { alpha: null, kid: null, other: null });
+  assert.equal((await f.find("kid")).parent, "alpha");
+
+  await f.assign("other", "c1");
+  assert.deepEqual((await f.claim("c3")).sort(), ["alpha", "kid"]);
+  assert.deepEqual(await whose(), { alpha: "c3", kid: "c3", other: "c1" });
+});
+
+/** A Boat API that plays scripted answers to a boat's stream and to its prompt's status, and records what was asked and each pause. */
+function scriptedStream(streams: (string[] | number | Error)[], statuses: (Record<string, unknown> | number)[] = []) {
+  const asked: string[] = [];
+  const pauses: number[] = [];
+  const fetchImpl = (async (url: string | URL) => {
+    const u = new URL(String(url));
+    asked.push(u.pathname.replace("/api/v1", "") + u.search);
+    if (u.pathname.endsWith("/events/stream")) {
+      const next = streams.shift();
+      if (next === undefined) throw new Error("no stream scripted");
+      if (next instanceof Error) throw next;
+      if (typeof next === "number") return new Response("down", { status: next });
+      return new Response(next.map((l) => l + "\n").join(""), { status: 200 });
+    }
+    const s = statuses.shift() ?? { promptId: "p1", conversationId: "c", status: "running", done: false };
+    return typeof s === "number" ? new Response("down", { status: s }) : new Response(JSON.stringify({ promptRun: s }), { status: 200 });
+  }) as typeof fetch;
+  const boat = new BoatClient({ apiKey: "k", fetch: fetchImpl, sleep: async (ms) => void pauses.push(ms) });
+  return { boat, asked, pauses };
+}
+
+const said = (id: string, text: string, cursor: string) =>
+  JSON.stringify({ type: "event", cursor, event: { id, type: "response", timestamp: 1, conversationId: "c", data: { content: text } } });
+const STREAM_FAILED = JSON.stringify({ type: "error", error: "stream_failed" });
+const STREAM_DONE = JSON.stringify({ type: "done", promptRun: { status: "finished", promptId: "p1", conversationId: "c" } });
+
+async function drain(events: AsyncGenerator<AgentEvent>): Promise<AgentEvent[]> {
+  const got: AgentEvent[] = [];
+  for await (const e of events) got.push(e);
+  return got;
+}
+
+test("a stream's own failure is not an event of the turn", () => {
+  assert.deepEqual(parseStreamLine(STREAM_FAILED), { event: null, lost: "stream_failed" });
+});
+
+test("a stream Boat fails mid-turn is reopened from its cursor, and the turn's events carry on", async () => {
+  const { boat, asked, pauses } = scriptedStream([[said("r1", "Working.", "cur1"), STREAM_FAILED], [said("r2", "All merged.", "cur2"), STREAM_DONE]]);
+  const got = await drain(boat.stream("bx", { promptId: "p1" }));
+  assert.deepEqual(got.map((e) => e.kind), ["response", "lost", "response", "done"]);
+  assert.deepEqual(got[1], { kind: "lost", message: "stream_failed" });
+  assert.deepEqual(asked, ["/sandboxes/bx/events/stream?promptId=p1", "/sandboxes/bx/prompts/p1", "/sandboxes/bx/events/stream?promptId=p1&cursor=cur1"]);
+  assert.deepEqual(pauses, [1000]);
+});
+
+test("a stream lost after its turn ended gives the end the prompt's status holds, and is not reopened", async () => {
+  const { boat, asked } = scriptedStream([[STREAM_FAILED]], [{ promptId: "p1", conversationId: "c", status: "failed", done: true }]);
+  assert.deepEqual(await drain(boat.stream("bx", { promptId: "p1" })), [
+    { kind: "lost", message: "stream_failed" },
+    { kind: "done", status: "failed", promptId: "p1", conversationId: "c" },
+  ]);
+  assert.equal(asked.filter((p) => p.includes("/events/stream")).length, 1);
+});
+
+test("a stream closed early, a connection that breaks and a 5xx are each reopened, and a 404 is not", async () => {
+  const { boat, pauses } = scriptedStream([[said("r1", "One.", "cur1")], new TypeError("fetch failed"), 503, [STREAM_DONE]]);
+  const got = await drain(boat.stream("bx", { promptId: "p1" }));
+  assert.deepEqual(got.map((e) => e.kind), ["response", "lost", "lost", "lost", "done"]);
+  assert.match((got[1] as { message: string }).message, /closed before the turn ended/);
+  assert.equal((got[2] as { message: string }).message, "fetch failed");
+  assert.match((got[3] as { message: string }).message, /HTTP 503/);
+  assert.deepEqual(pauses, [1000, 2000, 5000], "each reopening that brought nothing waits longer");
+
+  const gone = scriptedStream([404]);
+  await assert.rejects(drain(gone.boat.stream("bx", { promptId: "p1" })), /HTTP 404/);
+  assert.deepEqual(gone.pauses, []);
+});
+
+test("a stream that stays lost is reopened at most every half minute, and an event starts the count again", async () => {
+  const down = Array.from({ length: 8 }, () => [STREAM_FAILED]);
+  const { boat, pauses } = scriptedStream([...down, [said("r1", "Back.", "cur1"), STREAM_FAILED], [STREAM_DONE]]);
+  await drain(boat.stream("bx", { promptId: "p1" }));
+  assert.deepEqual(pauses, [1000, 2000, 5000, 10_000, 20_000, 30_000, 30_000, 30_000, 1000]);
+});
+
+test("a lost stream is reopened even when Boat cannot say how the prompt stands", async () => {
+  const { boat, asked } = scriptedStream([[STREAM_FAILED], [STREAM_DONE]], [500, 500, 500]);
+  assert.deepEqual((await drain(boat.stream("bx", { promptId: "p1" }))).map((e) => e.kind), ["lost", "done"]);
+  assert.equal(asked.filter((p) => p.endsWith("/prompts/p1")).length, 3, "the status is asked for as often as any GET");
+});
+
+test("a lost stream is not reopened once its reader has gone", async () => {
+  const stop = new AbortController();
+  const asked: string[] = [];
+  const fetchImpl = (async (url: string | URL) => {
+    asked.push(String(url));
+    return new Response(STREAM_FAILED + "\n", { status: 200 });
+  }) as typeof fetch;
+  const boat = new BoatClient({ apiKey: "k", fetch: fetchImpl, sleep: async () => stop.abort() });
+  assert.deepEqual((await drain(boat.stream("bx", { promptId: "p1", signal: stop.signal }))).map((e) => e.kind), ["lost"]);
+  assert.equal(asked.length, 1);
+});
+
+test("a stream that follows a conversation is reopened after a failure without asking for any prompt", async () => {
+  const { boat, asked } = scriptedStream([[STREAM_FAILED], [said("r1", "Still here.", "cur1")]]);
+  const got: AgentEvent[] = [];
+  for await (const e of boat.stream("bx", { conversation: "c" })) {
+    got.push(e);
+    if (e.kind === "response") break;
+  }
+  assert.deepEqual(got.map((e) => e.kind), ["lost", "response"]);
+  assert.deepEqual(asked, ["/sandboxes/bx/events/stream?conversation=c", "/sandboxes/bx/events/stream?conversation=c"]);
+});
+
+test("a GET Boat answers with a 5xx or drops is asked again twice, and a call that changes something is asked once", async () => {
+  let answers: (number | Error)[] = [];
+  const asked: string[] = [];
+  const pauses: number[] = [];
+  const fetchImpl = (async (url: string | URL, init: RequestInit = {}) => {
+    asked.push(`${init.method ?? "GET"} ${new URL(String(url)).pathname.replace("/api/v1", "")}`);
+    const a = answers.shift() ?? 200;
+    if (a instanceof Error) throw a;
+    return new Response(a === 200 ? JSON.stringify({ promptRun: { promptId: "p1", conversationId: "c", status: "running", done: false } }) : "Something went wrong", { status: a });
+  }) as typeof fetch;
+  const boat = new BoatClient({ apiKey: "k", fetch: fetchImpl, sleep: async (ms) => void pauses.push(ms) });
+
+  answers = [500, new TypeError("fetch failed")];
+  assert.equal((await boat.promptStatus("bx", "p1")).status, "running");
+  assert.equal(asked.length, 3);
+  assert.deepEqual(pauses, [300, 1500]);
+
+  asked.length = 0;
+  answers = [502, 502, 502, 200];
+  await assert.rejects(boat.promptStatus("bx", "p1"), /HTTP 502/);
+  assert.equal(asked.length, 3, "the third failure is the answer");
+
+  asked.length = 0;
+  answers = [404, 200];
+  await assert.rejects(boat.promptStatus("bx", "p1"), /HTTP 404/);
+  assert.equal(asked.length, 1, "an answer that asking again cannot change is not asked for again");
+
+  asked.length = 0;
+  answers = [500, 200];
+  await assert.rejects(boat.steer("bx", "hello"), /HTTP 500/);
+  assert.deepEqual(asked, ["POST /sandboxes/bx/steer"]);
+});
+
+test("waiting on a turn rides out Boat failing to answer, and still ends on an answer that will not change", async () => {
+  const fake = fakeBoat();
+  const inner = fake.fetchImpl;
+  let failing = 0;
+  let status = 500;
+  fake.fetchImpl = (async (url: string | URL, init: RequestInit = {}) => {
+    const path = new URL(String(url)).pathname;
+    if (failing > 0 && (init.method ?? "GET") === "GET" && path.includes("/prompts/")) {
+      failing--;
+      return new Response("Something went wrong", { status });
+    }
+    return inner(url, init);
+  }) as typeof fetch;
+  const f = new Fleet(defaultConfig("me-"), new BoatClient({ apiKey: "k", fetch: fake.fetchImpl, sleep: async () => {} }), { ANTHROPIC_API_KEY: "sk-ant" }, async () => CATALOG);
+  await f.launch({ name: "alpha", agent: "claude", task: "go" });
+
+  failing = 4;
+  assert.equal((await f.wait("alpha", "p1", 60_000)).status, "finished", "four 500s outlast one call's retries, and the wait asks again");
+  assert.equal(failing, 0);
+
+  failing = 1;
+  status = 404;
+  await assert.rejects(f.wait("alpha", "p1", 60_000), /HTTP 404/);
+});

@@ -1,0 +1,51 @@
+name: Bug report
+description: Report a bug or unexpected behavior in Flotilla
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please remove any API keys, tokens, or private credentials before pasting logs or config snippets.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Commands, UI actions, or minimal config needed to reproduce the issue.
+      placeholder: |
+        1. Run `flotilla ...`
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: node_version
+    attributes:
+      label: Node.js version
+      description: Output of `node -v` (Flotilla requires Node >=22.18).
+      placeholder: v22.18.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS 15.x / Ubuntu 24.04 / Windows 11
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Flotilla version or commit
+      placeholder: 0.1.0 or git SHA
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      description: Paste any relevant terminal output or stack traces (redacted of secrets).
+      render: shell

@@ -1,0 +1,493 @@
+{
+ "claude-code": {
+  "cli": {
+   "name": "claude",
+   "description": "Claude Code",
+   "aliases": [
+    "claude",
+    "claude-code"
+   ],
+   "order": 2
+  },
+  "models": [
+   {
+    "id": "claude-fable-5-2",
+    "label": "Claude Fable 5.2",
+    "sdkId": "claude-fable-5-2",
+    "minCliVersion": "2.1.321",
+    "credentialIds": [
+     "claude-subscription",
+     "anthropic-api-key",
+     "openrouter-api-key"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "high"
+    }
+   },
+   {
+    "id": "opus-5-5",
+    "label": "Opus 5.5",
+    "sdkId": "claude-opus-5-5",
+    "minCliVersion": "2.1.280",
+    "fastMode": true,
+    "credentialIds": [
+     "claude-subscription",
+     "anthropic-api-key",
+     "openrouter-api-key"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "high"
+    }
+   },
+   {
+    "id": "opus",
+    "label": "Opus 4.8",
+    "sdkId": "claude-opus-4-8",
+    "credentialIds": [
+     "claude-subscription",
+     "anthropic-api-key",
+     "openrouter-api-key"
+    ],
+    "fastMode": true,
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "high"
+    }
+   },
+   {
+    "id": "claude-sonnet-5-5",
+    "label": "Sonnet 5.5",
+    "sdkId": "claude-sonnet-5-5",
+    "minCliVersion": "2.1.293",
+    "credentialIds": [
+     "claude-subscription",
+     "anthropic-api-key",
+     "openrouter-api-key"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "high"
+    }
+   },
+   {
+    "id": "sonnet",
+    "label": "Sonnet",
+    "sdkId": "claude-sonnet-5",
+    "credentialIds": [
+     "claude-subscription",
+     "anthropic-api-key",
+     "openrouter-api-key"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+     ],
+     "default": "high"
+    }
+   },
+   {
+    "id": "claude-haiku-5-5",
+    "label": "Haiku 5.5",
+    "sdkId": "claude-haiku-5-5",
+    "minCliVersion": "2.1.293",
+    "credentialIds": [
+     "claude-subscription",
+     "anthropic-api-key",
+     "openrouter-api-key"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "default": "high"
+    }
+   },
+   {
+    "id": "us.anthropic.claude-sonnet-5",
+    "label": "Sonnet 5 (Bedrock)",
+    "credentialIds": [
+     "claude-bedrock"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "default": "high"
+    }
+   },
+   {
+    "id": "deepseek-flash",
+    "label": "DeepSeek V4.1 Flash",
+    "credentialIds": [
+     "deepseek-api-key"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high",
+      "max"
+     ],
+     "default": "high"
+    }
+   }
+  ],
+  "default": "sonnet",
+  "utility": "haiku"
+ },
+ "codex": {
+  "cli": {
+   "name": "codex",
+   "description": "OpenAI Codex / ChatGPT",
+   "aliases": [
+    "codex"
+   ],
+   "order": 1
+  },
+  "models": [
+   {
+    "id": "gpt-6.2-sol",
+    "label": "GPT-6.2 Sol",
+    "credentialIds": [
+     "chatgpt-subscription",
+     "openai-api-key"
+    ],
+    "fastMode": true,
+    "ultrafastMode": true,
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "low"
+    }
+   },
+   {
+    "id": "gpt-6.2-astra",
+    "label": "GPT-6.2 Astra",
+    "credentialIds": [
+     "chatgpt-subscription",
+     "openai-api-key"
+    ],
+    "fastMode": true,
+    "ultrafastMode": true,
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "low"
+    }
+   },
+   {
+    "id": "gpt-5.6-terra",
+    "label": "GPT-5.6 Terra",
+    "credentialIds": [
+     "chatgpt-subscription",
+     "openai-api-key"
+    ],
+    "fastMode": true,
+    "reasoningEffort": {
+     "supported": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "none"
+    }
+   },
+   {
+    "id": "gpt-5.4-mini",
+    "label": "GPT-5.4 Mini",
+    "credentialIds": [
+     "openai-api-key"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+     ],
+     "default": "none"
+    }
+   },
+   {
+    "id": "openai.gpt-5.5",
+    "label": "GPT-5.5 (Bedrock)",
+    "credentialIds": [
+     "codex-bedrock"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+     ],
+     "default": "none"
+    }
+   }
+  ],
+  "default": "gpt-5.6-terra",
+  "utility": "gpt-5.6-luna"
+ },
+ "pi": {
+  "cli": {
+   "name": "pi",
+   "description": "pi \u2014 multi-model (Anthropic, OpenAI, OpenRouter, llmgateway)",
+   "aliases": [
+    "pi"
+   ],
+   "order": 3
+  },
+  "models": [
+   {
+    "id": "claude-sonnet-5",
+    "label": "Sonnet",
+    "provider": "anthropic",
+    "sdkId": "claude-sonnet-5",
+    "credentialIds": [
+     "anthropic-api-key",
+     "claude-subscription"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "high"
+    }
+   },
+   {
+    "id": "gpt-5.4-mini",
+    "label": "GPT-5.4 Mini",
+    "provider": "openai",
+    "sdkId": "gpt-5.4-mini",
+    "credentialIds": [
+     "openai-api-key"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+     ],
+     "default": "medium"
+    }
+   },
+   {
+    "id": "openrouter:x-ai/grok-4.7",
+    "label": "Grok 4.7 (OpenRouter)",
+    "provider": "openrouter",
+    "sdkId": "x-ai/grok-4.7",
+    "credentialIds": [
+     "openrouter-api-key"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "default": "high"
+    }
+   },
+   {
+    "id": "grok-4.7",
+    "label": "Grok 4.7",
+    "provider": "xai",
+    "sdkId": "grok-4.7",
+    "credentialIds": [
+     "xai-api-key",
+     "grok-subscription"
+    ],
+    "contextWindow": 500000,
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "default": "high"
+    }
+   },
+   {
+    "id": "google:gemini-4-neon",
+    "label": "Gemini 4 Neon",
+    "provider": "google",
+    "sdkId": "gemini-4-neon",
+    "credentialIds": [
+     "gemini-api-key"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "default": "medium"
+    }
+   },
+   {
+    "id": "google:gemini-3.5-flash-lite",
+    "label": "Gemini 3.5 Flash Lite",
+    "provider": "google",
+    "sdkId": "gemini-3.5-flash-lite",
+    "credentialIds": [
+     "gemini-api-key"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "default": "medium"
+    }
+   }
+  ],
+  "default": "claude-sonnet-5",
+  "utility": "claude-haiku-4-5"
+ },
+ "antigravity": {
+  "cli": {
+   "name": "antigravity",
+   "description": "Antigravity CLI (Google)",
+   "aliases": [
+    "antigravity",
+    "agy"
+   ],
+   "order": 8
+  },
+  "models": [
+   {
+    "id": "gemini-4-neon",
+    "label": "Gemini 4 Neon",
+    "sdkId": "gemini-4-neon",
+    "contextWindow": 1048576,
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+     ],
+     "default": "high"
+    }
+   },
+   {
+    "id": "gemini-4-hydrogen",
+    "label": "Gemini 4 Hydrogen",
+    "sdkId": "gemini-4-hydrogen",
+    "contextWindow": 1048576,
+    "reasoningEffort": {
+     "supported": [
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+     ],
+     "default": "medium"
+    }
+   },
+   {
+    "id": "gemini-3.8-flash",
+    "label": "Gemini 3.8 Flash",
+    "sdkId": "gemini-3.8-flash",
+    "reasoningEffort": {
+     "supported": [
+      "medium",
+      "high"
+     ],
+     "default": "medium"
+    }
+   }
+  ],
+  "default": "gemini-4-neon",
+  "utility": "gemini-3.8-flash"
+ },
+ "mistral": {
+  "cli": {
+   "name": "mistral",
+   "description": "Mistral Vibe",
+   "aliases": [
+    "mistral"
+   ],
+   "order": 7
+  },
+  "models": [
+   {
+    "id": "mistral-large-4",
+    "label": "Mistral Large 4",
+    "sdkId": "mistral-large-4",
+    "credentialIds": [
+     "mistral-api-key",
+     "mistral-vibe-subscription"
+    ],
+    "contextWindow": 524288,
+    "capabilities": [
+     "thinking",
+     "tool_use"
+    ],
+    "reasoningEffort": {
+     "supported": [
+      "none",
+      "high"
+     ],
+     "default": "high"
+    }
+   }
+  ],
+  "default": "mistral-large-4",
+  "utility": "mistral-small-4"
+ }
+}

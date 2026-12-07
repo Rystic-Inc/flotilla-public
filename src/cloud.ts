@@ -1,0 +1,961 @@
+// Cloud mode: run the full Flotilla stack (page server, coordinators, mailbox
+// bridge, usage tracking, and Slack check-ins) on a long-lived Boat "home"
+// sandbox under a systemd supervisor, and drive it from your laptop.
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { BoatError, type NetworkPolicy, type Sandbox } from "./boat.ts";
+import { defaultStore, type SecretStore } from "./accounts.ts";
+import { saveConfig, type CloudConfig, type Config } from "./config.ts";
+import { loadEnv, resolveSecret } from "./env.ts";
+import {
+  BOAT_PROXY_SENTINEL,
+  FLOTILLA_BUNDLE_FILE,
+  LAUNCH_KEY_ACTIONS,
+  bundleLocalFlotilla,
+  installFlotilla,
+  ownSource,
+  proxyableKinds,
+  resolveNetworkPolicy,
+  type Fleet,
+} from "./fleet.ts";
+import { loadRelayState, type RelayState } from "./relay/relaycast.ts";
+import { RemoteClient } from "./remote.ts";
+import { findRysticAccount, isRysticEnabled } from "./simulators.ts";
+
+export const CLOUD_LABEL = "flotilla.cloud";
+export const CLOUD_ROLE_LABEL = "flotilla.role";
+export const CLOUD_NAME_LABEL = "flotilla.name";
+export const CLOUD_PORT_LABEL = "flotilla.port";
+export const CLOUD_KEY_LABEL = "flotilla.keyId";
+
+export const CLOUD_HOME_NAME = "flotilla-home";
+export const CLOUD_DEFAULT_PORT = 4517;
+export const CLOUD_DEFAULT_TYPE = "default";
+export const CLOUD_KEY_TTL = "30d";
+export const CLOUD_SERVICE_NAME = "flotilla-cloud.service";
+
+export const CLOUD_BOAT_KEY_FILE = "~/.config/flotilla/secrets/boat.BOAT_API_KEY";
+export const CLOUD_AUTH_TOKEN_FILE = "~/.config/flotilla/secrets/cloud.auth";
+export const CLOUD_ENV_FILE = "~/.config/flotilla/cloud.env";
+export const CLOUD_SLACK_BOT_FILE = "~/.config/flotilla/secrets/slack.SLACK_BOT_TOKEN";
+export const CLOUD_SLACK_WEBHOOK_FILE = "~/.config/flotilla/secrets/slack.SLACK_WEBHOOK_URL";
+export const CLOUD_RYSTIC_TOKEN_FILE = "~/.config/flotilla/secrets/rystic.RYSTIC_TOKEN";
+
+const LIVE_STATES = new Set(["ready", "idle", "running"]);
+const ARCHIVED_STATES = new Set(["archived", "stopped"]);
+const HOME_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/** Boat API scopes granted to the cloud home boat: launch/operate its own worker boats, never admin or network widening. */
+export function cloudKeyActions(config: Pick<Config, "rystic">): string[] {
+  return isRysticEnabled(config) ? [...LAUNCH_KEY_ACTIONS, "host"] : [...LAUNCH_KEY_ACTIONS];
+}
+
+/** Splits Boat's hosted port URL (`https://<sub-port>.on.boat.dev?_token=...`) into its base origin and edge token. */
+export function splitHostedUrl(rawUrl: string): { origin: string; hostToken?: string } {
+  const u = new URL(rawUrl);
+  const hostToken = u.searchParams.get("_token") || undefined;
+  return { origin: u.origin, ...(hostToken ? { hostToken } : {}) };
+}
+
+/**
+ * Builds the browser URL for `flotilla cloud open`:
+ * - Boat's `_token` (when present) stays in the query string so Boat's edge sets `_port_auth` and redirects.
+ * - Flotilla's auth token travels in `#token=...` (URL fragment — never sent over HTTP or logged by proxies)
+ *   and is exchanged immediately by the login page for an `HttpOnly; SameSite=Lax; Secure` session cookie.
+ */
+export function buildCloudOpenUrl(origin: string, authToken: string, hostToken?: string): string {
+  const base = origin.replace(/\/+$/, "");
+  const query = hostToken ? `?_token=${encodeURIComponent(hostToken)}` : "";
+  return `${base}/${query}#token=${encodeURIComponent(authToken)}`;
+}
+
+export interface CloudHomeConfigInput {
+  proxiedEnvs: Record<string, { environment: string; profile?: string }>;
+  coordinatorAccount?: string;
+  slack?: { user?: string; channel?: string; hasBotToken?: boolean; hasWebhook?: boolean };
+  rysticEnabled?: boolean;
+}
+
+/**
+ * Builds the sanitized config placed on the cloud home boat:
+ * - uses the home boat's launch-scoped Boat API key (in a 0600 file, never the user's admin key)
+ * - keeps only Boat AI-proxied model accounts (no raw model keys, no envFiles, no local claudeConfigDir)
+ * - runs the coordinator through Boat's AI credentials proxy (`coordinator.boatProxy = true`)
+ * - carries optional Slack (via a 0600 file, never macOS keychain commands) and optional Rystic only when configured
+ */
+export function cloudHomeConfig(config: Config, input: CloudHomeConfigInput): Config {
+  const keptAccounts = Object.keys(config.accounts).filter((name) => {
+    const a = config.accounts[name];
+    return Boolean(a && (input.proxiedEnvs[name] || a.boatEnvironment || a.boatProfile));
+  });
+  const accounts: Config["accounts"] = Object.fromEntries(
+    keptAccounts.map((name) => {
+      const { claudeConfigDir, ...rest } = config.accounts[name];
+      const envInfo = input.proxiedEnvs[name];
+      return [
+        name,
+        {
+          ...rest,
+          env: Object.fromEntries(Object.keys(rest.env).map((v) => [v, { fromEnv: BOAT_PROXY_SENTINEL }])),
+          ...(envInfo?.environment ? { boatEnvironment: envInfo.environment } : {}),
+          ...(envInfo?.profile ? { boatProfile: envInfo.profile } : {}),
+          ...(claudeConfigDir ? { plan: true } : {}),
+        },
+      ];
+    }),
+  );
+
+  let rystic: Config["rystic"];
+  if (input.rysticEnabled && isRysticEnabled(config)) {
+    const rysticAccount = findRysticAccount(config) ?? "rystic";
+    accounts[rysticAccount] = {
+      vendor: "rystic",
+      env: { RYSTIC_TOKEN: { fromFile: CLOUD_RYSTIC_TOKEN_FILE } },
+    };
+    rystic = { ...config.rystic, enabled: true, account: rysticAccount };
+  }
+
+  const keptSet = new Set(Object.keys(accounts));
+  const slack =
+    input.slack && (input.slack.hasBotToken || input.slack.hasWebhook)
+      ? {
+          ...(input.slack.user ? { user: input.slack.user } : {}),
+          ...(input.slack.channel ? { channel: input.slack.channel } : {}),
+          ...(input.slack.hasBotToken
+            ? { botToken: { fromFile: CLOUD_SLACK_BOT_FILE } }
+            : { webhookUrl: { fromFile: CLOUD_SLACK_WEBHOOK_FILE } }),
+        }
+      : undefined;
+
+  return {
+    envFiles: [],
+    boat: {
+      ...config.boat,
+      apiKey: { fromFile: CLOUD_BOAT_KEY_FILE },
+      aiProxy: true,
+      scopedKey: true,
+    },
+    accounts,
+    agents: Object.fromEntries(
+      Object.entries(config.agents).map(([n, p]) => [n, { ...p, accounts: p.accounts.filter((a) => keptSet.has(a)) }]),
+    ),
+    packs: Object.fromEntries(
+      Object.entries(config.packs).map(([n, p]) => {
+        const { envFiles: _ef, allowEnvFiles: _aef, forwardEnvFiles: _ff, ...rest } = p;
+        return [n, { ...rest, ...(p.accounts ? { accounts: p.accounts.filter((a) => keptSet.has(a)) } : {}) }];
+      }),
+    ),
+    ...(config.defaultPack ? { defaultPack: config.defaultPack } : {}),
+    ...(config.defaults ? { defaults: config.defaults } : {}),
+    ...(config.prices ? { prices: config.prices } : {}),
+    ...(config.budget ? { budget: config.budget } : {}),
+    setup: { completedAt: config.setup?.completedAt ?? new Date().toISOString() },
+    ...(slack ? { slack } : {}),
+    ...(rystic ? { rystic } : {}),
+    coordinator: {
+      ...(config.coordinator?.model ? { model: config.coordinator.model } : {}),
+      ...(config.coordinator?.checkInMinutes !== undefined ? { checkInMinutes: config.coordinator.checkInMinutes } : {}),
+      ...(config.coordinator?.watchSeconds !== undefined ? { watchSeconds: config.coordinator.watchSeconds } : {}),
+      ...(input.coordinatorAccount ? { account: input.coordinatorAccount } : {}),
+      boatProxy: true,
+    },
+  };
+}
+
+/** Wrapper executed by the supervisor on the home boat; loads Boat's AI proxy env and starts `flotilla ui`. */
+export function cloudRunScript(): string {
+  return [
+    "#!/usr/bin/env bash",
+    "set -euo pipefail",
+    'export HOME="${HOME:-/home/user}"',
+    'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"',
+    "unset FLOTILLA_BOAT FLOTILLA_DEPTH",
+    "if [ -r /run/ascii-secrets/env.sh ]; then",
+    "  . /run/ascii-secrets/env.sh",
+    "fi",
+    'if [ -r "$HOME/.config/flotilla/cloud.env" ]; then',
+    '  . "$HOME/.config/flotilla/cloud.env"',
+    "fi",
+    'exec flotilla ui --port "${FLOTILLA_PORT:-4517}" --no-open',
+    "",
+  ].join("\n");
+}
+
+/** Systemd unit installed on the home boat so Flotilla restarts automatically on crash or Boat stop/resume. */
+export function cloudSystemdUnit(): string {
+  return [
+    "[Unit]",
+    "Description=Flotilla cloud coordinator, page server, and mailbox bridge",
+    "After=network-online.target ascii-agent.service",
+    "Wants=network-online.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    "User=user",
+    "WorkingDirectory=/home/user",
+    "ExecStart=/bin/bash /home/user/.flotilla/cloud-run.sh",
+    "Restart=always",
+    "RestartSec=2",
+    "StandardOutput=journal",
+    "StandardError=journal",
+    "",
+    "[Install]",
+    "WantedBy=multi-user.target",
+    "",
+  ].join("\n");
+}
+
+export const CLOUD_BUNDLE_FILE = FLOTILLA_BUNDLE_FILE;
+export { bundleLocalFlotilla };
+
+/** Shell script that hardens permissions, writes `cloud.env`, installs flotilla, and enables the supervisor. */
+export function cloudInstallSupervisorScript(opts: {
+  port: number;
+  publicOrigin: string;
+  source?: string;
+  commit?: string;
+}): string {
+  const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+  const envContent = [
+    `export FLOTILLA_PORT=${opts.port}`,
+    `export FLOTILLA_PUBLIC_URL=${quote(opts.publicOrigin)}`,
+    'export FLOTILLA_AUTH_TOKEN_FILE="$HOME/.config/flotilla/secrets/cloud.auth"',
+    "export FLOTILLA_CLOUD_HOME=1",
+  ].join("\n");
+  const unpackBundle = [
+    `if [ -f ~/${CLOUD_BUNDLE_FILE} ]; then`,
+    "  rm -rf ~/.flotilla/src && mkdir -p ~/.flotilla/src",
+    `  node -e 'const fs=require("fs"),p=require("path"),z=require("zlib");const d=JSON.parse(z.gunzipSync(Buffer.from(fs.readFileSync(process.env.HOME+"/${CLOUD_BUNDLE_FILE}","utf8"),"base64")).toString("utf8"));for(const[k,v]of Object.entries(d)){const f=p.join(process.env.HOME,".flotilla/src",k);fs.mkdirSync(p.dirname(f),{recursive:true});fs.writeFileSync(f,v,"utf8");}'`,
+    `  rm -f ~/${CLOUD_BUNDLE_FILE}`,
+    "  cd ~/.flotilla/src",
+    "  npm install --omit=dev --no-audit --no-fund --silent",
+    "  chmod +x ~/.flotilla/src/bin/flotilla.mjs",
+    "  sudo ln -sf ~/.flotilla/src/bin/flotilla.mjs /usr/local/bin/flotilla",
+    ...(opts.source ? ["else", installFlotilla(opts.source, opts.commit).replace(/^/gm, "  ")] : []),
+    "fi",
+  ].join("\n");
+  return [
+    "set -euo pipefail",
+    "mkdir -p ~/.config/flotilla ~/.config/flotilla/secrets ~/.flotilla",
+    "chmod 700 ~/.config/flotilla ~/.config/flotilla/secrets",
+    "chmod 600 ~/.config/flotilla/config.json 2>/dev/null || true",
+    "chmod 600 ~/.config/flotilla/secrets/* 2>/dev/null || true",
+    "chmod 600 ~/.config/flotilla/relay.json 2>/dev/null || true",
+    "chmod 700 ~/.flotilla/cloud-run.sh",
+    `cat > ~/.config/flotilla/cloud.env <<'FLOTILLA_CLOUD_ENV_EOF'\n${envContent}\nFLOTILLA_CLOUD_ENV_EOF`,
+    "chmod 600 ~/.config/flotilla/cloud.env",
+    unpackBundle,
+    "if command -v systemctl >/dev/null && systemctl list-units >/dev/null 2>&1; then",
+    `  sudo tee /etc/systemd/system/${CLOUD_SERVICE_NAME} >/dev/null <<'FLOTILLA_UNIT_EOF'\n${cloudSystemdUnit()}FLOTILLA_UNIT_EOF`,
+    "  sudo systemctl daemon-reload",
+    `  sudo systemctl enable ${CLOUD_SERVICE_NAME}`,
+    `  sudo systemctl restart ${CLOUD_SERVICE_NAME}`,
+    "else",
+    "  pkill -f 'cloud-supervisor' 2>/dev/null || true",
+    "  nohup bash -c 'exec -a cloud-supervisor bash -c \"while true; do bash ~/.flotilla/cloud-run.sh >> ~/.flotilla/cloud.log 2>&1; sleep 2; done\"' >/dev/null 2>&1 &",
+    "fi",
+  ].join("\n");
+}
+
+function pickCoordinatorAccount(config: Config, proxiedAccounts: string[]): string | undefined {
+  const preferred = config.coordinator?.account;
+  const isAnthropic = (name: string) => {
+    const a = config.accounts[name];
+    return Boolean(a && (a.vendor === "anthropic" || "ANTHROPIC_API_KEY" in a.env || "CLAUDE_CODE_OAUTH_TOKEN" in a.env));
+  };
+  if (preferred && proxiedAccounts.includes(preferred) && isAnthropic(preferred)) return preferred;
+  return proxiedAccounts.find(isAnthropic);
+}
+
+function isKeyExpiringSoon(expiresAt?: string, withinMs = 24 * 3600_000): boolean {
+  if (!expiresAt) return false;
+  const t = Date.parse(expiresAt);
+  return Number.isFinite(t) && t - Date.now() < withinMs;
+}
+
+async function findExistingHomeBoat(fleet: Fleet, name: string): Promise<Sandbox | undefined> {
+  const savedId = fleet.config.cloud?.sandboxId;
+  if (savedId) {
+    try {
+      const sb = await fleet.boat.get(savedId);
+      if (sb.state !== "deleted") return sb;
+    } catch (e) {
+      if (!(e instanceof BoatError && e.status === 404)) throw e;
+    }
+  }
+  const fullName = fleet.config.boat.namePrefix + name;
+  const candidates = [
+    ...(await fleet.boat.list(`${CLOUD_LABEL}=1`).catch(() => [])),
+    ...(await fleet.boat.list(`${CLOUD_LABEL}=1`, { state: "archived" }).catch(() => [])),
+  ];
+  const seen = new Set<string>();
+  for (const sb of candidates) {
+    if (seen.has(sb.id) || sb.state === "deleted") continue;
+    seen.add(sb.id);
+    if (sb.name === fullName || sb.labels?.[CLOUD_NAME_LABEL] === name) return sb;
+  }
+  return undefined;
+}
+
+async function waitForRemoteHealth(
+  origin: string,
+  authToken: string,
+  hostToken: string | undefined,
+  fetchImpl: typeof fetch,
+  timeoutMs = 90_000,
+  pollMs = 1500,
+): Promise<void> {
+  const client = new RemoteClient({ url: origin, authToken, hostToken }, fetchImpl);
+  const deadline = Date.now() + timeoutMs;
+  let lastError = "service did not respond";
+  while (Date.now() < deadline) {
+    try {
+      await client.setup();
+      return;
+    } catch (e) {
+      lastError = (e as Error).message;
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  throw new Error(`cloud Flotilla at ${origin} did not become ready within ${Math.round(timeoutMs / 1000)}s (${lastError})`);
+}
+
+export interface CloudUpOptions {
+  name?: string;
+  type?: "small" | "default" | "large" | "xlarge";
+  port?: number;
+  /** Lifetime in seconds; omit (undefined) for no auto-stop on paid Boat plans. */
+  ttlSeconds?: number | null;
+  /** Save `cloud.defaultRemote = true` so CLI commands target the cloud home boat by default. */
+  defaultRemote?: boolean;
+  /** Override git URL used to install flotilla on the home boat. */
+  source?: string;
+  /** Override git commit checked out on the home boat. */
+  commit?: string;
+  secrets?: SecretStore;
+  saveConfig?: (config: Config) => void;
+  relayState?: RelayState | null;
+  fetch?: typeof fetch;
+  log?: (line: string) => void;
+  healthTimeoutMs?: number;
+  healthPollMs?: number;
+}
+
+export interface CloudUpResult {
+  action: "created" | "reused" | "resumed";
+  sandboxId: string;
+  name: string;
+  state: string;
+  url: string;
+  openUrl: string;
+  port: number;
+  warnings: string[];
+}
+
+/** Launches (or reuses / resumes) the long-lived cloud home boat running the full Flotilla stack. */
+export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<CloudUpResult> {
+  const config = fleet.config;
+  const name = opts.name ?? config.cloud?.name ?? CLOUD_HOME_NAME;
+  if (!HOME_NAME_RE.test(name)) {
+    throw new Error(`cloud home boat name ${JSON.stringify(name)} must be lower-case letters, digits and dashes, at most 40`);
+  }
+  const port = opts.port ?? config.cloud?.port ?? CLOUD_DEFAULT_PORT;
+  const type = opts.type ?? CLOUD_DEFAULT_TYPE;
+  const store = opts.secrets ?? defaultStore();
+  const save = opts.saveConfig ?? saveConfig;
+  const fetchImpl = opts.fetch ?? fetch;
+  const log = opts.log ?? (() => {});
+  const env = loadEnv(config.envFiles);
+  const warnings: string[] = [];
+
+  const existing = await findExistingHomeBoat(fleet, name);
+
+  // Reuse or resume an existing home boat while keeping all disk state intact.
+  if (existing && (LIVE_STATES.has(existing.state) || ARCHIVED_STATES.has(existing.state))) {
+    let action: "reused" | "resumed" = "reused";
+    let sandbox = existing;
+    if (ARCHIVED_STATES.has(existing.state)) {
+      log(`Resuming cloud home boat ${existing.name} (${existing.id}) from its Boat disk snapshot...`);
+      await fleet.boat.resume(existing.id, opts.ttlSeconds !== undefined ? { ttlSeconds: opts.ttlSeconds } : {});
+      sandbox = await fleet.boat.waitReady(existing.id);
+      action = "resumed";
+    } else {
+      log(`Reusing running cloud home boat ${existing.name} (${existing.id})...`);
+    }
+
+    const hosted = await fleet.boat.hostPort(sandbox.id, { port, localhost: true, title: "Flotilla" });
+    const { origin, hostToken } = splitHostedUrl(hosted.url);
+
+    // Reuse the stored auth token if available; otherwise rotate it cleanly on both sides.
+    let authToken = "";
+    let rotatedAuth = false;
+    if (config.cloud?.authToken) {
+      try {
+        authToken = resolveSecret(config.cloud.authToken, env).trim();
+      } catch {
+        // Stored token missing locally; mint a fresh one below.
+      }
+    }
+    if (!authToken) {
+      authToken = randomBytes(32).toString("base64url");
+      rotatedAuth = true;
+    }
+
+    // Refresh the home boat's scoped Boat API key if expired or expiring soon.
+    let keyId = config.cloud?.keyId ?? sandbox.labels?.[CLOUD_KEY_LABEL];
+    let keyExpiresAt = config.cloud?.keyExpiresAt;
+    if (isKeyExpiringSoon(keyExpiresAt)) {
+      try {
+        const scoped = await fleet.boat.createScopedApiKey({
+          name: `flotilla-cloud-${name}`,
+          ttl: CLOUD_KEY_TTL,
+          actions: cloudKeyActions(config),
+        });
+        const b64Key = Buffer.from(scoped.secret + "\n", "utf8").toString("base64");
+        await fleet.boat.exec(
+          sandbox.id,
+          `mkdir -p ~/.config/flotilla/secrets && chmod 700 ~/.config/flotilla/secrets && printf '%s' '${b64Key}' | base64 -d > ${CLOUD_BOAT_KEY_FILE} && chmod 600 ${CLOUD_BOAT_KEY_FILE}`,
+          30,
+        );
+        if (keyId && keyId !== scoped.id) await fleet.boat.revokeApiKey(keyId).catch(() => {});
+        keyId = scoped.id;
+        keyExpiresAt = scoped.expiresAt ?? undefined;
+      } catch (e) {
+        warnings.push(`could not rotate expiring scoped Boat key: ${(e as Error).message}`);
+      }
+    }
+
+    if (rotatedAuth) {
+      const b64Tok = Buffer.from(authToken + "\n", "utf8").toString("base64");
+      await fleet.boat.exec(
+        sandbox.id,
+        `mkdir -p ~/.config/flotilla/secrets && chmod 700 ~/.config/flotilla/secrets && printf '%s' '${b64Tok}' | base64 -d > ${CLOUD_AUTH_TOKEN_FILE} && chmod 600 ${CLOUD_AUTH_TOKEN_FILE}`,
+        30,
+      );
+    }
+
+    // Keep public URL synced and make sure the supervisor service is active.
+    const syncCmd = [
+      `grep -qs ${JSON.stringify(origin)} ~/.config/flotilla/cloud.env 2>/dev/null || printf 'export FLOTILLA_PORT=%s\\nexport FLOTILLA_PUBLIC_URL=%s\\nexport FLOTILLA_AUTH_TOKEN_FILE="$HOME/.config/flotilla/secrets/cloud.auth"\\nexport FLOTILLA_CLOUD_HOME=1\\n' ${port} '${origin.replaceAll("'", "'\\''")}' > ~/.config/flotilla/cloud.env`,
+      "chmod 600 ~/.config/flotilla/cloud.env",
+      `if command -v systemctl >/dev/null && systemctl list-units >/dev/null 2>&1; then sudo systemctl restart ${CLOUD_SERVICE_NAME}; fi`,
+    ].join("\n");
+    await fleet.boat.exec(sandbox.id, syncCmd, 60);
+
+    await waitForRemoteHealth(origin, authToken, hostToken, fetchImpl, opts.healthTimeoutMs, opts.healthPollMs);
+
+    const prevAuth = config.cloud?.authToken;
+    const prevHost = config.cloud?.hostToken;
+    const authRef = rotatedAuth || !prevAuth ? store.put("cloud", "FLOTILLA_CLOUD_TOKEN", authToken) : prevAuth;
+    const hostRef = hostToken ? store.put("cloud", "FLOTILLA_CLOUD_HOST_TOKEN", hostToken) : prevHost;
+    if (prevAuth && JSON.stringify(prevAuth) !== JSON.stringify(authRef)) store.drop(prevAuth);
+    if (prevHost && hostRef && JSON.stringify(prevHost) !== JSON.stringify(hostRef)) store.drop(prevHost);
+
+    config.cloud = {
+      ...config.cloud,
+      sandboxId: sandbox.id,
+      name,
+      url: origin,
+      port,
+      ...(keyId ? { keyId } : {}),
+      ...(keyExpiresAt ? { keyExpiresAt } : {}),
+      authToken: authRef,
+      ...(hostRef ? { hostToken: hostRef } : {}),
+      ...(opts.defaultRemote !== undefined ? { defaultRemote: opts.defaultRemote } : {}),
+    };
+    save(config);
+
+    return {
+      action,
+      sandboxId: sandbox.id,
+      name,
+      state: sandbox.state,
+      url: origin,
+      openUrl: buildCloudOpenUrl(origin, authToken, hostToken),
+      port,
+      warnings,
+    };
+  }
+
+  // Fresh home boat creation: prepare Boat AI proxy environments and mint a launch-scoped Boat key.
+  const workerNetwork = resolveNetworkPolicy(config, undefined, undefined, []);
+  const workerEnvNetwork: NetworkPolicy | undefined = workerNetwork.mode !== "open" ? workerNetwork : undefined;
+
+  const proxiedEnvs: Record<string, { environment: string; profile?: string }> = {};
+  for (const [acctName, account] of Object.entries(config.accounts)) {
+    if (account.boatEnvironment) {
+      proxiedEnvs[acctName] = { environment: account.boatEnvironment, profile: account.boatProfile };
+      continue;
+    }
+    if (!account.boatProfile && proxyableKinds(account).length === 0) continue;
+    if (fleet.accountProblem(acctName) !== undefined) continue;
+    log(`Preparing Boat AI proxy environment for account ${acctName}...`);
+    proxiedEnvs[acctName] = await fleet.prepareProxyEnvironment([acctName], workerEnvNetwork);
+  }
+
+  const coordinatorAccount = pickCoordinatorAccount(config, Object.keys(proxiedEnvs));
+  if (!coordinatorAccount) {
+    throw new Error(
+      "cloud mode requires an Anthropic model account that can run through Boat's AI credentials proxy (e.g. an Anthropic API key or Boat credential profile); add one with `flotilla account add` first",
+    );
+  }
+
+  // Home boat gets its own Boat AI proxy environment with open outbound networking so its
+  // launch-scoped key can call Boat's API (and Slack) without triggering `403 sandbox_bound`,
+  // while worker boats still inherit the outbound allow-list from their own environments.
+  log(`Preparing Boat AI proxy environment for cloud coordinator (${coordinatorAccount})...`);
+  const homeProxyEnv = await fleet.prepareProxyEnvironment(
+    [coordinatorAccount],
+    { mode: "open" },
+    `flotilla-cloud-home-${coordinatorAccount}`.slice(0, 64),
+  );
+
+  // Mint a launch-scoped Boat API key for the home boat (never copy the operator's full Boat key).
+  const keyTtl =
+    opts.ttlSeconds && opts.ttlSeconds > 0
+      ? `${Math.max(1, Math.ceil((opts.ttlSeconds + 300) / 3600))}h`
+      : CLOUD_KEY_TTL;
+  let scoped;
+  try {
+    scoped = await fleet.boat.createScopedApiKey({
+      name: `flotilla-cloud-${name}`,
+      ttl: keyTtl,
+      actions: cloudKeyActions(config),
+    });
+  } catch (e) {
+    if (e instanceof BoatError && (e.status === 403 || e.status === 503)) {
+      throw new Error(
+        `cannot launch cloud home boat: creating a launch-scoped Boat API key failed (${e.message}). Requires a Boat API key with account.admin scope; full Boat keys are never copied into boats.`,
+      );
+    }
+    throw e;
+  }
+
+  // Resolve optional Slack & optional Rystic credentials (keeping both optional).
+  const extraFiles: { path: string; content: string }[] = [];
+  let slackMeta: CloudHomeConfigInput["slack"];
+  if (config.slack && (config.slack.botToken || config.slack.webhookUrl)) {
+    try {
+      if (config.slack.botToken) {
+        const token = resolveSecret(config.slack.botToken, env).trim();
+        extraFiles.push({ path: ".config/flotilla/secrets/slack.SLACK_BOT_TOKEN", content: token + "\n" });
+        slackMeta = { user: config.slack.user, channel: config.slack.channel, hasBotToken: true };
+      } else if (config.slack.webhookUrl) {
+        const webhook = resolveSecret(config.slack.webhookUrl, env).trim();
+        extraFiles.push({ path: ".config/flotilla/secrets/slack.SLACK_WEBHOOK_URL", content: webhook + "\n" });
+        slackMeta = { hasWebhook: true };
+      }
+    } catch (e) {
+      warnings.push(`Slack was not copied to the cloud home boat: ${(e as Error).message}`);
+    }
+  }
+
+  let rysticEnabled = false;
+  if (isRysticEnabled(config)) {
+    const token = fleet.rysticToken();
+    if (token) {
+      extraFiles.push({ path: ".config/flotilla/secrets/rystic.RYSTIC_TOKEN", content: token + "\n" });
+      rysticEnabled = true;
+    }
+  }
+
+  const relayState = opts.relayState !== undefined ? opts.relayState : loadRelayState() ?? null;
+  if (relayState) {
+    extraFiles.push({ path: ".config/flotilla/relay.json", content: JSON.stringify(relayState, null, 2) + "\n" });
+  }
+
+  const authToken = randomBytes(32).toString("base64url");
+  const homeConfig = cloudHomeConfig(config, {
+    proxiedEnvs,
+    coordinatorAccount,
+    slack: slackMeta,
+    rysticEnabled,
+  });
+
+  const bundle = opts.source ? undefined : bundleLocalFlotilla();
+  const files = [
+    { path: ".config/flotilla/config.json", content: JSON.stringify(homeConfig, null, 2) + "\n" },
+    { path: ".config/flotilla/secrets/boat.BOAT_API_KEY", content: scoped.secret + "\n" },
+    { path: ".config/flotilla/secrets/cloud.auth", content: authToken + "\n" },
+    { path: ".flotilla/cloud-run.sh", content: cloudRunScript() },
+    ...(bundle ? [bundle] : []),
+    ...extraFiles,
+  ];
+
+  const labels: Record<string, string> = {
+    [CLOUD_LABEL]: "1",
+    [CLOUD_ROLE_LABEL]: "cloud-home",
+    [CLOUD_NAME_LABEL]: name,
+    [CLOUD_PORT_LABEL]: String(port),
+    ...(scoped.id ? { [CLOUD_KEY_LABEL]: scoped.id } : {}),
+  };
+
+  const requestedTtl = opts.ttlSeconds !== undefined ? opts.ttlSeconds : null;
+  const createReq = {
+    name: config.boat.namePrefix + name,
+    type,
+    ttlSeconds: requestedTtl,
+    environment: homeProxyEnv.environment,
+    // Keep Boat disk snapshots on so config, usage ledger, and coordinator conversations survive stops & resumes.
+    snapshots: true,
+    network: { mode: "open" as const },
+    labels,
+    files,
+  };
+
+  log(`Creating cloud home boat ${createReq.name} (${type})...`);
+  let created: Sandbox;
+  try {
+    try {
+      created = await fleet.boat.create(createReq);
+    } catch (e) {
+      if (requestedTtl === null && e instanceof BoatError && /trial_auto_stop_required|auto.?stop/i.test(e.body || e.message)) {
+        warnings.push("Boat free trial requires an auto-stop TTL; created the home boat with a 2-hour TTL (disk state is snapshotted on stop)");
+        created = await fleet.boat.create({ ...createReq, ttlSeconds: 7200 });
+      } else {
+        throw e;
+      }
+    }
+  } catch (e) {
+    if (scoped.id) await fleet.boat.revokeApiKey(scoped.id).catch(() => {});
+    throw e;
+  }
+
+  let ready: Sandbox;
+  try {
+    ready = await fleet.boat.waitReady(created.id);
+    log(`Exposing port ${port} via Boat HTTPS hosting...`);
+    const hosted = await fleet.boat.hostPort(created.id, { port, localhost: true, title: "Flotilla" });
+    const { origin, hostToken } = splitHostedUrl(hosted.url);
+
+    const detected = ownSource();
+    const source = opts.source ?? config.boat.source ?? detected.source;
+    const commit = opts.commit ?? detected.commit;
+    if (!bundle && !source) {
+      throw new Error("cannot install flotilla on the cloud home boat: no bundled source or git source URL found (set boat.source in your config or pass --source)");
+    }
+
+    log("Installing Flotilla and enabling systemd supervisor on the home boat...");
+    const install = await fleet.runScript(
+      created.id,
+      cloudInstallSupervisorScript({ port, publicOrigin: origin, source, commit }),
+      600,
+    );
+    if (install.exitCode !== 0) {
+      throw new Error(`failed to install Flotilla supervisor on ${name}: ${install.tail.trim().split("\n").slice(-5).join(" | ")}`);
+    }
+
+    log(`Waiting for cloud Flotilla at ${origin}...`);
+    await waitForRemoteHealth(origin, authToken, hostToken, fetchImpl, opts.healthTimeoutMs, opts.healthPollMs);
+
+    const prevAuth = config.cloud?.authToken;
+    const prevHost = config.cloud?.hostToken;
+    const authRef = store.put("cloud", "FLOTILLA_CLOUD_TOKEN", authToken);
+    const hostRef = hostToken ? store.put("cloud", "FLOTILLA_CLOUD_HOST_TOKEN", hostToken) : undefined;
+    if (prevAuth && JSON.stringify(prevAuth) !== JSON.stringify(authRef)) store.drop(prevAuth);
+    if (prevHost && (!hostRef || JSON.stringify(prevHost) !== JSON.stringify(hostRef))) store.drop(prevHost);
+
+    const cloud: CloudConfig = {
+      sandboxId: ready.id,
+      name,
+      url: origin,
+      port,
+      ...(scoped.id ? { keyId: scoped.id } : {}),
+      ...(scoped.expiresAt ? { keyExpiresAt: scoped.expiresAt } : {}),
+      authToken: authRef,
+      ...(hostRef ? { hostToken: hostRef } : {}),
+      ...(opts.defaultRemote !== undefined ? { defaultRemote: opts.defaultRemote } : {}),
+    };
+    config.cloud = cloud;
+    save(config);
+
+    return {
+      action: "created",
+      sandboxId: ready.id,
+      name,
+      state: ready.state,
+      url: origin,
+      openUrl: buildCloudOpenUrl(origin, authToken, hostToken),
+      port,
+      warnings,
+    };
+  } catch (e) {
+    // Clean up partially created home boat + scoped key on setup failure so nothing leaks.
+    await fleet.boat.delete(created.id).catch(() => {});
+    if (scoped.id) await fleet.boat.revokeApiKey(scoped.id).catch(() => {});
+    throw e;
+  }
+}
+
+export interface CloudStatusResult {
+  configured: boolean;
+  sandboxId?: string;
+  name?: string;
+  state: string;
+  type?: string;
+  url?: string;
+  port?: number;
+  expiresAt?: string | null;
+  healthy?: boolean;
+  healthError?: string;
+  boats?: number;
+  coordinators?: number;
+  relayMode?: string;
+  defaultRemote: boolean;
+  snapshot?: string;
+}
+
+/** Reports status of the cloud home boat, its supervisor health, and state persistence. */
+export async function cloudStatus(fleet: Fleet, opts: { fetch?: typeof fetch } = {}): Promise<CloudStatusResult> {
+  const config = fleet.config;
+  const cloud = config.cloud;
+  const name = cloud?.name ?? CLOUD_HOME_NAME;
+  const sb = await findExistingHomeBoat(fleet, name);
+  if (!sb && !cloud?.sandboxId) {
+    return { configured: false, state: "none", defaultRemote: Boolean(cloud?.defaultRemote) };
+  }
+  if (!sb) {
+    return {
+      configured: true,
+      sandboxId: cloud?.sandboxId,
+      name,
+      state: "missing",
+      url: cloud?.url,
+      port: cloud?.port,
+      defaultRemote: Boolean(cloud?.defaultRemote),
+      ...(cloud?.snapshot ? { snapshot: cloud.snapshot } : {}),
+    };
+  }
+  const base: CloudStatusResult = {
+    configured: true,
+    sandboxId: sb.id,
+    name: sb.labels?.[CLOUD_NAME_LABEL] ?? name,
+    state: sb.state,
+    type: sb.type,
+    url: cloud?.url,
+    port: cloud?.port ?? (sb.labels?.[CLOUD_PORT_LABEL] ? Number(sb.labels[CLOUD_PORT_LABEL]) : CLOUD_DEFAULT_PORT),
+    expiresAt: sb.archiveAfter ?? null,
+    defaultRemote: Boolean(cloud?.defaultRemote),
+    ...(cloud?.snapshot ? { snapshot: cloud.snapshot } : {}),
+  };
+
+  if (LIVE_STATES.has(sb.state) && cloud?.url && cloud.authToken) {
+    try {
+      const env = loadEnv(config.envFiles);
+      const authToken = resolveSecret(cloud.authToken, env).trim();
+      const hostToken = cloud.hostToken ? resolveSecret(cloud.hostToken, env).trim() : undefined;
+      const client = new RemoteClient({ url: cloud.url, authToken, hostToken }, opts.fetch ?? fetch);
+      const [boats, coords, relay] = await Promise.all([
+        client.list(),
+        client.coordinators(),
+        client.relayStatus().catch(() => ({ up: false, mode: "mailbox" })),
+      ]);
+      base.healthy = true;
+      base.boats = boats.length;
+      base.coordinators = coords.coordinators.length;
+      base.relayMode = relay.mode ?? (relay.up ? "relay" : "mailbox");
+    } catch (e) {
+      base.healthy = false;
+      base.healthError = (e as Error).message;
+    }
+  }
+  return base;
+}
+
+export interface CloudDownOptions {
+  /** Permanently delete the home boat, revoke its scoped key, and drop local tokens (default: stop & keep Boat snapshot). */
+  delete?: boolean;
+  /** Also save a permanent Boat saved snapshot before stopping (keeps state beyond 14 days). */
+  snapshot?: string | boolean;
+  secrets?: SecretStore;
+  saveConfig?: (config: Config) => void;
+}
+
+export interface CloudDownResult {
+  action: "stopped" | "deleted" | "none";
+  sandboxId?: string;
+  name?: string;
+  snapshot?: string;
+}
+
+/** Stops the cloud home boat (preserving its Boat disk snapshot) or deletes it with `--delete`. */
+export async function cloudDown(fleet: Fleet, opts: CloudDownOptions = {}): Promise<CloudDownResult> {
+  const config = fleet.config;
+  const cloud = config.cloud;
+  const name = cloud?.name ?? CLOUD_HOME_NAME;
+  const store = opts.secrets ?? defaultStore();
+  const save = opts.saveConfig ?? saveConfig;
+  const sb = await findExistingHomeBoat(fleet, name);
+
+  if (!sb) {
+    if (opts.delete && cloud) {
+      if (cloud.keyId) await fleet.boat.revokeApiKey(cloud.keyId).catch(() => {});
+      if (cloud.authToken) store.drop(cloud.authToken);
+      if (cloud.hostToken) store.drop(cloud.hostToken);
+      delete config.cloud;
+      save(config);
+    }
+    return { action: "none" };
+  }
+
+  let snapshotName: string | undefined;
+  if (opts.snapshot && !opts.delete) {
+    snapshotName = typeof opts.snapshot === "string" && opts.snapshot.trim() ? opts.snapshot.trim() : `${config.boat.namePrefix}${name}-state`;
+    await fleet.boat.saveSnapshot(sb.id, snapshotName);
+    if (config.cloud) {
+      config.cloud.snapshot = snapshotName;
+      save(config);
+    }
+  }
+
+  if (opts.delete) {
+    const keyId = cloud?.keyId ?? sb.labels?.[CLOUD_KEY_LABEL];
+    await fleet.boat.delete(sb.id);
+    if (keyId) await fleet.boat.revokeApiKey(keyId).catch(() => {});
+    if (cloud?.authToken) store.drop(cloud.authToken);
+    if (cloud?.hostToken) store.drop(cloud.hostToken);
+    delete config.cloud;
+    save(config);
+    return { action: "deleted", sandboxId: sb.id, name };
+  }
+
+  if (!ARCHIVED_STATES.has(sb.state)) {
+    await fleet.boat.stop(sb.id);
+  }
+  return { action: "stopped", sandboxId: sb.id, name, ...(snapshotName ? { snapshot: snapshotName } : {}) };
+}
+
+/** Resolves the browser open URL for the configured cloud home boat. */
+export function resolveCloudOpen(config: Pick<Config, "cloud" | "envFiles">): {
+  url: string;
+  openUrl: string;
+  sandboxId?: string;
+  port: number;
+  authToken: string;
+} {
+  const cloud = config.cloud;
+  if (!cloud?.url || !cloud.authToken) {
+    throw new Error("no cloud Flotilla instance is configured; run `flotilla cloud up` first");
+  }
+  const env = loadEnv(config.envFiles);
+  const authToken = resolveSecret(cloud.authToken, env).trim();
+  const hostToken = cloud.hostToken ? resolveSecret(cloud.hostToken, env).trim() : undefined;
+  return {
+    url: cloud.url,
+    openUrl: buildCloudOpenUrl(cloud.url, authToken, hostToken),
+    sandboxId: cloud.sandboxId,
+    port: cloud.port ?? CLOUD_DEFAULT_PORT,
+    authToken,
+  };
+}
+
+/** CLI handler for `flotilla cloud <up|status|down|open|use>`. */
+export async function cloudCommand(
+  fleet: Fleet,
+  args: string[],
+  values: Record<string, any>,
+  openBrowser: (url: string) => void,
+): Promise<void> {
+  const [verb, ...rest] = args;
+  const out = (s: string) => void process.stdout.write(s + "\n");
+  const err = (s: string) => void process.stderr.write(s + "\n");
+
+  switch (verb) {
+    case "up": {
+      const ttlSeconds = values.ttl !== undefined ? Math.round(Number(values.ttl) * 60) : undefined;
+      if (ttlSeconds !== undefined && (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0)) {
+        throw new Error("--ttl must be a positive number of minutes");
+      }
+      const r = await cloudUp(fleet, {
+        name: rest[0],
+        type: values.type,
+        port: values.port !== undefined ? Number(values.port) : undefined,
+        ttlSeconds,
+        defaultRemote: values.default ? true : undefined,
+        source: values.source,
+        log: err,
+      });
+      for (const w of r.warnings) err(`warning: ${w}`);
+      if (values.json) return out(JSON.stringify({ ...r, openUrl: undefined }, null, 2));
+      out(`cloud home boat ${r.name} (${r.sandboxId}) ${r.action}`);
+      out(`  url:     ${r.url}`);
+      out(`  open:    flotilla cloud open`);
+      out(`  cli:     flotilla --remote ls   (or \`flotilla cloud use remote\`)`);
+      out(`  state:   persisted on the home boat via Boat disk snapshots`);
+      if (values.open) openBrowser(r.openUrl);
+      return;
+    }
+    case "status":
+    case undefined: {
+      const s = await cloudStatus(fleet);
+      if (values.json) return out(JSON.stringify(s, null, 2));
+      if (!s.configured) {
+        out("no cloud Flotilla instance configured. Start one with `flotilla cloud up`.");
+        return;
+      }
+      out(`home boat:    ${s.name} (${s.sandboxId ?? "unknown"})`);
+      out(`state:        ${s.state}${s.type ? ` (${s.type})` : ""}`);
+      if (s.url) out(`url:          ${s.url}`);
+      if (s.expiresAt !== undefined) out(`auto-stop:    ${s.expiresAt ?? "off (runs until stopped)"}`);
+      if (s.healthy !== undefined) {
+        out(
+          `service:      ${s.healthy ? `healthy (${s.coordinators ?? 0} coordinator${s.coordinators === 1 ? "" : "s"}, ${s.boats ?? 0} boat${s.boats === 1 ? "" : "s"}, ${s.relayMode ?? "mailbox"})` : `unreachable (${s.healthError})`}`,
+        );
+      }
+      out(`cli default:  ${s.defaultRemote ? "remote" : "local"}`);
+      out(`persistence:  Boat disk snapshot${s.snapshot ? ` + saved snapshot ${s.snapshot}` : " (14+ days after stop)"}`);
+      return;
+    }
+    case "down": {
+      const r = await cloudDown(fleet, {
+        delete: Boolean(values.delete),
+        snapshot: values.snapshot,
+      });
+      if (values.json) return out(JSON.stringify(r, null, 2));
+      if (r.action === "none") return out("no cloud home boat found.");
+      if (r.action === "deleted") {
+        return out(`deleted cloud home boat ${r.name} (${r.sandboxId}), revoked its scoped Boat key, and cleared local cloud tokens.`);
+      }
+      out(`stopped cloud home boat ${r.name} (${r.sandboxId}). State is kept in Boat's disk snapshot${r.snapshot ? ` and saved snapshot ${r.snapshot}` : ""}; run \`flotilla cloud up\` to resume.`);
+      return;
+    }
+    case "open": {
+      const resolved = resolveCloudOpen(fleet.config);
+      if (values.forward) {
+        if (!resolved.sandboxId) throw new Error("cloud sandboxId is missing; run `flotilla cloud up`");
+        const localPort = values.port !== undefined ? Number(values.port) : resolved.port;
+        const localUrl = `http://127.0.0.1:${localPort}/#token=${encodeURIComponent(resolved.authToken)}`;
+        out(`forwarding 127.0.0.1:${localPort} -> ${resolved.sandboxId}:${resolved.port} via boat ssh...`);
+        out(localUrl);
+        if (!values["no-open"]) openBrowser(localUrl);
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn("boat", ["ssh", "-N", "-L", `${localPort}:127.0.0.1:${resolved.port}`, resolved.sandboxId!], {
+            stdio: "inherit",
+          });
+          child.on("error", (e) => reject(new Error(`could not run \`boat ssh\` for port forwarding (${e.message}); run \`flotilla cloud open\` without --forward to use the HTTPS URL`)));
+          child.on("exit", (code) => (code === 0 || code === null ? resolve() : reject(new Error(`boat ssh exited with code ${code}`))));
+        });
+        return;
+      }
+      out(resolved.openUrl);
+      err("Treat this URL like a password; the token in the #fragment signs your browser in and is cleared from the address bar.");
+      if (!values["no-open"]) openBrowser(resolved.openUrl);
+      return;
+    }
+    case "use": {
+      const target = rest[0]?.toLowerCase();
+      if (target !== "remote" && target !== "local") {
+        throw new Error("usage: flotilla cloud use <remote|local>");
+      }
+      if (target === "remote" && !fleet.config.cloud?.url) {
+        throw new Error("no cloud Flotilla instance is configured; run `flotilla cloud up` first");
+      }
+      fleet.config.cloud = { ...fleet.config.cloud, defaultRemote: target === "remote" };
+      saveConfig(fleet.config);
+      out(`CLI commands now target ${target} Flotilla by default${target === "remote" ? " (override with --local)" : " (override with --remote)"}.`);
+      return;
+    }
+    default:
+      throw new Error("usage: flotilla cloud <up|status|down|open|use>");
+  }
+}

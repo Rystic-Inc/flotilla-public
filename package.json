@@ -1,0 +1,49 @@
+{
+  "name": "flotilla",
+  "version": "0.1.0",
+  "description": "Launch coding agents in Boat sandboxes, let them talk over Agent Relay, and watch and steer them from one place.",
+  "license": "Apache-2.0",
+  "author": "Rystic, Inc.",
+  "homepage": "https://github.com/Rystic-Inc/flotilla#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rystic-Inc/flotilla.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Rystic-Inc/flotilla/issues"
+  },
+  "keywords": [
+    "flotilla",
+    "boat",
+    "coding-agents",
+    "ai-agents",
+    "sandbox",
+    "mcp",
+    "claude",
+    "codex",
+    "agent-relay",
+    "cli"
+  ],
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "bin": { "flotilla": "bin/flotilla.mjs" },
+  "files": ["bin", "src"],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "test": "node --test --import ./test/setup.ts \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm test",
+    "ui": "node src/ui/server.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.332",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}
