@@ -44,7 +44,6 @@ import {
   type SteerFrom,
   type StoredImage,
 } from "../coordinator.ts";
-import { trustCommand } from "../env.ts";
 import { Fleet, type BoatInfo } from "../fleet.ts";
 import { DELIVERY_TIMING } from "../relay/bridge.ts";
 import type { RelayHub, RelayMessage } from "../relay/hub.ts";
@@ -56,7 +55,6 @@ import { asActor } from "../audit.ts";
 import { logLine, redact } from "../redact.ts";
 import { fleetToolsFor, type FleetTool, type ToolContext } from "../tools.ts";
 import type { UsageTracker } from "../usage/tracker.ts";
-import { FLEET_UNATTENDED_LIMIT, FLEET_UNATTENDED_WINDOW_MS, RollingLimit, dailySpendBlock, spendBlockText } from "../usage/guard.ts";
 
 const PAGE = new URL("./index.html", import.meta.url);
 
@@ -174,10 +172,6 @@ export class CoordinatorChannel {
   onIdle: (() => void) | undefined;
   /** Hands a message to the turn that is running; false when it cannot take it. */
   steer: ((text: string, images?: ImageAttachment[], from?: SteerFrom) => boolean) | undefined;
-  /** Asked before a turn nobody started (a relay wake or a check-in); a reason refuses it. */
-  gate: ((kind: "relay" | "checkin") => string | undefined) | undefined;
-  /** True once a refusal by `gate` has been said, so a timer does not repeat it. */
-  private gateNoted = false;
 
   /**
    * `log` is a chat saved by an earlier server; its numbering carries on, so an
@@ -228,7 +222,6 @@ export class CoordinatorChannel {
   /** The person's message joins the turn that is running, else goes ahead of waiting relay messages; it lifts a pause. */
   ask(text: string, opts?: { images?: ImageAttachment[]; storedImages?: StoredImage[] }): void {
     this.paused = false;
-    this.gateNoted = false;
     this.wakes = [];
     this.newsWakes = [];
     this.emit({ kind: "user", text, ...(opts?.storedImages?.length ? { images: opts.storedImages } : {}) });
@@ -258,12 +251,6 @@ export class CoordinatorChannel {
   /** Queues the timer's look over the fleet, only when the coordinator has nothing else to do; false when it does. */
   checkIn(raw: string): boolean {
     if (this.running || this.queue.length) return false;
-    const why = this.gate?.("checkin");
-    if (why) {
-      this.noteGate(why);
-      return false;
-    }
-    this.gateNoted = false;
     const text = redact(raw);
     this.emit({ kind: "checkin", text });
     this.queue.push({ kind: "checkin", text });
@@ -306,14 +293,6 @@ export class CoordinatorChannel {
   /** A line from the page's own workings, shown in the conversation. */
   note(text: string, tone?: "error"): void {
     this.emit({ kind: "note", text, ...(tone ? { tone } : {}) });
-  }
-
-  /** Says once why the gate refused a turn nobody started, in the chat and to the person. */
-  private noteGate(why: string): void {
-    if (this.gateNoted) return;
-    this.gateNoted = true;
-    this.emit({ kind: "note", text: why });
-    this.onAttention?.(why);
   }
 
   /** One more turn started or joined by relay messages, unless that makes too many; the cap pauses them until the person writes. */
@@ -375,15 +354,6 @@ export class CoordinatorChannel {
           text = (this.queue.shift() as { text: string }).text;
         } else {
           if (!this.takeWake()) return;
-          const why = this.gate?.("relay");
-          if (why) {
-            // The messages stay queued; the person's next message lifts the pause.
-            this.wakes.pop();
-            this.paused = true;
-            this.noteGate(`${why} Relay messages wait until you send the coordinator a message.`);
-            return;
-          }
-          this.gateNoted = false;
           const batch: RelayMessage[] = [];
           while (this.queue.length && this.queue[0].kind === "relay") batch.push((this.queue.shift() as { message: RelayMessage }).message);
           text = relayWakeText(batch);
@@ -454,24 +424,6 @@ function parseCookies(header: string | undefined): Map<string, string> {
     if (k) out.set(k, v);
   }
   return out;
-}
-
-/**
- * Where the server writes the page's mode ("local" or "cloud") in the page it serves. The page token is never in the
- * page: any process on this machine can GET it. The loopback page reads the token from the `#token=` of the address
- * `flotilla up` opens and prints.
- */
-export const PAGE_MODE_PLACEHOLDER = "__FLOTILLA_PAGE_MODE__";
-
-/**
- * True when a request carries this launch's page token: in the `x-flotilla`
- * header, or as `?token=` where the page cannot set a header (event streams
- * and images). Compared in constant time.
- */
-export function hasPageToken(req: IncomingMessage, url: URL, pageToken: string): boolean {
-  const header = req.headers["x-flotilla"];
-  const candidate = typeof header === "string" && header !== "1" ? header : url.searchParams.get("token");
-  return Boolean(candidate) && constantTimeEqual(candidate!, pageToken);
 }
 
 function isAuthenticated(req: IncomingMessage, authToken: string): boolean {
@@ -621,8 +573,6 @@ export interface UiOptions {
   legacyCoordinator?: string;
   /** Reaches the person when the fleet needs them; the default is the config's Slack, if set up. */
   notifier?: Notifier;
-  /** Fleet-wide cap on coordinator turns nobody started, shared by every coordinator; tests give their own. */
-  unattendedLimit?: RollingLimit;
   /** Reads boats for a check-in; tests give their own. */
   glance?: (boats: BoatInfo[]) => Promise<Glance[]>;
   /** How long relay messages that arrive during a turn gather before they are handed to it; tests give 0. */
@@ -658,17 +608,8 @@ interface Seat {
 const USAGE_STALE_MS = 45_000;
 /** With no page open, boats are still read this often, so one that expires loses little. */
 const USAGE_SWEEP_MS = 5 * 60_000;
-const LIMITS_SWEEP_MS = 60_000;
 
-export async function serveUi(
-  initialFleet: Fleet | undefined,
-  opts: UiOptions,
-): Promise<{
-  url: string;
-  /** The address to open: on the loopback page, `url` with this launch's page token after `#token=`. */
-  openUrl: string;
-  /** This launch's page token: every API request to a loopback page carries it. */
-  token: string; checkIn(): Promise<void>; watch(): Promise<void>; close(): Promise<void> }> {
+export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions): Promise<{ url: string; checkIn(): Promise<void>; watch(): Promise<void>; close(): Promise<void> }> {
   let fleet: Fleet | undefined = initialFleet;
   const config = fleet?.config ?? opts.config;
   if (!config) throw new Error("serveUi needs either a Fleet or opts.config");
@@ -724,10 +665,6 @@ export async function serveUi(
         : {
             ...t,
             run: async (f, args, ctx) => {
-              const over = spendBlock();
-              if (over) {
-                throw new Error(`${spendBlockText(over)}, so coordinators cannot launch boats. Tell the person: they can launch from the page (it asks first) or raise the limit in Setup.`);
-              }
               const a = (args ?? {}) as { name?: unknown; agent?: unknown; harness?: unknown; model?: unknown; accounts?: unknown; sims?: unknown };
               const name = typeof a.name === "string" ? a.name.trim() : "";
               // A name the fleet already has, or that is already launching, is refused by the launch itself: that refusal says nothing of the boat that holds the name.
@@ -756,20 +693,6 @@ export async function serveUi(
             },
           },
     );
-  // Spend and rate guards on what coordinators do with nobody watching. The day's spend is an estimate
-  // (see usage/guard.ts): token counts read from boats are written by the boats, so this is best-effort.
-  const spendBlock = () => dailySpendBlock(config.budget?.dailyUsd, typeof usage?.spentToday === "function" ? usage.spentToday() : undefined);
-  const fleetUnattended = opts.unattendedLimit ?? new RollingLimit(FLEET_UNATTENDED_LIMIT, FLEET_UNATTENDED_WINDOW_MS);
-  const unattendedGate = (kind: "relay" | "checkin"): string | undefined => {
-    const over = spendBlock();
-    if (over) {
-      return `${spendBlockText(over)}, so coordinators are not taking turns nobody started (${kind === "relay" ? "relay messages" : "check-ins"}) or launching boats. Raise the limit in Setup, or write to the coordinator.`;
-    }
-    if (!fleetUnattended.take()) {
-      return `Coordinators have taken ${fleetUnattended.limit} turns nobody started (relay messages and check-ins) in ${Math.round(fleetUnattended.windowMs / 60_000)} minutes across the fleet, so they are paused.`;
-    }
-    return undefined;
-  };
   const open = (state: CoordinatorState): Seat => {
     if (!fleet) throw new Error("Connect Boat before opening a coordinator");
     const info = state.info;
@@ -787,10 +710,7 @@ export async function serveUi(
     const channel = new CoordinatorChannel(
       (text, o) =>
         coordinator.send(text, undefined, {
-          // A turn nobody started may only read the fleet and reach the person.
-          ...(o?.kind === "checkin" || o?.kind === "relay" ? { unattended: true } : {}),
-          // A cloud coordinator's launches happen on its boat, so it is told of the day's spend limit before the turn.
-          ...(info.cloud && spendBlock() ? { spendBlock: spendBlockText(spendBlock()!) } : {}),
+          ...(o?.kind === "checkin" ? { disallowTools: ["fleet_launch", "fleet_stop"] } : {}),
           ...(o?.images?.length ? { images: o.images } : {}),
         }),
       Date.now,
@@ -803,7 +723,6 @@ export async function serveUi(
     coordinator.onMemory = seat.keep;
     channel.onChange = seat.keep;
     channel.steer = (text, images, from) => coordinator.steer(text, images, from);
-    channel.gate = unattendedGate;
     coordinator.onSeen = (boat, promptId) => seat.checkIns.acknowledge(boat, promptId);
     channel.onIdle = () => {
       if (seat.checkInDue) void look(true, seat);
@@ -830,10 +749,6 @@ export async function serveUi(
     });
   };
   let sweep: NodeJS.Timeout | undefined;
-  // Boats that launch boats hold a key that can reach Boat directly, so the host also
-  // re-checks boat.maxDepth / boat.maxBoats on a timer, not only when it launches.
-  const limits = setInterval(() => void Promise.resolve().then(() => fleet?.enforceLimits()).catch(() => {}), LIMITS_SWEEP_MS);
-  limits.unref();
   let routing = Promise.resolve();
   /** The boats as last listed, for routing a relay message while Boat does not answer. */
   let knownBoats: BoatInfo[] = [];
@@ -1168,10 +1083,6 @@ export async function serveUi(
   const extraHosts = publicUrl ? [publicUrl.host] : [];
   const extraOrigins = publicUrl ? [publicUrl.origin] : [];
   const authToken = opts.authToken?.trim() || undefined;
-  // A new random token each launch, handed to the page in the address flotilla opens, never in the page itself.
-  // Without an auth token (the loopback page), every API request must carry it, so a caller needs more than a
-  // well-known header, or a GET of the page, to drive the fleet.
-  const pageToken = randomBytes(32).toString("base64url");
   let boundPort = opts.port;
   // Whatever a request changes through Boat is recorded in the audit log as the page's.
   const server = createServer((req, res) => void asActor("page", async () => {
@@ -1191,14 +1102,7 @@ export async function serveUi(
         return send(res, 403, { error: "cross-site request blocked" });
       }
       if (req.method === "OPTIONS") return send(res, 403, { error: "cross-origin requests are not allowed" });
-      if (!authToken) {
-        if ((path.startsWith("/api/") || req.method !== "GET") && !hasPageToken(req, url, pageToken)) {
-          // 401 makes an open page forget its token and ask for the address a restarted server printed.
-          return send(res, 401, { error: "missing or stale page token; open the address flotilla printed" });
-        }
-      } else if (req.method === "POST" && req.headers["x-flotilla"] !== "1" && !hasPageToken(req, url, pageToken)) {
-        return send(res, 403, { error: "missing x-flotilla header" });
-      }
+      if (req.method === "POST" && req.headers["x-flotilla"] !== "1") return send(res, 403, { error: "missing x-flotilla header" });
 
       if (req.method === "GET" && path === "/favicon.ico") return void res.writeHead(204, SECURITY_HEADERS).end();
 
@@ -1239,7 +1143,7 @@ export async function serveUi(
 
       if (req.method === "GET" && path === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
-        return void res.end(readFileSync(PAGE, "utf8").replace(PAGE_MODE_PLACEHOLDER, authToken ? "cloud" : "local"));
+        return void res.end(readFileSync(PAGE));
       }
       if (req.method === "GET" && path === "/api/setup") {
         const probe = url.searchParams.get("probe") === "1";
@@ -1415,7 +1319,7 @@ export async function serveUi(
         }
         try {
           // A credential this machine already holds is read from it; any other is the secret typed in.
-          const held = kind?.source && !body.secret ? (trustCommand(kind.source), { ref: { fromCommand: kind.source } }) : { secret: String(body.secret ?? "") };
+          const held = kind?.source && !body.secret ? { ref: { fromCommand: kind.source } } : { secret: String(body.secret ?? "") };
           addAccount(config, { name, kind, variables, ...held, replace, claudeConfigDir: body.claudeConfigDir ? String(body.claudeConfigDir) : undefined }, opts.secrets);
         } catch (e) {
           return send(res, 400, { error: (e as Error).message });
@@ -1868,13 +1772,10 @@ export async function serveUi(
   });
   const port = boundPort;
   const url = `http://${host}:${port}`;
-  const openUrl = authToken ? url : `${url}/#token=${pageToken}`;
-  process.stderr.write(`flotilla ui: ${openUrl}${publicUrl ? ` (public: ${publicUrl.origin})` : ""}\n`);
+  process.stderr.write(`flotilla ui: ${url}${publicUrl ? ` (public: ${publicUrl.origin})` : ""}\n`);
   if (notifier) notifier.footer = `Open the page: ${publicUrl?.origin ?? url}`;
   return {
     url,
-    openUrl,
-    token: pageToken,
     checkIn: () => look(true),
     watch: () => look(false),
     close: () =>
@@ -1882,7 +1783,6 @@ export async function serveUi(
         closing = true;
         relayOff?.();
         clearInterval(sweep);
-        clearInterval(limits);
         clearTimeout(lookTimer);
         server.closeAllConnections();
         server.close(() => resolve());

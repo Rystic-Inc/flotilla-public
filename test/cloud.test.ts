@@ -300,12 +300,6 @@ test("state (coordinators, usage ledger, and session cookie) persists across a s
     });
     const host2 = new URL(ui2.url).host;
     try {
-      // A signed-in cloud page is told it is one, carries no page token, and is opened at its plain address.
-      const pageRes = await rawHttp(ui2.url, { path: "/", headers: { host: host2, cookie } });
-      assert.equal(pageRes.status, 200);
-      assert.ok(pageRes.body.includes('<meta name="flotilla-mode" content="cloud">'));
-      assert.equal(pageRes.body.includes(ui2.token), false);
-      assert.equal(ui2.openUrl, ui2.url);
       // Same session cookie remains valid across restarts!
       const coords = await rawHttp(ui2.url, { path: "/api/coordinators", headers: { host: host2, cookie } });
       assert.equal(coords.status, 200);

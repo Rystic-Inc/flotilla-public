@@ -154,7 +154,6 @@ export function cloudHomeConfig(config: Config, input: CloudHomeConfigInput): Co
     ...(rystic ? { rystic } : {}),
     coordinator: {
       ...(config.coordinator?.model ? { model: config.coordinator.model } : {}),
-      ...(config.coordinator?.maxBudgetUsd !== undefined ? { maxBudgetUsd: config.coordinator.maxBudgetUsd } : {}),
       ...(config.coordinator?.checkInMinutes !== undefined ? { checkInMinutes: config.coordinator.checkInMinutes } : {}),
       ...(config.coordinator?.watchSeconds !== undefined ? { watchSeconds: config.coordinator.watchSeconds } : {}),
       ...(input.coordinatorAccount ? { account: input.coordinatorAccount } : {}),

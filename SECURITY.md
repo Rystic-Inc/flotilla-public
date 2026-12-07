@@ -17,7 +17,8 @@ Key trust boundaries:
 
 ## Known Limitations
 
-- The fleet limits (`boat.maxBoats`, `boat.maxDepth`) are enforced from the operator's machine, which sees only boats carrying flotilla's labels. A compromised boat that holds a launch key can call the Boat API with that key directly and create unlabelled sandboxes that these checks do not see, and Boat has no per-key quota to stop it. Revoking the boat's launch key (stopping the boat does this) ends it.
-- Spend estimates, and the daily budget that relies on them, are best-effort: token usage is read from files on the boats, and an agent on a boat can change those files.
-- The loopback UI's page token keeps other websites and casual local callers out, not other programs running as the same OS user. Such a program can already read flotilla's config, secret files and process memory.
-- A cloud coordinator's limits on turns the person did not start are enforced by `flotilla mcp` on its own boat. They stop the coordinator's fleet tools, but an agent there with a shell could work around them.
+- `config.json` can run code. A `fromCommand` secret runs on the operator's machine, and a pack's `setup` and `prepare` run in boats with the operator's credentials. Only use a config file you would run as a script.
+- Boats that can launch boats hold the relay workspace key and a launch-scoped Boat key. A compromised one can impersonate other agents on the relay, and can launch boats beyond `boat.maxBoats` and `boat.maxDepth`, which are checked only by the launching flotilla.
+- Coordinators that act on boat output (relay wakes, check-ins) keep their fleet tools. Boat output can try to steer them into launching, stopping or running commands on boats.
+- There are no hard spend caps. Usage figures are estimates, and token counts are read from files the boats write.
+- The loopback UI trusts any local process that sends its `x-flotilla` header.

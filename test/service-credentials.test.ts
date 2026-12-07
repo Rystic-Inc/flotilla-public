@@ -390,13 +390,13 @@ test("diagnostics and UI routes show which boats/packs receive each service acco
   const post = async (path: string, body: unknown) => {
     const res = await fetch(ui.url + path, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-flotilla": ui.token },
+      headers: { "content-type": "application/json", "x-flotilla": "1" },
       body: JSON.stringify(body),
     });
     return { status: res.status, body: (await res.json()) as any };
   };
   try {
-    const cat = (await (await fetch(ui.url + "/api/catalog", { headers: { "x-flotilla": ui.token } })).json()) as any;
+    const cat = (await (await fetch(ui.url + "/api/catalog")).json()) as any;
     const linearKind = cat.kinds.find((k: any) => k.id === "linear-api-key");
     assert.deepEqual(linearKind.hosts, ["api.linear.app"]);
     assert.deepEqual(cat.packs[0].networkAllow, ["internal.example.com"]);

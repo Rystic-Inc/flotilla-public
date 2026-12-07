@@ -183,7 +183,7 @@ test("a stop from the page is recorded as the page's, a command from a coordinat
   await coord.runTool(fleetTools.find((t) => t.name === "fleet_exec")!, { name: "w1", command: "npm test" });
   const ui = await serveUi(fleet, { port: 0, saveConfig: () => {} });
   try {
-    const r = await fetch(`${ui.url}/api/boats/w1/stop`, { method: "POST", headers: { "x-flotilla": ui.token, "content-type": "application/json" }, body: "{}" });
+    const r = await fetch(`${ui.url}/api/boats/w1/stop`, { method: "POST", headers: { "x-flotilla": "1", "content-type": "application/json" }, body: "{}" });
     assert.equal(r.status, 200);
   } finally {
     await ui.close();

@@ -13,11 +13,6 @@ export const COORDINATOR = "coordinator";
 export interface RelayState {
   url: string;
   workspaceId: string;
-  /**
-   * The workspace's API key: it can register and delete any agent and read
-   * every message. Only the operator's machine (or cloud home boat) holds it;
-   * on a boat that launches boats it is "" (see `boatRelayState`).
-   */
   workspaceKey: string;
   coordinatorToken: string;
   /** The last event the bridge delivered, so a restart delivers nothing twice. */
@@ -35,24 +30,6 @@ export function saveRelayState(state: RelayState, path = STATE_PATH): void {
 
 export function clearRelayState(path = STATE_PATH): void {
   rmSync(path, { force: true });
-}
-
-/**
- * What a boat that launches boats is told about the relay: where it is, and
- * no key. Its children are put on the relay by the operator's bridge, which
- * registers each one and hands it only its own agent token.
- */
-export function boatRelayState(state: RelayState): RelayState {
-  return { url: state.url, workspaceId: state.workspaceId, workspaceKey: "", coordinatorToken: "", since: 0 };
-}
-
-/** Where on a boat the bridge puts an agent token it registered after launch; `relay.py` reads it. */
-export const RELAY_TOKEN_FILE = ".flotilla/relay-token.json";
-
-/** The shell command that puts one boat's own relay token in place, readable by that boat's user alone. */
-export function relayTokenCommand(url: string, token: string): string {
-  const b64 = Buffer.from(JSON.stringify({ url, token })).toString("base64");
-  return `umask 077 && mkdir -p ~/.flotilla && printf %s '${b64}' | base64 -d > ~/${RELAY_TOKEN_FILE}.tmp && mv ~/${RELAY_TOKEN_FILE}.tmp ~/${RELAY_TOKEN_FILE}`;
 }
 
 type Fetch = typeof fetch;
@@ -98,18 +75,12 @@ export class Relaycast implements RelayHub {
     return d.data ?? d;
   }
 
-  /**
-   * Gives a name a fresh token. By default it replaces any agent that already
-   * holds the name; with `replace: false` it returns undefined instead.
-   */
-  async registerAgent(name: string): Promise<string>;
-  async registerAgent(name: string, opts: { replace: false }): Promise<string | undefined>;
-  async registerAgent(name: string, opts: { replace?: boolean } = {}): Promise<string | undefined> {
+  /** Gives a name a fresh token, replacing any agent that already holds the name. */
+  async registerAgent(name: string): Promise<string> {
     try {
       return String((await this.call("POST", "/agents", { name, type: "agent" })).token);
     } catch (e) {
       if ((e as { code?: string }).code !== "agent_already_exists") throw e;
-      if (opts.replace === false) return undefined;
       await this.removeAgent(name);
       return String((await this.call("POST", "/agents", { name, type: "agent" })).token);
     }
@@ -210,14 +181,6 @@ TOKEN = os.environ.get("FLOTILLA_RELAY_TOKEN", "")
 NAME = os.environ.get("FLOTILLA_BOAT", "")
 BASE = os.path.expanduser("~/.flotilla")
 
-if URL and not TOKEN:
-    # A boat launched by a boat gets its token from the operator's bridge after launch.
-    try:
-        with open(os.path.join(BASE, "relay-token.json"), encoding="utf-8") as f:
-            TOKEN = str(json.load(f).get("token", ""))
-    except (OSError, ValueError):
-        pass
-
 def call(method, path, body=None):
     req = urllib.request.Request(URL + path, method=method, data=None if body is None else json.dumps(body).encode(),
                                  headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json", "User-Agent": "flotilla-boat"})
@@ -260,8 +223,6 @@ def mailbox_agents():
     return [p for p in [NAME, "coordinator"] if p]
 
 def main(argv):
-    if URL and not TOKEN:
-        sys.exit("relay: this boat is not on the relay yet; the operator's bridge gives it a token within a minute of launch, so try again shortly")
     hosted = bool(URL and TOKEN)
     if len(argv) >= 3 and argv[0] == "send":
         to, text = argv[1].strip(), " ".join(argv[2:])

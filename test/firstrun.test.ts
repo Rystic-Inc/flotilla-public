@@ -313,7 +313,7 @@ test("page starts in setup mode without a Boat key and walks a newcomer through 
   const post = async (path: string, body: unknown) => {
     const res = await fetch(ui.url + path, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-flotilla": ui.token },
+      headers: { "content-type": "application/json", "x-flotilla": "1" },
       body: JSON.stringify(body),
     });
     return { status: res.status, body: (await res.json()) as any };
@@ -321,10 +321,10 @@ test("page starts in setup mode without a Boat key and walks a newcomer through 
 
   try {
     // 0. Fresh page loads cleanly before Boat is connected.
-    const html = await (await fetch(ui.url + "/", { headers: { "x-flotilla": ui.token } })).text();
+    const html = await (await fetch(ui.url + "/")).text();
     assert.match(html, /Welcome to Flotilla/);
-    assert.deepEqual(await (await fetch(ui.url + "/api/boats", { headers: { "x-flotilla": ui.token } })).json(), []);
-    const initial = (await (await fetch(ui.url + "/api/setup", { headers: { "x-flotilla": ui.token } })).json()) as any;
+    assert.deepEqual(await (await fetch(ui.url + "/api/boats")).json(), []);
+    const initial = (await (await fetch(ui.url + "/api/setup")).json()) as any;
     assert.equal(initial.ready, false);
     assert.equal(initial.needsSetup, true);
     assert.equal(initial.boatConnected, false);
@@ -383,7 +383,7 @@ test("page starts in setup mode without a Boat key and walks a newcomer through 
     // Strict is the default; permissive, set only in the config, is shown as a choice the person made.
     assert.equal(proxyOn.body.setup.checks.some((c: any) => c.id === "launchMode"), false);
     config.boat.launchMode = "permissive";
-    const permissive = (await (await fetch(ui.url + "/api/setup", { headers: { "x-flotilla": ui.token } })).json()) as any;
+    const permissive = (await (await fetch(ui.url + "/api/setup")).json()) as any;
     assert.match(permissive.checks.find((c: any) => c.id === "launchMode").summary, /copies of your Boat key and model keys/);
     delete config.boat.launchMode;
 
@@ -450,11 +450,7 @@ test("scripted fresh-machine run: `node bin/flotilla.mjs --no-open` starts clean
   try {
     // Config was auto-created with no manual editing.
     assert.equal(existsSync(configPath), true);
-    // The address flotilla printed carries this launch's token; the page does not, and a caller without it is refused.
-    const token = /flotilla ui: http:\/\/127\.0\.0\.1:\d+\/#token=([A-Za-z0-9_-]+)/.exec(stderr)![1];
-    assert.equal((await (await fetch(`${url}/`)).text()).includes(token), false);
-    assert.equal((await fetch(`${url}/api/setup`)).status, 401);
-    const setup0 = (await (await fetch(`${url}/api/setup`, { headers: { "x-flotilla": token } })).json()) as any;
+    const setup0 = (await (await fetch(`${url}/api/setup`)).json()) as any;
     assert.equal(setup0.ready, false);
     assert.equal(setup0.needsSetup, true);
     assert.equal(setup0.boatConnected, false);
@@ -463,7 +459,7 @@ test("scripted fresh-machine run: `node bin/flotilla.mjs --no-open` starts clean
     // Connect Boat via the page API (using our local fake Boat server).
     const connect = await fetch(`${url}/api/setup/boat`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-flotilla": token },
+      headers: { "content-type": "application/json", "x-flotilla": "1" },
       body: JSON.stringify({ apiKey: fake.validKey, apiUrl: fake.apiUrl }),
     });
     assert.equal(connect.status, 200);
@@ -473,7 +469,7 @@ test("scripted fresh-machine run: `node bin/flotilla.mjs --no-open` starts clean
     // Connect the Boat credential profile (no local model secret needed).
     const prof = await fetch(`${url}/api/setup/boat-profile`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-flotilla": token },
+      headers: { "content-type": "application/json", "x-flotilla": "1" },
       body: JSON.stringify({ profile: "default" }),
     });
     assert.equal(prof.status, 200);
@@ -481,7 +477,7 @@ test("scripted fresh-machine run: `node bin/flotilla.mjs --no-open` starts clean
     // Set a $10/day spending limit.
     const budget = await fetch(`${url}/api/setup/budget`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-flotilla": token },
+      headers: { "content-type": "application/json", "x-flotilla": "1" },
       body: JSON.stringify({ dailyUsd: 10 }),
     });
     assert.equal(budget.status, 200);

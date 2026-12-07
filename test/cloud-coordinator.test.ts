@@ -163,16 +163,16 @@ async function openUi(fake: ReturnType<typeof fakeCloudBoat>, opts: { aiProxy?: 
   const dir = opts.coordinators ?? join(mkdtempSync(join(tmpdir(), "flotilla-cc-")), "coordinators");
   const ui = await serveUi(fleet, { port: 0, saveConfig: () => {}, coordinators: dir });
   const post = async (path: string, body: unknown = {}) => {
-    const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": ui.token }, body: JSON.stringify(body) });
+    const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) });
     return { status: res.status, body: (await res.json()) as any };
   };
   const get = async (path: string) => {
-    const res = await fetch(ui.url + path, { headers: { "x-flotilla": ui.token } });
+    const res = await fetch(ui.url + path);
     return { status: res.status, body: (await res.json()) as any };
   };
   const chat = async (id: string) => {
     const stop = new AbortController();
-    const res = await fetch(`${ui.url}/api/coordinators/${id}/stream`, { signal: stop.signal, headers: { "x-flotilla": ui.token } });
+    const res = await fetch(`${ui.url}/api/coordinators/${id}/stream`, { signal: stop.signal });
     const reader = res.body!.getReader();
     setTimeout(() => stop.abort(), 80);
     let text = "";
@@ -218,7 +218,6 @@ test("cloud coordinator launches a dedicated coordinator boat with coordinator p
     assert.equal(req.env.FLOTILLA_COORDINATOR, cc.id);
     assert.equal(req.env.FLOTILLA_DEPTH, "0");
     assert.equal(req.env.FLOTILLA_BOAT, undefined);
-    assert.equal(req.env.FLOTILLA_COORDINATOR_BOAT, cc.cloud.boat);
     assert.equal(req.env.MCP_TOOL_TIMEOUT, "660000");
     assert.equal(req.env.FLOTILLA_K_BOAT_API_KEY, "boat_full_secret");
     assert.equal(req.env.FLOTILLA_K_ANTHROPIC_ANTHROPIC_API_KEY, "sk-ant-test");

@@ -284,8 +284,8 @@ test("network policy fails closed without network.write, and supports live switc
   const ui = await serveUi(f, { port: 0, saveConfig: () => {} });
   try {
     const blocked = await fetch(`${ui.url}/api/boats/alpha/network`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode: "allow" }) });
-    assert.equal(blocked.status, 401);
-    const ok = await fetch(`${ui.url}/api/boats/alpha/network`, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": ui.token }, body: JSON.stringify({ mode: "allow" }) });
+    assert.equal(blocked.status, 403);
+    const ok = await fetch(`${ui.url}/api/boats/alpha/network`, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify({ mode: "allow" }) });
     assert.equal(ok.status, 200);
     assert.equal((await ok.json()).network.mode, "allow");
     assert.equal((await f.find("alpha")).network, "allow");

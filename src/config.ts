@@ -204,11 +204,7 @@ export interface Config {
   slack?: SlackConfig;
   /** Optional BYOK Rystic simulator settings (off by default; enable via `flotilla rystic on`). */
   rystic?: RysticConfig;
-  /**
-   * Daily spending guard chosen during setup or edited in the page. Once the
-   * day's estimated spend reaches it, coordinators stop taking turns nobody
-   * started and cannot launch boats; the page asks before it launches one.
-   */
+  /** Daily spending guard chosen during setup or edited in the page. */
   budget?: {
     dailyUsd?: number;
   };
@@ -220,8 +216,6 @@ export interface Config {
   cloud?: CloudConfig;
   coordinator?: {
     model?: string;
-    /** Hard cap, in US dollars, on what one coordinator turn may spend (the Agent SDK's estimate); 0 removes it. The default is 5. */
-    maxBudgetUsd?: number;
     /** How often, in minutes, the coordinator looks over the fleet while boats are working; 0 turns it off. The default is 10. */
     checkInMinutes?: number;
     /** How often, in seconds, boats with a turn running are looked at between check-ins, so their coordinator hears within that time when one ends, fails, needs the person or goes quiet; 0 leaves it to check-ins. The default is 60. */

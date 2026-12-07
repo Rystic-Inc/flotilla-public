@@ -268,7 +268,7 @@ test("server validates images, stores them as files under state dir (not inlined
   let coordId = "";
   let imageId = "";
   try {
-    const listRes = await rawHttp(ui1.url, { path: "/api/coordinators", headers: { host: host1, "x-flotilla": ui1.token } });
+    const listRes = await rawHttp(ui1.url, { path: "/api/coordinators", headers: { host: host1 } });
     const initialCoord = JSON.parse(listRes.body.toString("utf8")).coordinators[0];
     coordId = initialCoord.id;
 
@@ -276,7 +276,7 @@ test("server validates images, stores them as files under state dir (not inlined
     const empty = await rawHttp(ui1.url, {
       method: "POST",
       path: `/api/coordinators/${coordId}/ask`,
-      headers: { host: host1, "x-flotilla": ui1.token, "content-type": "application/json" },
+      headers: { host: host1, "x-flotilla": "1", "content-type": "application/json" },
       body: JSON.stringify({ text: "   ", images: [] }),
     });
     assert.equal(empty.status, 400);
@@ -285,7 +285,7 @@ test("server validates images, stores them as files under state dir (not inlined
     const badType = await rawHttp(ui1.url, {
       method: "POST",
       path: `/api/coordinators/${coordId}/ask`,
-      headers: { host: host1, "x-flotilla": ui1.token, "content-type": "application/json" },
+      headers: { host: host1, "x-flotilla": "1", "content-type": "application/json" },
       body: JSON.stringify({ text: "hi", images: [{ mediaType: "image/svg+xml", data: Buffer.from("<svg/>").toString("base64") }] }),
     });
     assert.equal(badType.status, 400);
@@ -294,7 +294,7 @@ test("server validates images, stores them as files under state dir (not inlined
     const tooMany = await rawHttp(ui1.url, {
       method: "POST",
       path: `/api/coordinators/${coordId}/ask`,
-      headers: { host: host1, "x-flotilla": ui1.token, "content-type": "application/json" },
+      headers: { host: host1, "x-flotilla": "1", "content-type": "application/json" },
       body: JSON.stringify({ text: "", images: Array.from({ length: 6 }, () => pngAttachment()) }),
     });
     assert.equal(tooMany.status, 400);
@@ -303,13 +303,13 @@ test("server validates images, stores them as files under state dir (not inlined
     const ok = await rawHttp(ui1.url, {
       method: "POST",
       path: `/api/coordinators/${coordId}/ask`,
-      headers: { host: host1, "x-flotilla": ui1.token, "content-type": "application/json" },
+      headers: { host: host1, "x-flotilla": "1", "content-type": "application/json" },
       body: JSON.stringify({ text: "", images: [pngAttachment()] }),
     });
     assert.equal(ok.status, 200);
     assert.equal(JSON.parse(ok.body.toString("utf8")).name, initialCoord.name);
 
-    const events = await readSse(`${ui1.url}/api/coordinators/${coordId}/stream`, { host: host1, "x-flotilla": ui1.token }, (ev) =>
+    const events = await readSse(`${ui1.url}/api/coordinators/${coordId}/stream`, { host: host1 }, (ev) =>
       ev.some((e) => e.kind === "busy" && !e.busy),
     );
     const userEvent = events.find((e) => e.kind === "user");
@@ -330,7 +330,7 @@ test("server validates images, stores them as files under state dir (not inlined
     assert.ok(existsSync(join(coordsDir, coordId, "images", imageId)), "image file should exist on disk");
 
     // Verify image route serves exact bytes with security headers.
-    const fetched = await rawHttp(ui1.url, { path: `/api/coordinators/${coordId}/images/${imageId}`, headers: { host: host1, "x-flotilla": ui1.token } });
+    const fetched = await rawHttp(ui1.url, { path: `/api/coordinators/${coordId}/images/${imageId}`, headers: { host: host1 } });
     assert.equal(fetched.status, 200);
     assert.equal(fetched.headers["content-type"], "image/png");
     assert.equal(fetched.headers["x-content-type-options"], "nosniff");
@@ -338,7 +338,7 @@ test("server validates images, stores them as files under state dir (not inlined
     assert.deepEqual(fetched.body, PNG_BYTES);
 
     // Path traversal / malformed image id is rejected.
-    const traversal = await rawHttp(ui1.url, { path: `/api/coordinators/${coordId}/images/..%2F${coordId}.json`, headers: { host: host1, "x-flotilla": ui1.token } });
+    const traversal = await rawHttp(ui1.url, { path: `/api/coordinators/${coordId}/images/..%2F${coordId}.json`, headers: { host: host1 } });
     assert.equal(traversal.status, 404);
   } finally {
     await ui1.close();
@@ -348,14 +348,13 @@ test("server validates images, stores them as files under state dir (not inlined
   const ui2 = await serveUi(stubFleet(), { port: 0, coordinators: coordsDir, runCoordinator: fakeRun, saveConfig: () => {} });
   const host2 = new URL(ui2.url).host;
   try {
-    // An event stream cannot send a header, so the page passes the token in the URL.
-    const replayed = await readSse(`${ui2.url}/api/coordinators/${coordId}/stream?token=${encodeURIComponent(ui2.token)}`, { host: host2 }, (ev) =>
+    const replayed = await readSse(`${ui2.url}/api/coordinators/${coordId}/stream`, { host: host2 }, (ev) =>
       ev.some((e) => e.kind === "user"),
     );
     const userEvent = replayed.find((e) => e.kind === "user");
     assert.ok(userEvent && userEvent.kind === "user" && userEvent.images?.[0].id === imageId);
 
-    const fetched = await rawHttp(ui2.url, { path: `/api/coordinators/${coordId}/images/${imageId}`, headers: { host: host2, "x-flotilla": ui2.token } });
+    const fetched = await rawHttp(ui2.url, { path: `/api/coordinators/${coordId}/images/${imageId}`, headers: { host: host2 } });
     assert.equal(fetched.status, 200);
     assert.deepEqual(fetched.body, PNG_BYTES);
 
@@ -363,7 +362,7 @@ test("server validates images, stores them as files under state dir (not inlined
     const closed = await rawHttp(ui2.url, {
       method: "POST",
       path: `/api/coordinators/${coordId}/close`,
-      headers: { host: host2, "x-flotilla": ui2.token },
+      headers: { host: host2, "x-flotilla": "1" },
       body: "{}",
     });
     assert.equal(closed.status, 200);

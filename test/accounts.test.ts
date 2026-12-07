@@ -162,16 +162,16 @@ function pageFleet() {
 test("the page's catalog, account and launch routes", async () => {
   const { fleet, config, launched, finish, fail } = pageFleet();
   const tick = () => new Promise((r) => setTimeout(r, 15));
-  const boatList = async () => ((await (await fetch(`${ui.url}/api/boats`, { headers: { "x-flotilla": ui.token } })).json()) as any[]).map((b) => [b.name, b.state, b.error ?? b.warnings?.[0] ?? null]);
+  const boatList = async () => ((await (await fetch(`${ui.url}/api/boats`)).json()) as any[]).map((b) => [b.name, b.state, b.error ?? b.warnings?.[0] ?? null]);
   const { kept, store } = memoryStore();
   const saved: Config[] = [];
   const ui = await serveUi(fleet, { port: 0, saveConfig: (c) => saved.push(structuredClone(c)), secrets: store });
   const post = async (path: string, body: unknown) => {
-    const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": ui.token }, body: JSON.stringify(body) });
+    const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) });
     return { status: res.status, body: (await res.json()) as any };
   };
   try {
-    const catalog = (await (await fetch(`${ui.url}/api/catalog`, { headers: { "x-flotilla": ui.token } })).json()) as any;
+    const catalog = (await (await fetch(`${ui.url}/api/catalog`)).json()) as any;
     assert.deepEqual(catalog.harnesses.filter((h: any) => h.default).map((h: any) => h.id), ["claude", "pi"]);
     assert.deepEqual(catalog.accounts, [{ name: "anthropic", label: "Anthropic API key", vendor: "anthropic", billing: "key", ready: true }]);
     assert.equal(catalog.kinds[1].id, "claude-subscription");
@@ -359,13 +359,13 @@ test("a fresh machine with only a Boat key and one model key runs the page and f
   const fleet = new Fleet(cfg, new BoatClient({ apiKey: "boat-k", fetch: fakeBoatFetch }), { OPENAI_API_KEY: "sk-oai" }, async () => CATALOG);
   const ui = await serveUi(fleet, { port: 0, saveConfig: () => {} });
   try {
-    const boats = (await (await fetch(`${ui.url}/api/boats`, { headers: { "x-flotilla": ui.token } })).json()) as unknown[];
+    const boats = (await (await fetch(`${ui.url}/api/boats`)).json()) as unknown[];
     assert.deepEqual(boats, []);
-    const catalog = (await (await fetch(`${ui.url}/api/catalog`, { headers: { "x-flotilla": ui.token } })).json()) as any;
+    const catalog = (await (await fetch(`${ui.url}/api/catalog`)).json()) as any;
     assert.equal(catalog.accounts.find((a: any) => a.name === "openai").ready, true);
     assert.equal(catalog.accounts.find((a: any) => a.name === "anthropic").ready, false);
     assert.ok(catalog.harnesses.find((h: any) => h.id === "codex").default);
-    const coords = (await (await fetch(`${ui.url}/api/coordinators`, { headers: { "x-flotilla": ui.token } })).json()) as any;
+    const coords = (await (await fetch(`${ui.url}/api/coordinators`)).json()) as any;
     assert.equal(coords.coordinators.length, 1);
   } finally {
     await ui.close();

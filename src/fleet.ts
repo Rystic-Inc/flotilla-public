@@ -43,7 +43,6 @@ const L = {
   pack: "flotilla.pack",
   convo: "flotilla.convo",
   parent: "flotilla.parent",
-  launcher: "flotilla.launcher",
   depth: "flotilla.depth",
   coordinator: "flotilla.coordinator",
   role: "flotilla.role",
@@ -152,8 +151,6 @@ export interface BoatInfo {
   pack?: string;
   /** The boat that launched this one; unset for a boat launched from a person's machine. */
   parent?: string;
-  /** The cloud coordinator's boat that launched this one, when one did (it is not a parent: depth and limits count from the person). */
-  launcher?: string;
   /** How many launches it is from a person's machine: 1 for a boat they launched. */
   depth?: number;
   /** The coordinator whose work this is; unset for a boat launched by hand. */
@@ -311,7 +308,6 @@ export function toInfo(s: Sandbox): BoatInfo {
     accounts: (l[L.accounts] ?? "").split(",").filter(Boolean),
     pack: l[L.pack] || undefined,
     parent: l[L.parent] || undefined,
-    launcher: l[L.launcher] || undefined,
     depth: l[L.depth] ? Number(l[L.depth]) : undefined,
     coordinator: l[L.coordinator] || undefined,
     ...(l[L.role] ? { role: l[L.role] } : {}),
@@ -332,7 +328,6 @@ function labelsOf(info: Omit<BoatInfo, "id" | "state">): Record<string, string> 
   if (info.accounts.length) out[L.accounts] = info.accounts.join(",");
   if (info.pack) out[L.pack] = info.pack;
   if (info.parent) out[L.parent] = info.parent;
-  if (info.launcher) out[L.launcher] = info.launcher;
   if (info.depth) out[L.depth] = String(info.depth);
   if (info.coordinator) out[L.coordinator] = info.coordinator;
   if (info.role) out[L.role] = info.role;
@@ -502,10 +497,7 @@ export function boatConfig(
   copied: string[] = [],
   scopedKey = false,
   forwarded: Record<string, ForwardedPack> = {},
-  /** The packs the boat may launch with; all of them when unset. */
-  packNames?: string[],
 ): Config {
-  const packs = packNames ? Object.fromEntries(Object.entries(config.packs).filter(([n]) => packNames.includes(n))) : config.packs;
   const kept = accounts.filter((name) => {
     const a = config.accounts[name];
     return Boolean(a && (proxiedEnvs[name] || a.boatEnvironment || a.boatProfile || copied.includes(name)));
@@ -533,14 +525,13 @@ export function boatConfig(
     agents: Object.fromEntries(Object.entries(config.agents).map(([n, p]) => [n, { ...p, accounts: p.accounts.filter((a) => kept.includes(a)) }])),
     // A launching boat holds no env-file secrets, except a coordinator's copies: a pack's alwaysSend names, or its whole files with forwardEnvFiles.
     packs: Object.fromEntries(
-      Object.entries(packs).map(([n, p]) => {
+      Object.entries(config.packs).map(([n, p]) => {
         const { envFiles: _ef, allowEnvFiles, forwardEnvFiles: _ff, partialEnvFiles: _pf, ...rest } = p;
         const f = forwarded[n];
         const passOn = f?.paths.length ? { envFiles: f.paths, ...(f.partial ? { partialEnvFiles: true } : allowEnvFiles ? { allowEnvFiles } : {}) } : {};
         return [n, { ...rest, ...passOn, ...(p.accounts ? { accounts: p.accounts.filter((a) => kept.includes(a)) } : {}) }];
       }),
     ),
-    ...(config.defaultPack && !packs[config.defaultPack] ? { defaultPack: undefined } : {}),
     rystic: undefined,
     coordinator: undefined,
     relay: undefined,
@@ -910,14 +901,10 @@ export class Fleet {
     );
     // On a boat these say where it sits in the fleet; on a person's machine they are unset.
     const parent = this.env.FLOTILLA_BOAT || undefined;
-    // On a cloud coordinator's boat: its name, so the operator's bridge can put the boats it launches on the relay.
-    const launcher = parent ? undefined : this.env.FLOTILLA_COORDINATOR_BOAT || undefined;
-    const fleet = await this.list();
-    // The launcher's own Boat label counts too, so an unset FLOTILLA_DEPTH does not make a boat look like a person.
-    const parentDepth = parent ? (fleet.find((b) => b.name === parent)?.depth ?? 0) : 0;
-    const depth = Math.max(Number(this.env.FLOTILLA_DEPTH ?? 0) || 0, parentDepth) + 1;
+    const depth = Number(this.env.FLOTILLA_DEPTH ?? 0) + 1;
     const maxDepth = this.config.boat.maxDepth ?? MAX_DEPTH;
     if (depth > maxDepth) throw new Error(`boats ${maxDepth === 1 ? "may not launch boats" : `${maxDepth} launches from a person may not launch more`} (boat.maxDepth is ${maxDepth})`);
+    const fleet = await this.list();
     if (fleet.some((b) => b.name === opts.name) || this.admitted.has(opts.name)) throw new Error(`a boat named ${opts.name} is already in the fleet`);
     // A boat's boats work for the coordinator its launcher works for now, which may not be the one it started under.
     const isCoordBoat = opts.role === "coordinator";
@@ -938,10 +925,10 @@ export class Fleet {
     const harnessHosts = HARNESS_NETWORK_ALLOW[plan.harness] ?? [];
     const networkPolicy = resolveNetworkPolicy(this.config, pack, opts, [...simHosts, ...harnessHosts, ...hostsOfAccounts(accounts, this.config)]);
     const coordEnv: Record<string, string> = isCoordBoat
-      ? { FLOTILLA_DEPTH: "0", FLOTILLA_COORDINATOR_BOAT: opts.name, ...(opts.coordinatorIdentity ? { FLOTILLA_COORDINATOR: opts.coordinatorIdentity } : {}) }
+      ? { FLOTILLA_DEPTH: "0", ...(opts.coordinatorIdentity ? { FLOTILLA_COORDINATOR: opts.coordinatorIdentity } : {}) }
       : { FLOTILLA_BOAT: opts.name, FLOTILLA_DEPTH: String(depth) };
     const env = { ...pack?.env, ...resolvedEnv, ...rysticEnv, ...opts.env, ...coordEnv };
-    return { plan, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, launcher, depth, coordinator, mayLaunch: Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth };
+    return { plan, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, mayLaunch: Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth };
   }
 
   /** Ensures Boat's account-wide AI credentials proxy is on (needs `account.admin`). */
@@ -1056,15 +1043,12 @@ export class Fleet {
     childNetwork?: NetworkPolicy,
     launchMode?: "strict" | "permissive",
     forwarded: Record<string, ForwardedPack> = {},
-    scope?: { accounts: string[]; packs: string[] },
   ): Promise<LaunchKit> {
     const permissive = (launchMode ?? this.config.boat.launchMode) === "permissive";
     const proxiedEnvs: Record<string, { environment: string; profile?: string }> = {};
     const copiedAccounts: string[] = [];
     const vars: Record<string, string> = {};
     for (const [name, account] of Object.entries(this.config.accounts)) {
-      // A worker boat launches with what it was given, not with every account the person has.
-      if (scope && !scope.accounts.includes(name)) continue;
       if (account.vendor === "rystic" && !isRysticEnabled(this.config)) continue;
       if (account.boatEnvironment) {
         proxiedEnvs[name] = { environment: account.boatEnvironment, profile: account.boatProfile };
@@ -1106,7 +1090,7 @@ export class Fleet {
     return {
       boatKey,
       keyId,
-      config: JSON.stringify(boatConfig(this.config, [...proxiedAccounts, ...copiedAccounts], proxiedEnvs, copiedAccounts, Boolean(keyId), forwarded, scope?.packs), null, 2) + "\n",
+      config: JSON.stringify(boatConfig(this.config, [...proxiedAccounts, ...copiedAccounts], proxiedEnvs, copiedAccounts, Boolean(keyId), forwarded), null, 2) + "\n",
       proxiedAccounts,
       copiedAccounts,
       vars,
@@ -1119,66 +1103,31 @@ export class Fleet {
   private admission: Promise<void> = Promise.resolve();
 
   /** Checks a launch with no other launch of this Fleet between its check and its reservation. */
-  private async admit(opts: LaunchOptions): Promise<{ checked: Awaited<ReturnType<Fleet["check"]>>; reaped: string[] }> {
+  private async admit(opts: LaunchOptions): Promise<Awaited<ReturnType<Fleet["check"]>>> {
     const before = this.admission;
     let release!: () => void;
     this.admission = new Promise<void>((r) => (release = r));
     await before;
     try {
-      const reaped = await this.enforceLimits().catch(() => [] as string[]);
       const checked = await this.check(opts);
       this.admitted.add(opts.name);
-      return { checked, reaped };
+      return checked;
     } finally {
       release();
     }
   }
 
-  /**
-   * The limits as the person's machine sees them, from Boat's labels: a boat
-   * deeper than boat.maxDepth is stopped and its launcher's launch key
-   * revoked, and boats launched by boats past boat.maxBoats are stopped,
-   * newest first. A boat cannot edit this check, only the labels it reads.
-   * On a boat it does nothing. Returns what it did.
-   */
-  async enforceLimits(): Promise<string[]> {
-    if (this.env.FLOTILLA_BOAT) return [];
-    const maxDepth = this.config.boat.maxDepth ?? MAX_DEPTH;
-    const maxBoats = this.config.boat.maxBoats ?? MAX_BOATS;
-    const fleet = await this.list();
-    const done: string[] = [];
-    const tooDeep = fleet.filter((b) => b.role !== "coordinator" && (b.depth ?? 1) > maxDepth);
-    const launchers = new Set(tooDeep.map((b) => b.parent).filter((p): p is string => Boolean(p)));
-    for (const l of fleet.filter((b) => launchers.has(b.name) && b.launchKeyId)) {
-      await this.boat.revokeApiKey(l.launchKeyId!).catch(() => {});
-      done.push(`revoked ${l.name}'s launch key: it launched past boat.maxDepth (${maxDepth})`);
-    }
-    const left = fleet.filter((b) => !tooDeep.includes(b));
-    const excess = left.length - maxBoats;
-    const extra = excess > 0
-      ? left.filter((b) => b.parent).sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? ""))).slice(0, excess)
-      : [];
-    for (const b of [...tooDeep, ...extra]) {
-      await this.stop(b.name).catch(() => {});
-      const why = tooDeep.includes(b) ? `it is ${b.depth} launches deep, past boat.maxDepth (${maxDepth})` : `the fleet held more than boat.maxBoats (${maxBoats})`;
-      done.push(`stopped ${b.name}: ${why}`);
-      if (b.parent) this.hooks.onNotice?.(b.parent, `[flotilla] Stopped ${b.name}, which you launched: ${why}.`);
-    }
-    return done;
-  }
-
   async launch(opts: LaunchOptions): Promise<BoatInfo & { turn?: Turn; warnings?: string[] }> {
-    const { checked, reaped } = await this.admit(opts);
+    const checked = await this.admit(opts);
     try {
-      const info = await this.launchAdmitted(opts, checked);
-      return reaped.length ? { ...info, warnings: [...reaped, ...(info.warnings ?? [])] } : info;
+      return await this.launchAdmitted(opts, checked);
     } finally {
       this.admitted.delete(opts.name);
     }
   }
 
   private async launchAdmitted(opts: LaunchOptions, checked: Awaited<ReturnType<Fleet["check"]>>): Promise<BoatInfo & { turn?: Turn; warnings?: string[] }> {
-    const { plan, packName, pack, sims, rysticEnv, accounts, parent, launcher, depth, coordinator, mayLaunch } = checked;
+    const { plan, packName, pack, sims, rysticEnv, accounts, parent, depth, coordinator, mayLaunch } = checked;
     const harness = plan.harness;
     const ttlSeconds = opts.ttlSeconds ?? this.config.boat.ttlSeconds;
     const attached = (await this.hooks.onLaunch?.(opts.name)) ?? {};
@@ -1245,7 +1194,7 @@ export class Fleet {
       ? Object.fromEntries(Object.entries(pack.env).filter(([k]) => !proxiedVars.has(k)))
       : undefined;
     const coordIdentityEnv: Record<string, string> = isCoordBoat
-      ? { FLOTILLA_DEPTH: "0", FLOTILLA_COORDINATOR_BOAT: opts.name, ...(opts.coordinatorIdentity ? { FLOTILLA_COORDINATOR: opts.coordinatorIdentity } : {}) }
+      ? { FLOTILLA_DEPTH: "0", ...(opts.coordinatorIdentity ? { FLOTILLA_COORDINATOR: opts.coordinatorIdentity } : {}) }
       : { FLOTILLA_BOAT: opts.name, FLOTILLA_DEPTH: String(depth) };
     const directEnv = { ...packEnv, ...this.accountEnv(directAccounts), ...rysticEnv, ...opts.env, ...coordIdentityEnv };
     // Launching boats takes a launch-scoped Boat key and proxied model keys. Without them the boat starts as a plain one: no real key is copied into a boat to pass on.
@@ -1256,9 +1205,7 @@ export class Fleet {
       warnings.push(`${opts.name} cannot launch boats: Boat's AI proxy is off, so its boats would need your real model keys copied into it. Turn the proxy on in Setup to let boats launch boats.`);
     } else if (mayLaunch) {
       try {
-        // A coordinator's boat acts for the person and launches any pack; a worker boat only its own pack, with its own accounts.
-        const scope = isCoordBoat ? undefined : { accounts, packs: packName ? [packName] : [] };
-        kit = await this.launchKit(opts.name, ttlSeconds, childNetwork.mode !== "open" ? childNetwork : undefined, opts.launchMode, forward?.packs, scope);
+        kit = await this.launchKit(opts.name, ttlSeconds, childNetwork.mode !== "open" ? childNetwork : undefined, opts.launchMode, forward?.packs);
       } catch (e) {
         if (!(e instanceof BoatPermissionError)) throw e;
         warnings.push(`${opts.name} cannot launch boats, so it starts as a plain boat: your Boat key cannot set that up (${e.boatMessage}). A Boat account admin key lets boats launch boats.`);
@@ -1299,7 +1246,6 @@ export class Fleet {
       pack: packName,
       ...(sims.length ? { sims } : {}),
       parent,
-      launcher,
       depth,
       coordinator,
       ...(opts.role ? { role: opts.role } : {}),

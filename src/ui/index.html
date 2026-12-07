@@ -2,7 +2,6 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="flotilla-mode" content="__FLOTILLA_PAGE_MODE__">
 <title>Flotilla</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
@@ -598,43 +597,16 @@
 </dialog>
 <script>
 const $ = (id) => document.getElementById(id);
-// The loopback page's token comes in the address flotilla opens (`#token=`), never in the page, which any process
-// on this machine can fetch. It is kept for this tab only and taken out of the address bar. A cloud page signs in instead.
-const CLOUD_PAGE = document.querySelector('meta[name="flotilla-mode"]')?.content === "cloud";
-const TOKEN_KEY = "flotilla-page-token";
-const PAGE_TOKEN = (() => {
-  if (CLOUD_PAGE) return "";
-  const m = /(?:^#|&)token=([^&]+)/.exec(location.hash);
-  let token = m ? decodeURIComponent(m[1]) : "";
-  if (m) history.replaceState(null, "", location.pathname + location.search);
-  try {
-    if (token) sessionStorage.setItem(TOKEN_KEY, token);
-    else token = sessionStorage.getItem(TOKEN_KEY) ?? "";
-  } catch {}
-  return token;
-})();
-if (!CLOUD_PAGE && !PAGE_TOKEN) {
-  const msg = document.createElement("p");
-  msg.id = "needToken";
-  msg.style.cssText = "margin:40px auto;max-width:520px;padding:0 20px;font:15px/1.5 system-ui,sans-serif";
-  msg.textContent = "Open the address flotilla printed in your terminal when it started (it ends in #token=…). This page needs the key in that address; one opened before flotilla restarted needs the new address.";
-  document.body.replaceChildren(msg);
-  throw new Error("no page token");
-}
-// Event streams and images cannot send a header, so they carry the token in the URL.
-const withToken = (u) => (PAGE_TOKEN ? `${u}${u.includes("?") ? "&" : "?"}token=${encodeURIComponent(PAGE_TOKEN)}` : u);
 const api = async (path, body) => {
   let res;
   try {
-    res = await fetch(path, body === undefined ? { headers: { "x-flotilla": PAGE_TOKEN || "1" } } : { method: "POST", headers: { "content-type": "application/json", "x-flotilla": PAGE_TOKEN || "1" }, body: JSON.stringify(body) });
+    res = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) });
   } catch {
     // The browser's own words for this ("NetworkError", "Failed to fetch") say nothing of what to do.
     throw new Error("The request did not reach flotilla. Check that `flotilla up` is still running in a terminal, then try again.");
   }
   const data = await res.json();
   if (res.status === 401) {
-    // A stale token (flotilla restarted) is dropped, so the reload asks for the new address instead of looping.
-    if (!CLOUD_PAGE) try { sessionStorage.removeItem(TOKEN_KEY); } catch {}
     location.reload();
     throw new Error("Sign in required.");
   }
@@ -1170,7 +1142,7 @@ function watchSelected() {
   const b = selectedBoat(), name = selected;
   if (b && !b.id && b.state === "failed") { source?.close(); source = null; return; }
   if (source || !name) return;
-  source = new EventSource(withToken(`/api/boats/${name}/stream`));
+  source = new EventSource(`/api/boats/${name}/stream`);
   source.onmessage = (m) => { for (const e of JSON.parse(m.data).events) events.set(e.id, e); if (selected === name) renderActivity(); };
 }
 
@@ -1381,7 +1353,7 @@ function addRelay(m) {
 }
 async function startRelay() {
   try { for (const m of await api("/api/relay/messages")) addRelay(m); } catch {}
-  const s = new EventSource(withToken("/api/relay/stream")); s.onmessage = (m) => addRelay(JSON.parse(m.data).message);
+  const s = new EventSource("/api/relay/stream"); s.onmessage = (m) => addRelay(JSON.parse(m.data).message);
 }
 
 // ---- Usage ----
@@ -1862,7 +1834,7 @@ function openCoord(id) {
   const ph = el("div", "empty", "Ask this coordinator to split a job across boats. Each coordinator keeps its own conversation and its own boats."); ph.dataset.ph = "1";
   $("chat").replaceChildren(ph);
   showBusy(Boolean(coordOf(id)?.busy)); showCoordAccount(); renderTabs(); renderBoats();
-  const s = (chatSource = new EventSource(withToken(`/api/coordinators/${encodeURIComponent(id)}/stream`)));
+  const s = (chatSource = new EventSource(`/api/coordinators/${encodeURIComponent(id)}/stream`));
   s.onmessage = (m) => { if (chatSource === s) chatEvent(JSON.parse(m.data)); };
 }
 function summarizeCoordTools(tools) {
@@ -1907,7 +1879,7 @@ function appendChatEvent(e) {
     if (Array.isArray(e.images) && e.images.length) {
       const strip = el("div", "msg-imgs");
       for (const img of e.images) {
-        const src = withToken(`/api/coordinators/${encodeURIComponent(current)}/images/${encodeURIComponent(img.id)}`);
+        const src = `/api/coordinators/${encodeURIComponent(current)}/images/${encodeURIComponent(img.id)}`;
         const link = el("a"); link.href = src; link.target = "_blank"; link.rel = "noopener";
         const pic = el("img"); pic.src = src; pic.alt = "Attached image";
         link.append(pic); strip.append(link);

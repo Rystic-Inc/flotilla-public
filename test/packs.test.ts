@@ -567,17 +567,6 @@ test("asking for env files where the pack has none says so instead of sending no
   assert.equal(info.warnings!.some((w) => /no env file was sent to alpha: pack work has no envFiles here/.test(w)), true);
 });
 
-test("a boat a cloud coordinator launches names it as launcher, not parent, and counts depth from the person", async () => {
-  const config = workPack();
-  const fake = fakeBoat();
-  const onCoord = new Fleet(boatConfig(config, ["anthropic"], { anthropic: { environment: "flotilla-anthropic", profile: "flotilla-anthropic" } }), new BoatClient({ apiKey: "boat_scoped_1", fetch: fake.fetchImpl }), { FLOTILLA_DEPTH: "0", FLOTILLA_COORDINATOR: "c1", FLOTILLA_COORDINATOR_BOAT: "coord-c1" }, async () => CATALOG);
-  onCoord.pollMs = 1;
-  const w = await onCoord.launch({ name: "w", agent: "claude" });
-  assert.deepEqual([w.parent, w.launcher, w.depth, w.coordinator], [undefined, "coord-c1", 1, "c1"]);
-  const create = fake.calls.find((c) => c.path === "/sandboxes")!.body;
-  assert.deepEqual([create.labels["flotilla.parent"], create.labels["flotilla.launcher"]], [undefined, "coord-c1"]);
-});
-
 test("a boat launched by a boat records who launched it, uses proxied environments with no secrets, and may not launch further", async () => {
   const config = workPack();
   config.packs.work.canLaunch = true;
@@ -717,11 +706,11 @@ test("UI pack routes create, edit, set default, and remove starter workspaces cl
   const post = (path: string, body: unknown) =>
     fetch(`${ui.url}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-flotilla": ui.token, origin: ui.url },
+      headers: { "content-type": "application/json", "x-flotilla": "1", origin: ui.url },
       body: JSON.stringify(body),
     });
   try {
-    const initial = await (await fetch(`${ui.url}/api/catalog`, { headers: { "x-flotilla": ui.token } })).json() as any;
+    const initial = await (await fetch(`${ui.url}/api/catalog`)).json() as any;
     assert.deepEqual(initial.packs, []);
     assert.equal(initial.defaultPack, null);
 
@@ -880,64 +869,4 @@ test("concurrent launches are admitted one at a time, so they cannot pass boat.m
   // The same name twice at once is refused too.
   const twice = await Promise.allSettled([f.launch({ name: "x", agent: "claude", pack: "none" }), f.launch({ name: "x", agent: "claude", pack: "none" })]);
   assert.equal(twice.every((r) => r.status === "rejected"), true);
-});
-
-test("a worker boat that may launch boats is given only its own accounts and its own pack; a coordinator's boat all of them", async () => {
-  const config = workPack();
-  config.packs.work.canLaunch = true;
-  config.packs.other = { repos: ["acme/other"] };
-  config.boat.source = "https://example.test/flotilla.git";
-  config.accounts.openai = { vendor: "openai", env: { OPENAI_API_KEY: { fromEnv: "OAI" } } };
-  const fake = fakeBoat();
-  const f = new Fleet(config, new BoatClient({ apiKey: "k", fetch: fake.fetchImpl }), { ANTHROPIC_API_KEY: "sk-ant", MY_GH: "gho_secret", OAI: "sk-oai" }, async () => CATALOG);
-  f.pollMs = 1;
-  f.boatKey = "boat-admin-key";
-  await f.launch({ name: "alpha", agent: "claude" });
-  const worker = JSON.parse(fake.calls.find((c) => c.path === "/sandboxes" && c.body.name === "me-alpha")!.body.files.find((x: any) => x.path === ".config/flotilla/config.json").content);
-  assert.deepEqual(Object.keys(worker.accounts), ["anthropic"]);
-  assert.deepEqual(Object.keys(worker.packs), ["work"]);
-  // No proxy environment was made for an account the worker does not get.
-  assert.equal(fake.calls.some((c) => c.path === "/credential-profiles" && c.method === "POST" && /openai/.test(c.body.name)), false);
-
-  await f.launch({ name: "coord", agent: "claude", pack: "none", canLaunch: true, role: "coordinator", coordinatorIdentity: "ab12" });
-  const coord = JSON.parse(fake.calls.find((c) => c.path === "/sandboxes" && c.body.name === "me-coord")!.body.files.find((x: any) => x.path === ".config/flotilla/config.json").content);
-  assert.deepEqual(Object.keys(coord.accounts).sort(), ["anthropic", "openai"]);
-  assert.deepEqual(Object.keys(coord.packs).sort(), ["other", "work"]);
-});
-
-test("a boat that unsets FLOTILLA_DEPTH still counts its depth from its own Boat label", async () => {
-  const config = workPack();
-  const fake = fakeBoat();
-  fake.boxes.set("bx_p", { id: "bx_p", name: "me-alpha", state: "ready", labels: { flotilla: "1", "flotilla.name": "alpha", "flotilla.depth": "2" } });
-  const onBoat = new Fleet(boatConfig(config, ["anthropic"], { anthropic: { environment: "flotilla-anthropic" } }), new BoatClient({ apiKey: "boat_scoped_1", fetch: fake.fetchImpl }), { FLOTILLA_BOAT: "alpha" }, async () => CATALOG);
-  await assert.rejects(onBoat.launch({ name: "beta", agent: "claude", pack: "none" }), /boat.maxDepth is 2/);
-});
-
-test("the person's machine stops boats launched past the limits and revokes the launch key of a boat that went too deep", async () => {
-  const config = workPack();
-  config.boat.maxBoats = 3;
-  const fake = fakeBoat();
-  const box = (id: string, name: string, extra: Record<string, string>, createdAt: string) =>
-    fake.boxes.set(id, { id, name: `me-${name}`, state: "ready", createdAt, labels: { flotilla: "1", "flotilla.name": name, ...extra } });
-  box("b1", "root", { "flotilla.depth": "1", "flotilla.keyId": "sak_root" }, "2026-01-01T00:00:00Z");
-  box("b2", "kid", { "flotilla.depth": "2", "flotilla.parent": "root", "flotilla.keyId": "sak_kid" }, "2026-01-01T00:01:00Z");
-  box("b3", "deep", { "flotilla.depth": "3", "flotilla.parent": "kid" }, "2026-01-01T00:02:00Z");
-  box("b4", "kid2", { "flotilla.depth": "2", "flotilla.parent": "root" }, "2026-01-01T00:03:00Z");
-  box("b5", "kid3", { "flotilla.depth": "2", "flotilla.parent": "root" }, "2026-01-01T00:04:00Z");
-  box("b6", "mine", { "flotilla.depth": "1" }, "2026-01-01T00:05:00Z");
-  // On a boat the check does nothing.
-  const onBoat = new Fleet(config, new BoatClient({ apiKey: "k", fetch: fake.fetchImpl }), { FLOTILLA_BOAT: "root" }, async () => CATALOG);
-  assert.deepEqual(await onBoat.enforceLimits(), []);
-  const { fleet: f } = fleet(config, fake);
-  const notices: string[] = [];
-  f.hooks = { onNotice: (name, text) => notices.push(`${name}: ${text}`) };
-  const done = await f.enforceLimits();
-  assert.deepEqual((await f.list()).map((b) => b.name), ["kid", "mine", "root"]);
-  assert.ok(done.some((d) => /stopped deep: it is 3 launches deep/.test(d)), JSON.stringify(done));
-  assert.ok(done.some((d) => /stopped kid3: the fleet held more than boat.maxBoats \(3\)/.test(d)));
-  assert.ok(done.some((d) => /stopped kid2:/.test(d)));
-  // The launcher of the boat that went too deep loses its launch key.
-  assert.deepEqual(fake.revokedKeys, ["sak_kid"]);
-  assert.ok(done.some((d) => /revoked kid's launch key: it launched past boat.maxDepth \(2\)/.test(d)));
-  assert.ok(notices.some((n) => n.startsWith("kid: [flotilla] Stopped deep")));
 });

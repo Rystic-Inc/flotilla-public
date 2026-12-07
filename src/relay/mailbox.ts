@@ -96,7 +96,7 @@ export function parseMailboxOutput(stdout: string): RawMailboxMessage[] {
   return parsed.messages.filter((m): m is RawMailboxMessage => Boolean(m && typeof m === "object" && typeof (m as RawMailboxMessage).file === "string"));
 }
 
-export const isPollable = (b: BoatInfo) => !b.state || !SKIP_STATES.has(b.state);
+const isPollable = (b: BoatInfo) => !b.state || !SKIP_STATES.has(b.state);
 
 export class Mailbox implements RelayHub {
   private fleet: Fleet;
