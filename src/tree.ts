@@ -4,6 +4,7 @@
 // `flotilla tree --json|--html` all draw what it returns. Coordinators that serve one goal share one
 // goal box, and a coordinator with no goal hangs straight off the person.
 import { readFileSync } from "node:fs";
+import { UNKNOWN_PERSON } from "./config.ts";
 import { redactDeep } from "./redact.ts";
 import type { WorkItem, WorkState } from "./work.ts";
 
@@ -15,6 +16,8 @@ export interface TreeCoordinator {
   busy?: boolean;
   /** the coordinator's own goal, one at a time. */
   goal?: { text: string; met?: boolean; setAt?: number; metAt?: number } | null;
+  /** Who started it (`CoordinatorInfo.person`); unset on one from before that. */
+  person?: string;
   createdAt?: number;
 }
 
@@ -26,6 +29,8 @@ export interface TreeBoat {
   item?: string;
   role?: string;
   parent?: string;
+  /** Who started it (its `flotilla.by` label); unset on a boat from before the label. */
+  by?: string;
   createdAt?: string;
   glance?: { working?: boolean; failed?: boolean; status?: string; reason?: string; prs?: { url: string; label?: string }[] };
 }
@@ -41,6 +46,8 @@ export interface TreeItem {
   s: WorkState;
   /** The work item's id; absent for a boat with no item or a goal. */
   id?: string;
+  /** Who started the boats on the row: a boat's own row, or a work item's with boats; `unknown` for a boat with no label. */
+  by?: string;
 }
 
 export interface TreeBranch {
@@ -59,6 +66,11 @@ export interface TreeOwner {
   cls: "run" | "wait" | "agent";
   /** ISO time of the newest change in its rows. */
   at: string;
+  /**
+   * Who started it: a coordinator's person (`unknown` for one from before that is recorded); for work no
+   * open coordinator owns, the people who started its boats. Absent when there is no one to name.
+   */
+  by?: string;
   /**
    * The goals it serves, each drawn before it (Person → Goal → Agent). Owners whose goal has the same
    * label share one goal box, so every owner of one goal carries the same label, cls and title, and the
@@ -114,6 +126,10 @@ const utc = (ms: number | string | undefined): string => {
   return Number.isNaN(d.getTime()) ? "" : `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
 };
 const iso = (ms: number): string => new Date(ms || 0).toISOString();
+/** Who started a boat, as shown: its label, or `unknown` for a boat from before the label. */
+const byOf = (b: TreeBoat): string => b.by?.trim() || UNKNOWN_PERSON;
+/** The people who started these boats, each once, in the order first seen; undefined for no boats. */
+const byAll = (boats: TreeBoat[]): string | undefined => (boats.length ? [...new Set(boats.map(byOf))].join(", ") : undefined);
 const lines = (...xs: (string | undefined | false)[]): string => xs.filter(Boolean).join("\n");
 
 /**
@@ -202,9 +218,9 @@ function hover(item: WorkItem, live: TreeBoat[], goal: string | undefined, holde
   const last = item.history[item.history.length - 1];
   const boats = item.boats.map((n) => {
     const b = live.find((x) => x.name === n);
-    return b ? `${n} (${b.glance?.working ? "working" : b.state})` : `${n} (gone)`;
+    return b ? `${n} (${b.glance?.working ? "working" : b.state}, started by ${byOf(b)})` : `${n} (gone)`;
   });
-  for (const b of live) if (!item.boats.includes(b.name)) boats.push(`${b.name} (${b.glance?.working ? "working" : b.state})`);
+  for (const b of live) if (!item.boats.includes(b.name)) boats.push(`${b.name} (${b.glance?.working ? "working" : b.state}, started by ${byOf(b)})`);
   // A pull request another item shows is named there only, so it is never read as on two items.
   const pr = holder && holder !== item ? undefined : item.pr;
   return lines(
@@ -230,14 +246,15 @@ function hover(item: WorkItem, live: TreeBoat[], goal: string | undefined, holde
 /** A boat no work item names, drawn as its own item so no running work goes unseen. */
 function boatItem(b: TreeBoat): TreeItem {
   const pr = b.glance?.prs?.[0];
-  const t = lines(`Boat ${b.name}, on no work item`, `Boat state: ${b.glance?.working ? "working" : b.state}`, b.glance?.reason, pr && `Pull request: ${pr.url}`, b.createdAt && `Launched ${utc(b.createdAt)}`);
+  const by = byOf(b);
+  const t = lines(`Boat ${b.name}, on no work item`, `Boat state: ${b.glance?.working ? "working" : b.state}`, `Started by ${by}`, b.glance?.reason, pr && `Pull request: ${pr.url}`, b.createdAt && `Launched ${utc(b.createdAt)}`);
   const l = clip(b.name, MAX.item);
-  if (b.glance?.working) return { l, r: "running", t, lc: "agent", rc: "run", s: "now" };
-  if (FAILED.has(b.state) || b.glance?.failed) return { l, r: "blocked: boat failed", t, lc: "agent", rc: "none", s: "now" };
-  if (b.state === "launching") return { l, r: "blocked: boat starting", t, lc: "agent", rc: "none", s: "now" };
-  if (b.glance?.status === "needs_you") return { l, r: "your hands", t, lc: "wait", rc: "wait", s: "you" };
-  if (GONE.has(b.state)) return { l, r: "✓ done", t, lc: "agent", rc: "agent", s: "done" };
-  return { l, r: "blocked: boat idle", t, lc: "agent", rc: "none", s: "now" };
+  if (b.glance?.working) return { l, r: "running", t, lc: "agent", rc: "run", s: "now", by };
+  if (FAILED.has(b.state) || b.glance?.failed) return { l, r: "blocked: boat failed", t, lc: "agent", rc: "none", s: "now", by };
+  if (b.state === "launching") return { l, r: "blocked: boat starting", t, lc: "agent", rc: "none", s: "now", by };
+  if (b.glance?.status === "needs_you") return { l, r: "your hands", t, lc: "wait", rc: "wait", s: "you", by };
+  if (GONE.has(b.state)) return { l, r: "✓ done", t, lc: "agent", rc: "agent", s: "done", by };
+  return { l, r: "blocked: boat idle", t, lc: "agent", rc: "none", s: "now", by };
 }
 
 const STATE_ORDER: Record<WorkState, number> = { done: 0, now: 1, you: 2, left: 3 };
@@ -251,7 +268,7 @@ export function buildTree(raw: TreeInput): Tree {
   const coords = [...input.coordinators].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
   const itemIds = new Set(input.items.map((i) => i.id));
 
-  type Draft = { id: string; label: string; title: string; busy: boolean; goal?: TreeCoordinator["goal"]; branches: Map<string, TreeBranch>; boats: TreeBoat[]; at: number; order: number };
+  type Draft = { id: string; label: string; title: string; busy: boolean; goal?: TreeCoordinator["goal"]; person?: string; open: boolean; branches: Map<string, TreeBranch>; boats: TreeBoat[]; at: number; order: number };
   const owners = new Map<string, Draft>();
   const ownerOf = (coordinator: string | undefined): Draft => {
     const id = coordinator && coordinator.trim() ? coordinator : BY_HAND;
@@ -264,6 +281,8 @@ export function buildTree(raw: TreeInput): Tree {
         title: c ? `Coordinator ${c.name} (${c.id})` : id === BY_HAND ? "Work no coordinator owns" : `Coordinator ${id} (closed)`,
         busy: Boolean(c?.busy),
         goal: c?.goal,
+        person: c?.person?.trim() || undefined,
+        open: Boolean(c),
         branches: new Map(),
         boats: [],
         at: c?.goal?.setAt ?? 0,
@@ -301,6 +320,7 @@ export function buildTree(raw: TreeInput): Tree {
     const holder = item.pr && prOwner.get(prKey(item.pr));
     const pr = holder === item ? item.pr : undefined;
     const { r, rc } = rightBox(item, pr, live, item.boats.length > 0);
+    const by = byAll(live);
     branchOf(o, item.group).items.push({
       l: clip(item.title, MAX.item),
       r,
@@ -309,6 +329,7 @@ export function buildTree(raw: TreeInput): Tree {
       rc,
       s: item.state,
       id: item.id,
+      ...(by ? { by } : {}),
     });
     // A pull request that merged while its item goes on with a follow-up is finished work in its own right:
     // its own done row, the only place it is named, so it is never read as on two rows.
@@ -329,10 +350,11 @@ export function buildTree(raw: TreeInput): Tree {
         branchOf(o, item.group).items.push({
           l: clip(b.name, MAX.item),
           r: "running",
-          t: lines(`Boat ${b.name} is working on after ${item.title} (${item.id}) was done`, b.glance?.reason),
+          t: lines(`Boat ${b.name} is working on after ${item.title} (${item.id}) was done`, `Started by ${byOf(b)}`, b.glance?.reason),
           lc: "agent",
           rc: "run",
           s: "now",
+          by: byOf(b),
         });
       }
     }
@@ -465,16 +487,19 @@ export function buildTree(raw: TreeInput): Tree {
     counts.running += working.length + (o.busy ? 1 : 0);
     const waiting = branches.some((b) => b.items.some((i) => i.s === "you"));
     const boatNames = [...new Set(o.boats.map((b) => b.name))];
+    // A coordinator names who started it; work no open coordinator owns names who started its boats.
+    const by = o.open ? (o.person ?? UNKNOWN_PERSON) : byAll(o.boats);
     out.push({
       id: o.id,
       // Where it is drawn: owners of one goal sit together.
       order: out.length,
       label: o.label,
-      title: lines(o.title, g && `Goal: ${g.text}`, o.busy ? "Its chat is working" : "Its chat is idle", boatNames.length > 0 && `Boats: ${boatNames.join(", ")}`),
+      title: lines(o.title, by && `Started by ${by}`, g && `Goal: ${g.text}`, o.busy ? "Its chat is working" : "Its chat is idle", boatNames.length > 0 && `Boats: ${boatNames.join(", ")}`),
       cls: o.busy || working.length ? "run" : waiting ? "wait" : "agent",
       at: iso(o.at),
       goals,
       branches,
+      ...(by ? { by } : {}),
     });
   }
 
@@ -554,7 +579,7 @@ export function treeText(tree: Tree): string {
   ];
   // Person → Goal → Agent, as the page draws it: a goal, then each agent serving it, one step in; an agent with no goal at the left.
   const agent = (o: TreeOwner, branches: TreeBranch[], pad: string): void => {
-    out.push(`${pad}${o.label}`);
+    out.push(`${pad}${o.label}${o.by ? ` (started by ${o.by})` : ""}`);
     for (const s of ["done", "now", "you", "left"] as const) {
       // An item's whole title (its hover's first line) and its other pull requests, which the boxes leave to the hover.
       const row = (b: TreeBranch, i: TreeItem): string => {
@@ -564,7 +589,7 @@ export function treeText(tree: Tree): string {
           .map((m) => `${m[1]} ${m[2]}`);
         const followUp = /^Part of this work already merged/m.test(i.t) ? ["a follow-up to work that already merged"] : [];
         const rest = [...followUp, ...(also.length ? [`pull request ${also.join(", ")}`] : [])];
-        return `${pad}    ${b.label.padEnd(16)} ${i.r ?? ""}`.padEnd(42 + pad.length) + ` ${nameOf(i)}${rest.length ? ` (${rest.join("; ")})` : ""}`;
+        return `${pad}    ${b.label.padEnd(16)} ${i.r ?? ""}`.padEnd(42 + pad.length) + ` ${nameOf(i)}${rest.length ? ` (${rest.join("; ")})` : ""}${i.by ? `  [by ${i.by}]` : ""}`;
       };
       const rows = branches.flatMap((b) => b.items.filter((i) => i.s === s).map((i) => row(b, i)));
       if (rows.length) out.push(`${pad}  ${STATE[s]}`, ...rows);

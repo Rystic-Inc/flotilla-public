@@ -4,7 +4,7 @@ import { parseArgs } from "node:util";
 import { setDefaultActor } from "./audit.ts";
 import { CONFIG_PATH, defaultConfig, saveConfig } from "./config.ts";
 import { expandHome } from "./env.ts";
-import { Fleet } from "./fleet.ts";
+import { Fleet, ownedHere } from "./fleet.ts";
 import { NPX_COMMAND } from "./setup.ts";
 import { describeEvent, fleetToolsFor, toText } from "./tools.ts";
 
@@ -449,12 +449,7 @@ async function main(argv: string[]): Promise<void> {
         if (values.json) return out(boats);
         const coords = await remote.coordinators().catch(() => ({ coordinators: [] as { id: string; name: string }[] }));
         const names = new Map(coords.coordinators.map((c) => [c.id, c.name]));
-        const whose = (b: (typeof boats)[number]) =>
-        b.role === "coordinator" ? "cloud coordinator" : b.coordinator ? `${names.get(b.coordinator) ?? ""} (${b.coordinator})`.trim() : "none";
-        if (boats.length) process.stdout.write(`${"boat".padEnd(20)} ${"state".padEnd(9)} ${"harness".padEnd(11)} ${"model".padEnd(28)} ${"accounts".padEnd(20)} coordinator\n`);
-        for (const b of boats) {
-          process.stdout.write(`${b.name.padEnd(20)} ${b.state.padEnd(9)} ${b.harness.padEnd(11)} ${(b.model ?? "").padEnd(28)} ${b.accounts.join(",").padEnd(20)} ${whose(b)}${b.sims?.length ? `   sims: ${b.sims.join(",")}` : ""}${b.parent ? `   launched by ${b.parent}` : ""}\n`);
-        }
+        process.stdout.write((await import("./ls.ts")).boatTable(boats, names));
         if (!boats.length) process.stdout.write(values.coordinator ? `no boats under coordinator ${values.coordinator}.\n` : "no boats. Launch one: flotilla --remote launch --model <model> --task \"…\"\n");
         return;
       }
@@ -555,6 +550,7 @@ async function main(argv: string[]): Promise<void> {
     let boats: import("./tree.ts").TreeBoat[] = [];
     try {
       const f = Fleet.open(config);
+      await adoptOwn(f);
       const list = (await f.list()).filter((b) => b.role !== "coordinator");
       const glances = new Map((await glanceFleet(f, list)).map((g) => [g.name, g]));
       boats = list.map((b) => ({ ...b, ...(glances.get(b.name) ? { glance: glances.get(b.name) } : {}) }));
@@ -565,6 +561,7 @@ async function main(argv: string[]): Promise<void> {
       id: s.info.id,
       name: s.info.name,
       goal: (s.info as { goal?: { text: string; met?: boolean; setAt?: number; metAt?: number } }).goal ?? null,
+      ...(s.info.person ? { person: s.info.person } : {}),
       createdAt: s.info.createdAt,
     }));
     return printTree(buildTree({ coordinators, boats, items: new WorkStore().list() }), values);
@@ -576,6 +573,7 @@ async function main(argv: string[]): Promise<void> {
   } catch (e) {
     fail(`${(e as Error).message}\n  Connect Boat by running \`${NPX_COMMAND}\` (or \`flotilla setup\`).`);
   }
+  await adoptOwn(fleet);
   if (command === "relay") return (await import("./relay/cli.ts")).relayCommand(fleet, positionals);
   const { attachRelay, relayTools } = await import("./relay/bridge.ts");
   const relay = attachRelay(fleet);
@@ -646,12 +644,7 @@ async function main(argv: string[]): Promise<void> {
       // The page's coordinators are named on this machine; any other is shown by its id.
       const { CoordinatorStore } = await import("./coordinator.ts");
       const names = new CoordinatorStore().names();
-      const whose = (b: (typeof boats)[number]) =>
-        b.role === "coordinator" ? "cloud coordinator" : b.coordinator ? `${names.get(b.coordinator) ?? ""} (${b.coordinator})`.trim() : "none";
-      if (boats.length) process.stdout.write(`${"boat".padEnd(20)} ${"state".padEnd(9)} ${"harness".padEnd(11)} ${"model".padEnd(28)} ${"accounts".padEnd(20)} coordinator\n`);
-      for (const b of boats) {
-        process.stdout.write(`${b.name.padEnd(20)} ${b.state.padEnd(9)} ${b.harness.padEnd(11)} ${(b.model ?? "").padEnd(28)} ${b.accounts.join(",").padEnd(20)} ${whose(b)}${b.sims?.length ? `   sims: ${b.sims.join(",")}` : ""}${b.parent ? `   launched by ${b.parent}` : ""}\n`);
-      }
+      process.stdout.write((await import("./ls.ts")).boatTable(boats, names));
       if (!boats.length) process.stdout.write(values.coordinator ? `no boats under coordinator ${values.coordinator}.\n` : "no boats. Launch one: flotilla launch --model <model> --task \"…\"\n");
       return;
     }
@@ -755,6 +748,21 @@ async function workCommand(positionals: string[], values: Record<string, string 
     }
     default:
       fail(`unknown work command ${sub}. Run \`flotilla help\`.`);
+  }
+}
+
+/**
+ * At startup on a person's machine or a home box (not on a boat), boats from before home labels that this
+ * install's records claim (its coordinators' and the ones its audit log says it launched) get its label;
+ * the fleet is listed once that is done. A failure leaves them for the next start.
+ */
+async function adoptOwn(f: Fleet): Promise<void> {
+  if (f.onBoat) return;
+  try {
+    const { CoordinatorStore } = await import("./coordinator.ts");
+    void f.adopt(ownedHere(new CoordinatorStore().list().map((s) => s.info))).catch(() => {});
+  } catch {
+    // Unreadable records claim nothing.
   }
 }
 

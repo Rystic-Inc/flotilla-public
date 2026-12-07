@@ -152,6 +152,33 @@ export function openAuditLog(): AuditLog {
   return opened;
 }
 
+/**
+ * The sandbox ids of every boat launched from this install, as its audit log records them (a `boat.create`
+ * that Boat accepted, with the id it gave). Lines that cannot be read are passed over.
+ */
+export function launchedSandboxIds(dir = auditDir()): Set<string> {
+  const ids = new Set<string>();
+  const files = existsSync(dir) ? readdirSync(dir).filter((f) => FILE_RE.test(f)) : [];
+  for (const f of files) {
+    let text: string;
+    try {
+      text = readFileSync(join(dir, f), "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n")) {
+      if (!line.includes('"boat.create"')) continue;
+      try {
+        const e = JSON.parse(line);
+        if (e.action === "boat.create" && typeof e.sandbox === "string" && e.sandbox && Number(e.status) >= 200 && Number(e.status) < 300) ids.add(e.sandbox);
+      } catch {
+        // A line cut short by a crash names no boat.
+      }
+    }
+  }
+  return ids;
+}
+
 /** Checks a file's chain: every line's hash is its own, and names the line before. `badLine` counts from 1. */
 export function verifyAuditFile(file: string): { entries: number; ok: boolean; badLine?: number } {
   const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);

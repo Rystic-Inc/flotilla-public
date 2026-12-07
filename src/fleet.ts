@@ -8,10 +8,10 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { CREDENTIALS, hostsOfAccounts, isServiceAccount, kindsOf, loadCatalog, planLaunch, type Catalog, type CredentialKind } from "./catalog.ts";
-import type { Account, Config, Pack } from "./config.ts";
+import { cleanPerson, gitEmail, personOf, type Account, type Config, type Pack } from "./config.ts";
 import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
 import { normalizeRepo } from "./packs.ts";
-import { openAuditLog, quietly } from "./audit.ts";
+import { launchedSandboxIds, openAuditLog, quietly } from "./audit.ts";
 import { WorkStore, isItemId } from "./work.ts";
 import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
 import {
@@ -51,9 +51,17 @@ const L = {
   network: "flotilla.network",
   keyId: "flotilla.keyId",
   sims: SIM_LABEL,
+  by: "flotilla.by",
+  home: "flotilla.home",
 } as const;
 
 export const MAX_BOATS = 16;
+
+let gitEmailRead: { value: string | undefined } | undefined;
+/** `git config user.email`, read once per process. */
+function onceGitEmail(): string | undefined {
+  return (gitEmailRead ??= { value: gitEmail() }).value;
+}
 export const MAX_DEPTH = 2;
 
 /** Credential kinds Boat's AI credentials proxy can store and swap via `/credential-profiles`. */
@@ -167,6 +175,10 @@ export interface BoatInfo {
   launchKeyId?: string;
   /** Simulators enabled on this boat (from the `flotilla.sims` display label), when any. */
   sims?: string[];
+  /** Who started it: the launching config's `person` (else its git email); unset on a boat from before the `flotilla.by` label. */
+  by?: string;
+  /** The install that launched it (`Config.home`); unset on a boat from before the `flotilla.home` label. */
+  home?: string;
   conversationId?: string;
   createdAt?: string;
   expiresAt?: string;
@@ -212,6 +224,24 @@ export interface LaunchOptions {
   registerFlotillaMcp?: boolean;
   /** Coordinator id placed in `FLOTILLA_COORDINATOR` inside the boat (without marking this boat as owned by that coordinator). */
   coordinatorIdentity?: string;
+}
+
+/** What this install itself records about which boats are its own, for boats from before the home label. */
+export interface OwnedBoats {
+  /** Ids of the coordinators in this install's coordinator state: a boat working for one is the install's. */
+  coordinators: Iterable<string>;
+  /** Sandbox ids the install launched (its audit log's launches, its cloud coordinators' boats). */
+  sandboxIds: Iterable<string>;
+}
+
+/**
+ * What says which boats are this install's: the coordinators it holds (ids, and the boats of cloud ones) and
+ * the boats its audit log says it launched.
+ */
+export function ownedHere(coordinators: { id: string; cloud?: { sandboxId?: string } }[], auditPath?: string): OwnedBoats {
+  const ids = launchedSandboxIds(auditPath);
+  for (const c of coordinators) if (c.cloud?.sandboxId) ids.add(c.cloud.sandboxId);
+  return { coordinators: coordinators.map((c) => c.id), sandboxIds: ids };
 }
 
 /** What something outside the fleet adds to a boat at launch, e.g. its relay identity. */
@@ -321,6 +351,8 @@ export function toInfo(s: Sandbox): BoatInfo {
     network: net === "allow" || net === "open" || net === "deny" ? net : s.network?.mode === "allow" || s.network?.mode === "open" || s.network?.mode === "deny" ? s.network.mode : undefined,
     launchKeyId: l[L.keyId] || undefined,
     ...(sims ? { sims } : {}),
+    ...(l[L.by] ? { by: l[L.by] } : {}),
+    ...(l[L.home] ? { home: l[L.home] } : {}),
     conversationId: l[L.convo] || undefined,
     createdAt: s.createdAt,
     expiresAt: s.archiveAfter,
@@ -342,6 +374,8 @@ function labelsOf(info: Omit<BoatInfo, "id" | "state">): Record<string, string> 
   if (info.network) out[L.network] = info.network;
   if (info.launchKeyId) out[L.keyId] = info.launchKeyId;
   if (info.sims?.length) out[L.sims] = info.sims.join(",");
+  if (info.by) out[L.by] = info.by;
+  if (info.home) out[L.home] = info.home;
   if (info.conversationId) out[L.convo] = info.conversationId;
   return out;
 }
@@ -505,13 +539,20 @@ export function boatConfig(
   copied: string[] = [],
   scopedKey = false,
   forwarded: Record<string, ForwardedPack> = {},
+  whose: { person?: string; home?: string } = {},
 ): Config {
   const kept = accounts.filter((name) => {
     const a = config.accounts[name];
     return Boolean(a && (proxiedEnvs[name] || a.boatEnvironment || a.boatProfile || copied.includes(name)));
   });
+  // The boats it launches are started by the same person and belong to the same install: the person is
+  // written out, since the boat has no git email of theirs to fall back on.
+  const person = cleanPerson(whose.person) ?? cleanPerson(config.person);
+  const home = whose.home ?? config.home;
   return {
     ...config,
+    ...(person ? { person } : {}),
+    ...(home ? { home } : {}),
     envFiles: [],
     boat: { ...config.boat, apiKey: { fromEnv: KIT_BOAT_KEY }, aiProxy: copied.length === 0, ...(scopedKey ? { scopedKey: true } : {}) },
     accounts: Object.fromEntries(
@@ -810,6 +851,22 @@ export class Fleet {
   readonly catalog: () => Promise<Catalog>;
   hooks: FleetHooks = {};
   private workStore: WorkStore | undefined;
+  /** Boats taken as this install's in this process though their home label could not be written; tried again next start. */
+  private ownIds = new Set<string>();
+  /** A backfill of home labels under way: the fleet is listed once it ends, so no boat of this install is missed. */
+  private adopting: Promise<void> | undefined;
+  /** Where the person comes from when the config names none: `git config user.email`, read once; a test gives its own. */
+  gitEmail: () => string | undefined = onceGitEmail;
+
+  /** Who starts this fleet's boats: the config's `person`, else `git config user.email`; unset when neither says. */
+  get person(): string | undefined {
+    return personOf(this.config, this.gitEmail);
+  }
+
+  /** This install's id (`Config.home`): its launches carry it, and it lists only boats with it. */
+  get home(): string | undefined {
+    return this.config.home?.trim() || undefined;
+  }
 
   /** The work items on this machine (`~/.config/flotilla/work.json`, or `FLOTILLA_WORK`). */
   get work(): WorkStore {
@@ -938,6 +995,11 @@ export class Fleet {
     if (coordinator && !NAME_RE.test(coordinator)) throw new Error(`coordinator ${JSON.stringify(coordinator)} must be lower-case letters, digits and dashes, at most 40`);
     // A boat's boats are runs on the item its launcher is on, so a delegated pull request lands on that item.
     const item = isCoordBoat ? undefined : opts.item || fleet.find((b) => b.name === parent)?.item || this.env.FLOTILLA_ITEM || undefined;
+    // Who started it: the config's person. A boat's boats are its launcher's person's, before any git email on the boat.
+    const launcher = parent ? fleet.find((b) => b.name === parent) : undefined;
+    const by = cleanPerson(this.config.person) ?? launcher?.by ?? this.person;
+    // The install it belongs to; a boat's boats belong to its launcher's.
+    const home = this.home ?? launcher?.home;
     if (item && !isItemId(item)) throw new Error(`work item ${JSON.stringify(item)} is not an item id (like w1a2b3c)`);
     if (opts.coordinatorIdentity && !NAME_RE.test(opts.coordinatorIdentity)) {
       throw new Error(`coordinator ${JSON.stringify(opts.coordinatorIdentity)} must be lower-case letters, digits and dashes, at most 40`);
@@ -955,7 +1017,7 @@ export class Fleet {
       ? { FLOTILLA_DEPTH: "0", ...(opts.coordinatorIdentity ? { FLOTILLA_COORDINATOR: opts.coordinatorIdentity } : {}) }
       : { FLOTILLA_BOAT: opts.name, FLOTILLA_DEPTH: String(depth), ...(item ? { FLOTILLA_ITEM: item } : {}) };
     const env = { ...pack?.env, ...resolvedEnv, ...rysticEnv, ...opts.env, ...coordEnv };
-    return { plan, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, item, mayLaunch: Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth };
+    return { plan, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, item, by, home, mayLaunch: Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth };
   }
 
   /** Ensures Boat's account-wide AI credentials proxy is on (needs `account.admin`). */
@@ -1070,6 +1132,7 @@ export class Fleet {
     childNetwork?: NetworkPolicy,
     launchMode?: "strict" | "permissive",
     forwarded: Record<string, ForwardedPack> = {},
+    whose: { person?: string; home?: string } = {},
   ): Promise<LaunchKit> {
     const permissive = (launchMode ?? this.config.boat.launchMode) === "permissive";
     const proxiedEnvs: Record<string, { environment: string; profile?: string }> = {};
@@ -1117,7 +1180,7 @@ export class Fleet {
     return {
       boatKey,
       keyId,
-      config: JSON.stringify(boatConfig(this.config, [...proxiedAccounts, ...copiedAccounts], proxiedEnvs, copiedAccounts, Boolean(keyId), forwarded), null, 2) + "\n",
+      config: JSON.stringify(boatConfig(this.config, [...proxiedAccounts, ...copiedAccounts], proxiedEnvs, copiedAccounts, Boolean(keyId), forwarded, whose), null, 2) + "\n",
       proxiedAccounts,
       copiedAccounts,
       vars,
@@ -1154,7 +1217,7 @@ export class Fleet {
   }
 
   private async launchAdmitted(opts: LaunchOptions, checked: Awaited<ReturnType<Fleet["check"]>>): Promise<BoatInfo & { turn?: Turn; warnings?: string[] }> {
-    const { plan, packName, pack, sims, rysticEnv, accounts, parent, depth, coordinator, item, mayLaunch } = checked;
+    const { plan, packName, pack, sims, rysticEnv, accounts, parent, depth, coordinator, item, by, home, mayLaunch } = checked;
     const harness = plan.harness;
     const ttlSeconds = opts.ttlSeconds ?? this.config.boat.ttlSeconds;
     const attached = (await this.hooks.onLaunch?.(opts.name)) ?? {};
@@ -1232,7 +1295,7 @@ export class Fleet {
       warnings.push(`${opts.name} cannot launch boats: Boat's AI proxy is off, so its boats would need your real model keys copied into it. Turn the proxy on in Setup to let boats launch boats.`);
     } else if (mayLaunch) {
       try {
-        kit = await this.launchKit(opts.name, ttlSeconds, childNetwork.mode !== "open" ? childNetwork : undefined, opts.launchMode, forward?.packs);
+        kit = await this.launchKit(opts.name, ttlSeconds, childNetwork.mode !== "open" ? childNetwork : undefined, opts.launchMode, forward?.packs, { person: by, home });
       } catch (e) {
         if (!(e instanceof BoatPermissionError)) throw e;
         warnings.push(`${opts.name} cannot launch boats, so it starts as a plain boat: your Boat key cannot set that up (${e.boatMessage}). A Boat account admin key lets boats launch boats.`);
@@ -1279,6 +1342,8 @@ export class Fleet {
       ...(opts.role ? { role: opts.role } : {}),
       network: boatNetwork.mode === "allow" || boatNetwork.mode === "open" || boatNetwork.mode === "deny" ? boatNetwork.mode : undefined,
       launchKeyId: kit?.keyId || undefined,
+      ...(by ? { by } : {}),
+      ...(home ? { home } : {}),
     };
 
     // Pack envFiles are off by default so a whole file of keys never enters a boat unintentionally; a pack's alwaysSend names are the exception it chose.
@@ -1463,13 +1528,79 @@ export class Fleet {
     }
   }
 
-  /** The fleet: this config's boats and the boats they launched. People who share a Boat account are told apart by name prefix. */
+  /**
+   * The fleet: this install's boats and the boats they launched. People who share a Boat account are told
+   * apart by name prefix, and installs (two home boxes on one account) by the `flotilla.home` label: only
+   * boats carrying this install's id are listed. A boat from before the label is listed once `adopt` has
+   * labelled it as this install's; one no record here claims is another's, and is left alone.
+   */
   async list(): Promise<BoatInfo[]> {
+    await this.adopting;
     const prefix = this.config.boat.namePrefix;
+    const home = this.home;
     return (await this.boat.list(`${L.mark}=1`))
       .filter((s) => !prefix || String(s.name ?? "").startsWith(prefix))
       .map(toInfo)
+      .filter((b) => !home || b.home === home || this.ownIds.has(b.id))
       .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /**
+   * Backfills the home label on boats from before it: a boat with no `flotilla.home` label is labelled
+   * with this install's id when what the install records says it is its own: it works for a coordinator
+   * in `owned.coordinators`, or is a cloud coordinator's boat named for one (`coord-<id>`), or its
+   * sandbox id is in `owned.sandboxIds`, or it was launched by such a boat (named by a parent no other
+   * boat shares). Every other boat, and every boat that has a home label, is left as it is. The fleet is
+   * listed only after this ends. A label Boat would not take leaves the boat this process's, and is tried
+   * again next start. Returns the names of the boats labelled.
+   */
+  adopt(owned: OwnedBoats): Promise<string[]> {
+    const home = this.home;
+    if (!home) return Promise.resolve([]);
+    const run = (async () => {
+      const coordinators = new Set(owned.coordinators);
+      const ids = new Set(owned.sandboxIds);
+      const prefix = this.config.boat.namePrefix;
+      const all = (await this.boat.list(`${L.mark}=1`))
+        .filter((s) => !prefix || String(s.name ?? "").startsWith(prefix))
+        .map((s) => ({ s, b: toInfo(s) }));
+      const loose = all.filter(({ b }) => !b.home);
+      const mine = new Set(
+        loose
+          .filter(({ s, b }) => ids.has(s.id) || (b.coordinator !== undefined && coordinators.has(b.coordinator)) || (b.role === "coordinator" && b.name.startsWith("coord-") && coordinators.has(b.name.slice("coord-".length))))
+          .map(({ s }) => s),
+      );
+      // A boat's boats are its launcher's install's, when the launcher's name says which boat it is.
+      for (let grew = true; grew; ) {
+        grew = false;
+        for (const { s, b } of loose) {
+          if (mine.has(s) || !b.parent) continue;
+          const named = all.filter((x) => x.b.name === b.parent);
+          if (named.length === 1 && (mine.has(named[0].s) || named[0].b.home === home)) {
+            mine.add(s);
+            grew = true;
+          }
+        }
+      }
+      const labelled: string[] = [];
+      await Promise.all(
+        [...mine].map(async (s) => {
+          try {
+            // Labels replace the whole set, so every label the boat has goes back with the new one.
+            await this.boat.setLabels(s.id, { ...s.labels, [L.home]: home });
+            labelled.push(toInfo(s).name);
+          } catch {
+            this.ownIds.add(s.id);
+          }
+        }),
+      );
+      return labelled.sort();
+    })();
+    this.adopting = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   async find(name: string): Promise<BoatInfo> {

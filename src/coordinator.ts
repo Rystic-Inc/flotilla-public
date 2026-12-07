@@ -400,6 +400,8 @@ export interface CoordinatorInfo {
   outcome?: string;
   /** The account it runs on; the config's coordinator account when unset. */
   account?: string;
+  /** Who started it: the config's `person` (else its git email) when it was made; unset on one from before that. */
+  person?: string;
   /** Present when this coordinator runs in a cloud Boat sandbox instead of locally. */
   cloud?: CoordinatorCloud;
   createdAt: number;

@@ -33,6 +33,7 @@ node bin/flotilla.mjs help
   - `boat.ts`, `fleet.ts`, `tools.ts`, `mcp.ts` — Boat API client, fleet lifecycle, coordinator tools, and MCP stdio server
   - `coordinator.ts`, `checkin.ts`, `notify.ts`, `slack-setup.ts` — coordinators, periodic check-ins, and Slack notifications
   - `work.ts`, `work-tracker.ts` — work items (`work.json`) and how they move from Boat and GitHub
+  - `tree.ts`, `ls.ts` — the work tree (`/tree`, `flotilla tree`) and the `flotilla ls` table
   - `relay/` — Agent Relay client, bridge, and CLI helpers
   - `ui/` — local web UI (`server.ts` and `index.html`)
   - `usage/` — token/cost ledger, pricing table, plan limits, and readers

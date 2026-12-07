@@ -20,7 +20,7 @@ import {
   type SecretStore,
 } from "../accounts.ts";
 import { CREDENTIALS, launchChoices, loadCatalog, type Catalog } from "../catalog.ts";
-import { saveConfig, type Config } from "../config.ts";
+import { personOf, saveConfig, type Config } from "../config.ts";
 import { CheckIns, DEFAULT_CHECK_IN_MINUTES, DEFAULT_WATCH_SECONDS, OUTAGE_RETRY_MS, Outage, glanceFleet, glanceOf, latestPromptTaskId, type Glance } from "../checkin.ts";
 import {
   CloudCoordinator,
@@ -48,7 +48,7 @@ import {
   type SteerFrom,
   type StoredImage,
 } from "../coordinator.ts";
-import { Fleet, type BoatInfo } from "../fleet.ts";
+import { Fleet, ownedHere, type BoatInfo } from "../fleet.ts";
 import { DELIVERY_TIMING } from "../relay/bridge.ts";
 import type { RelayHub, RelayMessage } from "../relay/hub.ts";
 import { notifierFor, notifyTool, type Notifier } from "../notify.ts";
@@ -639,6 +639,8 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
   let relayHub = opts.relay;
   const save = opts.saveConfig ?? saveConfig;
   const notifier = opts.notifier ?? notifierFor(config);
+  /** Who starts what this page starts: the fleet's person, or the config's (else git's email) before Boat is connected. */
+  const person = (): string | undefined => (fleet ? fleet.person : personOf(config));
   const storeLabel = (opts.secrets ?? defaultStore()).label ?? "a file only you can read";
   const report = (what: string) => (e: unknown) => logLine(`${what}: ${(e as Error).message}`);
   const store = opts.coordinators ? new CoordinatorStore(opts.coordinators) : undefined;
@@ -663,7 +665,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
   // A launch takes a minute or more, so whoever asked for it through this page (the form, or a coordinator's
   // fleet_launch) is answered or carries on, and the launch is followed here: the boats list shows the boat
   // starting from the first moment, and one that fails stays listed with the reason instead of never appearing.
-  type Launching = { name: string; harness: string; model?: string; accounts: string[]; sims?: string[]; coordinator?: string; startedAt: number; error?: string; warnings?: string[]; doneAt?: number };
+  type Launching = { name: string; harness: string; model?: string; accounts: string[]; sims?: string[]; coordinator?: string; by?: string; startedAt: number; error?: string; warnings?: string[]; doneAt?: number };
   const launching = new Map<string, Launching>();
   const LAUNCH_NEWS_MS = 10 * 60_000;
   const follow = (entry: Launching, work: Promise<unknown>): void => {
@@ -704,6 +706,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
                     accounts: strings(a.accounts) ?? preset?.accounts ?? [],
                     ...(sims?.length ? { sims } : {}),
                     coordinator: ctx?.coordinator ?? id,
+                    ...(f.person ? { by: f.person } : {}),
                     startedAt: Date.now(),
                   },
                   work,
@@ -854,6 +857,8 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         named: true,
         account: cloud ? account : (account ?? config.coordinator?.account),
         ...(cloud ? { cloud } : {}),
+        // Who started it, kept with it as its boats keep theirs in their `flotilla.by` label.
+        ...(person() ? { person: person() } : {}),
         createdAt: Date.now(),
       },
       memory: {},
@@ -880,6 +885,22 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         target?.channel.relay(m);
       });
     });
+  };
+  /**
+   * On startup, boats from before home labels that this box's own records claim (its coordinators' and the
+   * ones it launched) get its label, and no other boat does; the fleet is listed once that is done.
+   */
+  const adoptOwn = (f: Fleet) => {
+    if (typeof f.adopt !== "function") return;
+    let owned;
+    try {
+      owned = ownedHere(store?.list().map((s) => s.info) ?? []);
+    } catch (e) {
+      return report("reading which boats are this box's")(e);
+    }
+    void f.adopt(owned).then((names) => {
+      if (names.length) logLine(`labelled ${names.length} boat${names.length === 1 ? "" : "s"} from before home labels as this box's: ${names.join(", ")}`);
+    }, report("labelling this box's boats"));
   };
   const initSeats = () => {
     if (!fleet || seatsInitialized) return;
@@ -986,6 +1007,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
   };
   const attachFleet = (connected: Fleet) => {
     fleet = connected;
+    adoptOwn(connected);
     wireNotices(connected);
     const extra = opts.onConnect?.(connected);
     if (extra?.tools) toolsSource = extra.tools;
@@ -1003,6 +1025,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
     startWork(connected);
     problems = undefined;
   };
+  if (fleet) adoptOwn(fleet);
   if (fleet) initSeats();
   wireNotices(fleet);
   wireRelay(relayHub);
@@ -1015,6 +1038,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
       name: seat.info.name,
       goal: seat.info.goal ?? null,
       ...(seat.info.outcome ? { outcome: seat.info.outcome } : {}),
+      ...(seat.info.person ? { person: seat.info.person } : {}),
       busy: seat.channel.busy,
       createdAt: seat.info.createdAt,
     };
@@ -1261,7 +1285,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
     return [
       ...live,
       // A launch with no boat yet, and one that failed before or after it made one: its boat is gone, the reason stays.
-      ...[...launching.values()].filter((l) => !known.has(l.name) && (!l.doneAt || l.error)).map((l) => ({ id: "", name: l.name, state: l.error ? "failed" : "launching", harness: l.harness, model: l.model, accounts: l.accounts, ...(l.sims?.length ? { sims: l.sims } : {}), ...(l.coordinator ? { coordinator: l.coordinator } : {}), ...(l.error ? { error: l.error } : {}) })),
+      ...[...launching.values()].filter((l) => !known.has(l.name) && (!l.doneAt || l.error)).map((l) => ({ id: "", name: l.name, state: l.error ? "failed" : "launching", harness: l.harness, model: l.model, accounts: l.accounts, ...(l.sims?.length ? { sims: l.sims } : {}), ...(l.coordinator ? { coordinator: l.coordinator } : {}), ...(l.by ? { by: l.by } : {}), ...(l.error ? { error: l.error } : {}) })),
     ];
   };
   // The work tree (src/tree.ts) from the coordinators, the boats and the work items. A boats list that
@@ -1285,6 +1309,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         busy: s.channel.busy,
         // Keeps a coordinator's own goal on its info.
         goal: (s.info as { goal?: { text: string; met?: boolean; setAt?: number; metAt?: number } }).goal ?? null,
+        ...(s.info.person ? { person: s.info.person } : {}),
         createdAt: s.info.createdAt,
       })),
       boats: treeBoats,
@@ -1538,7 +1563,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
             return send(res, 400, { error: (e as Error).message });
           }
         }
-        const entry: Launching = { name, harness: checked.plan.harness, model: checked.plan.model, accounts: checked.accounts, ...(checked.sims?.length ? { sims: checked.sims } : {}), coordinator, startedAt: Date.now() };
+        const entry: Launching = { name, harness: checked.plan.harness, model: checked.plan.model, accounts: checked.accounts, ...(checked.sims?.length ? { sims: checked.sims } : {}), coordinator, ...(checked.by ? { by: checked.by } : {}), startedAt: Date.now() };
         follow(entry, Promise.resolve().then(() => run("fleet_launch", launchArgs, { coordinator })));
         return send(res, 202, { boat: name, launching: true, harness: entry.harness, model: entry.model, accounts: entry.accounts, ...(entry.sims?.length ? { sims: entry.sims } : {}) });
       }
