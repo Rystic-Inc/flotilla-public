@@ -71,8 +71,10 @@ Slack
   flotilla slack [status|test|off]
 
 Cloud
-  flotilla cloud up [name] [--type <size>] [--port <n>] [--ttl <minutes>] [--default] [--open]
+  flotilla cloud up [name] [--type <size>] [--max-boats <n>] [--port <n>] [--ttl <minutes>] [--default] [--open]
       Launch (or resume) a long-lived home boat running the page, coordinators, mailbox bridge, and check-ins.
+      --type sizes a new home boat (default: boat.type) and resizes an existing one (stop, then resume on the new size; its disk is kept).
+      --max-boats sets the home boat's boat.maxBoats (saved as cloud.maxBoats, set again on each cloud up).
   flotilla cloud status [--json]                        home boat status, service health, and persistence
   flotilla cloud open [--tree] [--forward] [--port <n>] [--no-open]   open the authenticated cloud page (--tree: the work tree)
   flotilla cloud down [--snapshot <name>] [--delete]    stop the home boat (keeps Boat disk snapshot) or --delete
@@ -145,6 +147,7 @@ async function main(argv: string[]): Promise<void> {
       rules: { type: "string" },
       replace: { type: "boolean" },
       type: { type: "string" },
+      "max-boats": { type: "string" },
       ttl: { type: "string" },
       task: { type: "string" },
       wait: { type: "boolean" },
