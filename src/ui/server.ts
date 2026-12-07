@@ -52,9 +52,11 @@ import { removePack, savePack, setDefaultPack } from "../packs.ts";
 import { accountEnv, checkSetup, isUnsetPlaceholder, problemOf as configProblemOf } from "../setup.ts";
 import { findRysticAccount, isRysticEnabled, simulatorCatalog, type SimulatorUi } from "../simulators.ts";
 import { asActor } from "../audit.ts";
-import { logLine, redact } from "../redact.ts";
+import { logLine, redact, redactDeep } from "../redact.ts";
 import { fleetToolsFor, type FleetTool, type ToolContext } from "../tools.ts";
 import type { UsageTracker } from "../usage/tracker.ts";
+import { WORK_STATES, WorkStore, isWorkState, type ItemChange, type PullRequest, type WorkItem, type WorkState } from "../work.ts";
+import { WORK_SYNC_SECONDS, WorkTracker, type WorkTrackerOptions } from "../work-tracker.ts";
 
 const PAGE = new URL("./index.html", import.meta.url);
 
@@ -563,6 +565,12 @@ export interface UiOptions {
   tools?: FleetTool[] | (() => FleetTool[]);
   /** Usage is tracked and shown when this is given. */
   usage?: UsageTracker;
+  /** The work items; the default is the fleet's (`~/.config/flotilla/work.json`). */
+  work?: WorkStore;
+  /** Moves work items from Boat and GitHub while the page runs; `flotilla up` turns it on, tests give their own GitHub. */
+  trackWork?: boolean | Pick<WorkTrackerOptions, "github">;
+  /** How often work items are moved; the default is WORK_SYNC_SECONDS. */
+  workSyncMs?: number;
   /** Writes the config after the page changes it; the default is the config file. */
   saveConfig?: (config: Config) => void;
   /** Where a secret typed into the page is kept; the default is the OS secret store (or a 0600 file). */
@@ -617,6 +625,8 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
   let toolsSource: FleetTool[] | (() => FleetTool[]) = opts.tools ?? (() => fleetToolsFor(config));
   const currentTools = () => (typeof toolsSource === "function" ? toolsSource() : toolsSource);
   let usage = opts.usage;
+  let defaultWork: WorkStore | undefined;
+  const workStore = (): WorkStore => opts.work ?? fleet?.work ?? (defaultWork ??= new WorkStore());
   let relayHub = opts.relay;
   const save = opts.saveConfig ?? saveConfig;
   const notifier = opts.notifier ?? notifierFor(config);
@@ -778,9 +788,78 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
     for (const state of store?.list() ?? []) open(state);
     if (!seats.size) create();
   };
+  // Work items move from what the page sees: a boat's turn, a needs-you (or notify_person naming the boat), a pull request on GitHub.
+  let workTracker: WorkTracker | undefined;
+  let workTimer: NodeJS.Timeout | undefined;
+  /** News of items' pull requests merged or closed, per coordinator, until it reaches the coordinator. */
+  const workNews = new Map<string, string[]>();
+  /** An item's pull request merged or closed: a line for its coordinator, on its page now and as a check-in when it can take one. */
+  const queueWorkNews = (item: WorkItem, pr: PullRequest) => {
+    const seat = seats.get(item.coordinator ?? "") ?? (item.coordinator ? undefined : latest());
+    if (!seat) return;
+    const line = `- ${item.title} (${item.id}): pull request #${pr.number} ${pr.state === "merged" ? "merged" : "closed without merging"} (${pr.url})`;
+    seat.channel.note(line.slice(2));
+    const lines = workNews.get(seat.info.id) ?? [];
+    workNews.set(seat.info.id, [...lines, line].slice(-20));
+  };
+  /** Sends each coordinator its waiting news; what it cannot take now waits for the next pass. */
+  const sendWorkNews = () => {
+    for (const [id, lines] of workNews) {
+      const seat = seats.get(id);
+      if (!seat) {
+        workNews.delete(id);
+        continue;
+      }
+      const list = lines.join("\n");
+      const sent = seat.channel.news(
+        `[check-in] News from your work items while you work. This is the page, not the person.\n${list}\n\nSee what it means for your plan and what the person asked for (work_list), then go back to what you were doing.`,
+        `[check-in] News from your work items. This is the page, not the person.\n${list}\n\nLook at your plan (work_list) and what the person asked for, and record what this changes: if it is now done, say so and mark it done; if not, say what is left. Do not launch or stop boats.`,
+      );
+      if (sent) workNews.delete(id);
+    }
+  };
+  const workGlance = async (boats: BoatInfo[]): Promise<Glance[]> => {
+    const gs = await glance(boats);
+    return gs.map((g) => {
+      const b = boats.find((x) => x.name === g.name);
+      return !g.working && g.status !== "failed" && g.status !== "stopped" && mentionsBoat(notifiedText(b?.coordinator), g.name) ? { ...g, status: "needs_you" as const } : g;
+    });
+  };
+  const startWork = (f: Fleet | undefined) => {
+    clearTimeout(workTimer);
+    workTracker?.dispose();
+    workTracker = undefined;
+    if (!f || !opts.trackWork) return;
+    workTracker = new WorkTracker(f, {
+      ...(typeof opts.trackWork === "object" ? opts.trackWork : {}),
+      glance: workGlance,
+      launching: () => [...launching.values()].filter((l) => !l.doneAt).map((l) => l.name),
+      log: logLine,
+      onPrFinished: queueWorkNews,
+    });
+    const tracker = workTracker;
+    const every = opts.workSyncMs ?? WORK_SYNC_SECONDS * 1000;
+    const tick = () => {
+      if (closing || workTracker !== tracker) return;
+      void tracker
+        .sync()
+        .catch(report("work items"))
+        .finally(() => {
+          if (workTracker === tracker) sendWorkNews();
+          if (!closing && workTracker === tracker) (workTimer = setTimeout(tick, every)).unref();
+        });
+    };
+    (workTimer = setTimeout(tick, 0)).unref();
+  };
   const startUsageSweep = () => {
     if (sweep) clearInterval(sweep);
-    sweep = usage ? setInterval(() => void usage?.collect().catch(() => {}), USAGE_SWEEP_MS) : undefined;
+    sweep =
+      usage || opts.trackWork
+        ? setInterval(() => {
+            void usage?.collect().catch(() => {});
+            void workTracker?.sweep().catch(report("reading boats' branches"));
+          }, USAGE_SWEEP_MS)
+        : undefined;
     sweep?.unref();
   };
   /** What Flotilla did to a boat on its own reaches the boat's coordinator: on its page, and as news. */
@@ -817,6 +896,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
       seatsInitialized = false;
     }
     initSeats();
+    startWork(connected);
     problems = undefined;
   };
   if (fleet) initSeats();
@@ -1011,6 +1091,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
     const re = new RegExp(`(?<![a-z0-9-])${esc}(?![a-z0-9-])`, "i");
     return texts.some((t) => re.test(t));
   };
+  startWork(fleet);
   // Reading a boat's history is a call to Boat per boat. One is in flight per boat however many pages ask,
   // and the boats list never waits long for it: a boat that is slow or cannot be read still shows, with its
   // last reading, so one such boat does not hold back (or hide) the rest of the list or a boat just launched.
@@ -1252,7 +1333,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         const name = String(body.name ?? "").trim() || (await fleet.freeName(String(body.model ?? body.agent ?? body.harness ?? "boat").split(":").at(-1)!));
         if (launching.has(name) && !launching.get(name)!.doneAt) return send(res, 409, { error: `${name} is already launching` });
         const launchArgs: Record<string, unknown> = { name };
-        for (const k of ["agent", "harness", "model", "effort", "accounts", "pack", "sims", "task", "type"] as const) {
+        for (const k of ["agent", "harness", "model", "effort", "accounts", "pack", "sims", "task", "type", "item"] as const) {
           if (body[k] !== undefined) launchArgs[k] = body[k];
         }
         if (body.network !== undefined) {
@@ -1733,6 +1814,50 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         return send(res, 200, { tracked: true, budget: config.budget ?? null, ...(await usage.report(days, fresh)), coordinators: [...seats.values()].map(viewOf) });
       }
 
+      if (path === "/api/work" && req.method === "GET") {
+        const coordinator = url.searchParams.get("coordinator") ?? undefined;
+        const state = (url.searchParams.get("state") ?? undefined) as WorkState | undefined;
+        if (state && !isWorkState(state)) return send(res, 400, { error: `state must be one of ${WORK_STATES.join(", ")}` });
+        return send(res, 200, { items: redactDeep(workStore().list({ ...(coordinator ? { coordinator } : {}), ...(state ? { state } : {}) })) });
+      }
+      if (path === "/api/work" && req.method === "POST") {
+        const body = await readJson(req);
+        const list = Array.isArray(body.items) ? body.items : [body];
+        try {
+          const made = workStore().add(
+            list.map((i: Record<string, unknown>) => ({
+              title: String(i.title ?? ""),
+              ...(typeof i.group === "string" ? { group: i.group } : {}),
+              ...(typeof i.goal === "string" ? { goal: i.goal } : {}),
+              ...(typeof i.notes === "string" ? { notes: i.notes } : {}),
+              ...(typeof i.coordinator === "string" && i.coordinator ? { coordinator: i.coordinator } : {}),
+              ...(i.state !== undefined ? { state: i.state as WorkState } : {}),
+            })),
+            "person",
+          );
+          return send(res, 200, { items: made });
+        } catch (e) {
+          return send(res, 400, { error: (e as Error).message });
+        }
+      }
+      const workMatch = /^\/api\/work\/([a-z0-9]+)$/.exec(path);
+      if (workMatch && req.method === "POST") {
+        const body = await readJson(req);
+        const change: ItemChange = {};
+        for (const k of ["title", "group", "goal", "notes"] as const) if (typeof body[k] === "string") change[k] = body[k];
+        if (body.state !== undefined) change.state = body.state;
+        try {
+          return send(res, 200, workStore().update(workMatch[1], change, "person", typeof body.why === "string" ? body.why : undefined));
+        } catch (e) {
+          return send(res, /no work item/.test((e as Error).message) ? 404 : 400, { error: (e as Error).message });
+        }
+      }
+      if (workMatch && req.method === "DELETE") {
+        if (!workStore().get(workMatch[1])) return send(res, 404, { error: `no work item ${workMatch[1]}` });
+        workStore().remove(workMatch[1]);
+        return send(res, 200, { removed: workMatch[1] });
+      }
+
       if (path === "/api/relay/messages" && req.method === "GET") {
         return send(res, 200, relayHub ? await relayHub.recent() : []);
       }
@@ -1781,6 +1906,8 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
     close: () =>
       new Promise<void>((resolve) => {
         closing = true;
+        clearTimeout(workTimer);
+        workTracker?.dispose();
         relayOff?.();
         clearInterval(sweep);
         clearTimeout(lookTimer);

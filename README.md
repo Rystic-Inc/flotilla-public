@@ -523,6 +523,50 @@ Each person sets this up for themselves, since the messages go to them. One
 workspace can share one app: whoever made it can hand out its bot token, and
 each person runs `setup` with it.
 
+## Work items
+
+Boats are deleted when they stop, so flotilla keeps the work itself in
+`~/.config/flotilla/work.json` (on the home boat under `flotilla cloud`). An
+item is one piece of work and a boat is a run on it. Each item has a title, a group (the
+branch of the plan it sits on), its coordinator and goal, the boats that ran
+on it, its git branch and pull request, notes, and a history of its states:
+
+- **left**: planned, no boat has started it
+- **now**: a boat on it is running a turn (a boat still being set up leaves
+  the item as it was)
+- **you**: it waits on you: a boat needs you (or the coordinator's
+  `notify_person` named it), its pull request is open for review, its pull
+  requests were all closed without merging (redo it, or set it done to drop
+  it), or its boats ended with no pull request
+- **done**: none of its pull requests is open and one was merged
+
+An item keeps every pull request its boats opened. The newest open one decides its state, and while any is open the item is not done.
+
+A coordinator records its plan with `work_add` before it launches, and names
+the item in `fleet_launch` (a launch with none gets an item named after the
+boat). The boat carries it in its `flotilla.item` label, and a boat it launches
+carries the same one. While the page runs, items move on their own every 15
+seconds from what Boat and GitHub show. GitHub is read with `GH_TOKEN`,
+`GITHUB_TOKEN`, a github account, or your `gh` login. A boat's branches, and the pull request from each (a boat may push
+several and leave the earlier ones; a pull request counts only when its head
+commit was made in the boat, so a branch name another boat or run also used
+does not cross over), are read from the boat before `flotilla stop` deletes it, when a turn ends, and every five
+minutes, and they stay on the item after the boat is gone. When an item's pull request is merged or closed, the page tells the
+item's coordinator in a `[check-in]` naming the item and the pull request, so
+a coordinator whose turn has ended hears it and can record what it finishes.
+
+A coordinator changes only its own items (`work_update`). You can change any
+item: on the page through `/api/work`, or from a terminal. A state you set
+stays until Boat or GitHub show something new. A turn running, or a pull
+request's state, overrides it at the next look:
+
+```bash
+flotilla work                                  # every item, its state, boats and pull request
+flotilla work add "Checkout page" --group Checkout
+flotilla work set w1a2b3c --state done --note "no PR needed"
+flotilla launch api --agent claude --item w1a2b3c --task "…"
+```
+
 ## Usage and limits
 
 The page's **Usage** tab and `flotilla usage [--days <n>] [--json]` show, per

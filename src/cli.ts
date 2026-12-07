@@ -22,7 +22,7 @@ Boats
                   [--effort <level>] [--sim <name>]... [--task "<first prompt>"] [--wait]
                   [--pack <pack>|none] [--type small|default|large|xlarge] [--ttl <minutes>]
                   [--network allow|open|deny] [--allow-host <host>]... [--allow-env-files]
-                  [--coordinator <id>]
+                  [--coordinator <id>] [--item <work item id>]
       Give any of agent, model and account; the rest follows from it.
       flotilla launch --model neon --task "…"          Gemini 4 Neon, on your Google account
       flotilla launch api --agent claude --account claude-plan
@@ -38,6 +38,12 @@ Boats
   flotilla exec <name> "<command>"
   flotilla network <name> <allow|open|deny> [--allow-host <host>]...  change a boat's outbound network policy
   flotilla stop <name> | --all
+
+Work items (the plan, and each boat's branch and pull request after the boat is gone)
+  flotilla work [ls] [--coordinator <id>] [--state left|now|you|done] [--json]
+  flotilla work add "<title>" [--group <name>] [--goal <text>] [--note <text>] [--coordinator <id>]
+  flotilla work set <id> [--state left|now|you|done] [--title <t>] [--group <g>] [--goal <g>] [--note <n>]
+  flotilla work rm <id>
 
 Accounts and models
   flotilla account [ls]                                 your accounts and whether each is ready
@@ -160,6 +166,11 @@ async function main(argv: string[]): Promise<void> {
       user: { type: "string" },
       channel: { type: "string" },
       coordinator: { type: "string" },
+      item: { type: "string" },
+      title: { type: "string" },
+      group: { type: "string" },
+      goal: { type: "string" },
+      state: { type: "string" },
       network: { type: "string" },
       "allow-host": { type: "string", multiple: true },
       "allow-env-files": { type: "boolean" },
@@ -196,6 +207,7 @@ async function main(argv: string[]): Promise<void> {
     const setup = await import("./setup.ts");
     return (await import("./slack-setup.ts")).slackCommand(setup.ensureConfig(), positionals, values);
   }
+  if (command === "work") return workCommand(positionals, values);
   if (command === "doctor") return (await import("./setup.ts")).doctorCommand();
   if (command === "models") return (await import("./setup.ts")).modelsCommand(positionals[0], values);
   if (command === "install") return (await import("./setup.ts")).installCommand(positionals[0]);
@@ -338,6 +350,7 @@ async function main(argv: string[]): Promise<void> {
         relay: relay?.hub,
         tools: () => [...fleetToolsFor(config), ...extraTools()],
         usage,
+        trackWork: true,
         coordinators: COORDINATORS_DIR,
         legacyCoordinator: COORDINATOR_STATE_PATH,
         onConnect: (connected) => {
@@ -523,6 +536,8 @@ async function main(argv: string[]): Promise<void> {
   const tools = [...baseTools, ...relayTools(relay)];
   // Made for every command, so a boat stopped from anywhere is read before it goes.
   const usage = new (await import("./usage/tracker.ts")).UsageTracker(fleet);
+  // And its branch and pull request go on its work item.
+  new (await import("./work-tracker.ts")).WorkTracker(fleet);
   const name = positionals[0];
   const need = (what: string, v: string | undefined): string => v ?? fail(`${command} needs ${what}`);
   const tool = (n: string) => baseTools.find((t) => t.name === n)!;
@@ -560,6 +575,7 @@ async function main(argv: string[]): Promise<void> {
         ttlSeconds: values.ttl ? Math.round(Number(values.ttl) * 60) : undefined,
         task: values.task,
         coordinator: values.coordinator,
+        ...(values.item ? { item: values.item } : {}),
         network: values.network as "allow" | "open" | "deny" | undefined,
         networkAllow: values["allow-host"],
         allowEnvFiles: values["allow-env-files"],
@@ -652,6 +668,46 @@ async function main(argv: string[]): Promise<void> {
       return (await import("./mcp.ts")).serveMcp(fleet, tools);
     default:
       fail(`unknown command ${command}. Run \`flotilla help\`.`);
+  }
+}
+
+/** `flotilla work`: the work items on this machine, read and changed without Boat. */
+async function workCommand(positionals: string[], values: Record<string, string | boolean | string[] | undefined>): Promise<void> {
+  const { WorkStore, isWorkState, WORK_STATES } = await import("./work.ts");
+  const store = new WorkStore();
+  const str = (k: string) => (typeof values[k] === "string" ? (values[k] as string) : undefined);
+  const state = str("state");
+  if (state !== undefined && !isWorkState(state)) fail(`--state must be one of ${WORK_STATES.join(", ")}`);
+  const out = (v: unknown) => void process.stdout.write(toText(v) + "\n");
+  const [sub = "ls", ...args] = positionals;
+  switch (sub) {
+    case "ls": {
+      const items = store.list({ ...(str("coordinator") ? { coordinator: str("coordinator") } : {}), ...(state ? { state } : {}) });
+      if (values.json) return out(items);
+      if (!items.length) return void process.stdout.write("no work items.\n");
+      process.stdout.write(`${"id".padEnd(9)} ${"state".padEnd(5)} ${"group".padEnd(18)} ${"title".padEnd(32)} ${"boats".padEnd(20)} pull request\n`);
+      for (const i of items) {
+        const pr = i.pr ? `${i.pr.url} (${i.pr.state})` : i.branch ? `branch ${i.branch}` : "";
+        process.stdout.write(`${i.id.padEnd(9)} ${i.state.padEnd(5)} ${i.group.slice(0, 18).padEnd(18)} ${i.title.slice(0, 32).padEnd(32)} ${i.boats.join(",").slice(0, 20).padEnd(20)} ${pr}\n`);
+      }
+      return;
+    }
+    case "add": {
+      const title = args.join(" ").trim() || str("title") || fail('work add needs a title: flotilla work add "<title>"');
+      return out(store.add([{ title, group: str("group"), goal: str("goal"), notes: str("note"), coordinator: str("coordinator"), ...(state ? { state } : {}) }]));
+    }
+    case "set": {
+      const id = args[0] ?? fail("work set needs an item id");
+      return out(store.update(id, { title: str("title"), group: str("group"), goal: str("goal"), notes: str("note"), ...(state ? { state } : {}) }, "person"));
+    }
+    case "rm": {
+      const id = args[0] ?? fail("work rm needs an item id");
+      if (!store.get(id)) fail(`no work item ${id}`);
+      store.remove(id);
+      return void process.stdout.write(`removed ${id}\n`);
+    }
+    default:
+      fail(`unknown work command ${sub}. Run \`flotilla help\`.`);
   }
 }
 

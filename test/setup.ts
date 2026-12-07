@@ -5,3 +5,4 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 process.env.FLOTILLA_AUDIT_DIR ??= mkdtempSync(join(tmpdir(), "flotilla-test-audit-"));
+process.env.FLOTILLA_WORK ??= join(mkdtempSync(join(tmpdir(), "flotilla-test-work-")), "work.json");

@@ -1,0 +1,616 @@
+// Moves work items on their own from what flotilla sees on Boat and GitHub,
+// and keeps each boat's git branch and pull request on its item before the
+// boat is gone. The page runs one pass every few seconds; a boat is read for
+// its branch before `fleet stop` deletes it and on the usage sweep.
+import { execFile } from "node:child_process";
+import { quietly } from "./audit.ts";
+import { glanceFleet, type Glance } from "./checkin.ts";
+import type { BoatInfo, Fleet } from "./fleet.ts";
+import type { PullRequest, WorkItem, WorkState, WorkStore } from "./work.ts";
+
+/** How often the page moves items, by default. */
+export const WORK_SYNC_SECONDS = 15;
+
+/** What a pull request is, from GitHub. */
+export interface GitHubReader {
+  pull(repo: string, number: number): Promise<PullRequest | undefined>;
+  /**
+   * The newest pull request from this branch, open or not, opened at or after
+   * `since` (ms) when given, and, when `commits` is given, whose head commit is
+   * one of them: a branch name alone may be another boat's or another run's.
+   */
+  pullForBranch(repo: string, branch: string, since?: number, commits?: ReadonlySet<string>): Promise<PullRequest | undefined>;
+}
+
+/** A git branch a boat's repository is on. */
+export interface BoatBranch {
+  repo: string;
+  branch: string;
+}
+
+/** What a boat's clones show: their work branches, and per repository the commits made in them. */
+export interface BoatGit {
+  branches: BoatBranch[];
+  commits: Map<string, Set<string>>;
+}
+
+const PR_URL_RE = /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/;
+const DEFAULT_BRANCHES = new Set(["main", "master", "trunk", "develop", "HEAD", ""]);
+
+export function parsePrUrl(url: string): { repo: string; number: number; url: string } | undefined {
+  const m = PR_URL_RE.exec(url);
+  return m ? { repo: m[1], number: Number(m[2]), url: `https://github.com/${m[1]}/pull/${m[2]}` } : undefined;
+}
+
+/** `owner/name` from a git remote, whichever form; any credentials in it are dropped. */
+export function repoOfRemote(remote: string): string | undefined {
+  const m = /github\.com[:/]+([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(remote.trim());
+  return m ? `${m[1]}/${m[2]}` : undefined;
+}
+
+/**
+ * Lists, per repository under the boat's home, the branch it is on and the
+ * other local branches newest first, as `remote<TAB>branch` lines; the
+ * branches it has on the remote as `remote<TAB>~branch<TAB>commit` (a boat may
+ * push under another name than its local branch's); and the commits on its
+ * branches that are not on the remote's default branch, as
+ * `remote<TAB>@<TAB>commit`. Only the repository's `owner/name` is kept from
+ * the remote.
+ */
+export const BOAT_BRANCHES_SCRIPT = [
+  "for g in $(find ~ -maxdepth 4 -name .git -not -path '*/node_modules/*' 2>/dev/null | head -20); do",
+  '  r=$(dirname "$g"); u=$(git -C "$r" remote get-url origin 2>/dev/null | sed -E "s|//[^@/]*@|//|") || continue;',
+  '  printf "%s\\t%s\\n" "$u" "$(git -C "$r" rev-parse --abbrev-ref HEAD 2>/dev/null)";',
+  '  git -C "$r" for-each-ref --sort=-committerdate --format="%(refname:short)" refs/heads 2>/dev/null | head -10 | while read -r b; do printf "%s\\t%s\\n" "$u" "$b"; done;',
+  '  git -C "$r" for-each-ref --sort=-committerdate --format="%(refname:lstrip=3) %(objectname)" refs/remotes/origin 2>/dev/null | head -30 | while read -r b c; do printf "%s\\t~%s\\t%s\\n" "$u" "$b" "$c"; done;',
+  '  d=$(git -C "$r" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null);',
+  '  git -C "$r" rev-list -n 200 HEAD --branches ${d:+--not "$d"} 2>/dev/null | while read -r c; do printf "%s\\t@\\t%s\\n" "$u" "$c"; done;',
+  "done",
+].join("\n");
+
+/**
+ * The script's output: every work branch once, a repository's current one
+ * first (default branches left out), and the commits made in each
+ * repository. A branch on the remote counts only when it points at one of the
+ * boat's own commits, so another boat's branch it fetched is not its work.
+ */
+export function readBoatGit(stdout: string): BoatGit {
+  const branches: BoatBranch[] = [];
+  const commits = new Map<string, Set<string>>();
+  const remoteRefs: { repo: string; branch: string; commit: string }[] = [];
+  const add = (repo: string, b: string) => {
+    if (!DEFAULT_BRANCHES.has(b) && !branches.some((x) => x.repo === repo && x.branch === b)) branches.push({ repo, branch: b });
+  };
+  for (const line of stdout.split("\n")) {
+    const [remote, field, commit] = line.split("\t");
+    const repo = remote ? repoOfRemote(remote) : undefined;
+    const b = field?.trim() ?? "";
+    if (!repo) continue;
+    if (b === "@") {
+      if (!commits.has(repo)) commits.set(repo, new Set());
+      if (commit?.trim()) commits.get(repo)!.add(commit.trim());
+    } else if (b.startsWith("~")) {
+      if (commit?.trim()) remoteRefs.push({ repo, branch: b.slice(1), commit: commit.trim() });
+    } else {
+      add(repo, b);
+    }
+  }
+  for (const r of remoteRefs) if (commits.get(r.repo)?.has(r.commit)) add(r.repo, r.branch);
+  return { branches, commits };
+}
+
+/** Every work branch in the script's output, once each, a repository's current one first; default branches are left out. */
+export function boatBranches(stdout: string): BoatBranch[] {
+  return readBoatGit(stdout).branches;
+}
+
+/** The work branch in the script's output: the first one that is not a default branch. */
+export function parseBoatBranches(stdout: string): BoatBranch | undefined {
+  return boatBranches(stdout)[0];
+}
+
+type GhPull = { html_url: string; number: number; state: string; draft?: boolean; created_at?: string; merged_at: string | null; closed_at: string | null; head?: { ref?: string; sha?: string } };
+type GhCheckRuns = { check_runs?: { status: string; conclusion: string | null }[] };
+type GhStatus = { state?: string; statuses?: unknown[] };
+
+/** One word for a commit's checks and statuses: failing if any failed, pending if any still run, green if all passed; none at all is undefined. */
+export function checksOf(runs: GhCheckRuns | undefined, status: GhStatus | undefined): PullRequest["checks"] {
+  const list = runs?.check_runs ?? [];
+  const hasStatuses = Boolean(status?.statuses?.length);
+  if (!list.length && !hasStatuses) return undefined;
+  const bad = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
+  if (list.some((r) => r.conclusion && bad.has(r.conclusion)) || (hasStatuses && (status!.state === "failure" || status!.state === "error"))) return "failing";
+  if (list.some((r) => r.status !== "completed") || (hasStatuses && status!.state === "pending")) return "pending";
+  return "green";
+}
+
+function toPull(repo: string, p: GhPull, now: number): PullRequest {
+  return {
+    url: p.html_url,
+    repo,
+    number: p.number,
+    state: p.merged_at ? "merged" : p.state === "closed" ? "closed" : "open",
+    ...(p.head?.ref ? { branch: p.head.ref } : {}),
+    ...(p.head?.sha ? { head: p.head.sha } : {}),
+    ...(p.draft ? { draft: true } : {}),
+    ...(p.created_at ? { createdAt: p.created_at } : {}),
+    ...(p.merged_at ? { mergedAt: p.merged_at } : {}),
+    ...(p.closed_at ? { closedAt: p.closed_at } : {}),
+    checkedAt: now,
+  };
+}
+
+/** Where the GitHub token comes from; `forget` drops one GitHub refused, so the next read looks again. */
+export interface TokenSource {
+  (): Promise<string | undefined>;
+  forget?: () => void;
+}
+
+/**
+ * Asks GitHub's REST API, with a token when there is one (a public repository
+ * needs none). Each answer is kept with its ETag and asked for again
+ * conditionally, so an unchanged pull request costs no rate limit. When GitHub
+ * says the limit is spent, reads stop until it resets.
+ */
+export function githubReader(token: TokenSource, fetchImpl: typeof fetch = fetch, now: () => number = Date.now): GitHubReader {
+  const cache = new Map<string, { etag: string; body: unknown }>();
+  let pausedUntil = 0;
+  const get = async (path: string): Promise<unknown> => {
+    if (now() < pausedUntil) throw new Error(`GitHub's rate limit is spent until ${new Date(pausedUntil).toISOString()}`);
+    const t = await token();
+    const hit = cache.get(path);
+    const res = await fetchImpl(`https://api.github.com${path}`, {
+      headers: {
+        accept: "application/vnd.github+json",
+        "user-agent": "flotilla",
+        ...(t ? { authorization: `Bearer ${t}` } : {}),
+        ...(hit ? { "if-none-match": hit.etag } : {}),
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.status === 304 && hit) return hit.body;
+    if (res.status === 404) return undefined;
+    if (res.status === 401) token.forget?.();
+    if ((res.status === 403 || res.status === 429) && (res.headers.get("x-ratelimit-remaining") === "0" || res.headers.has("retry-after"))) {
+      const reset = Number(res.headers.get("x-ratelimit-reset")) * 1000;
+      const retry = Number(res.headers.get("retry-after")) * 1000;
+      pausedUntil = reset > now() ? reset : now() + (retry > 0 ? retry : 60_000);
+    }
+    if (!res.ok) throw new Error(`GitHub ${path.split("?")[0]}: HTTP ${res.status}`);
+    const body = await res.json();
+    const etag = res.headers.get("etag");
+    if (etag) cache.set(path, { etag, body });
+    return body;
+  };
+  // An open pull request's checks are read with it; a finished one's no longer matter.
+  const withChecks = async (repo: string, p: GhPull | undefined): Promise<PullRequest | undefined> => {
+    if (!p) return undefined;
+    const pr = toPull(repo, p, now());
+    if (pr.state !== "open" || !p.head?.sha) return pr;
+    const [runs, status] = await Promise.all([
+      get(`/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=100`).catch(() => undefined) as Promise<GhCheckRuns | undefined>,
+      get(`/repos/${repo}/commits/${p.head.sha}/status`).catch(() => undefined) as Promise<GhStatus | undefined>,
+    ]);
+    const checks = checksOf(runs, status);
+    return checks ? { ...pr, checks } : pr;
+  };
+  return {
+    async pull(repo, number) {
+      return withChecks(repo, (await get(`/repos/${repo}/pulls/${number}`)) as GhPull | undefined);
+    },
+    async pullForBranch(repo, branch, since, commits) {
+      const owner = repo.split("/")[0];
+      const list = (await get(`/repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=5&head=${encodeURIComponent(`${owner}:${branch}`)}`)) as GhPull[] | undefined;
+      // A branch name is reused across runs; a pull request opened before the item was planned is an earlier run's.
+      // The same branch name may be another boat's, into another base: with the boat's commits, only one of them is its own.
+      const p = list?.find((x) => (!since || !x.created_at || Date.parse(x.created_at) >= since) && (!commits || Boolean(x.head?.sha && commits.has(x.head.sha))));
+      return withChecks(repo, p);
+    },
+  };
+}
+
+/** The GitHub token on this machine: GH_TOKEN or GITHUB_TOKEN, a github account in the config, or the gh CLI's login. One not found is looked for again after a while. */
+export function githubToken(fleet: Fleet, env: NodeJS.ProcessEnv = process.env): TokenSource {
+  let found: string | undefined;
+  let lookedAt = 0;
+  const source: TokenSource = async () => {
+    if (found) return found;
+    if (Date.now() - lookedAt < 5 * 60_000) return undefined;
+    lookedAt = Date.now();
+    let token = env.GH_TOKEN || env.GITHUB_TOKEN || undefined;
+    if (!token) {
+      for (const [name, a] of Object.entries(fleet.config.accounts)) {
+        if (a.vendor !== "github") continue;
+        try {
+          const vars = fleet.accountEnv([name]);
+          token = vars.GH_TOKEN || vars.GITHUB_TOKEN;
+        } catch {
+          // An account whose secret cannot be read is passed over.
+        }
+        if (token) break;
+      }
+    }
+    if (!token) {
+      token = await new Promise<string | undefined>((resolve) =>
+        execFile("gh", ["auth", "token"], { timeout: 10_000 }, (err, stdout) => resolve(err ? undefined : stdout.trim() || undefined)),
+      );
+    }
+    found = token;
+    return token;
+  };
+  source.forget = () => {
+    found = undefined;
+    lookedAt = 0;
+  };
+  return source;
+}
+
+/** The state evidence gives an item, why, and whether it overrides a state set by hand; `unlessDone` leaves a hand-set `done` alone. */
+export interface DerivedState {
+  state: WorkState;
+  why: string;
+  firm: boolean;
+  unlessDone?: boolean;
+}
+
+/** What flotilla sees of one item at one moment. */
+export interface ItemEvidence {
+  /** The item's boats that still exist, with how each looks. */
+  live: { boat: BoatInfo; glance?: Glance }[];
+  /** Every pull request of the item; `pr` alone is the same as a list of one. */
+  prs?: PullRequest[];
+  pr?: PullRequest;
+  /** The moment it was seen (ms); the default is now. */
+  now?: number;
+}
+
+/** A boat that has had no turn this long after it was made is idle, not starting. */
+export const QUIET_BOAT_MS = 10 * 60_000;
+/** A boat put on an item this recently, that Boat does not list yet, is still being made by some process. */
+export const LAUNCH_GRACE_MS = 10 * 60_000;
+/** A finished item's closed pull request is asked about again this often, in case it is reopened. */
+export const DONE_RECHECK_MS = 5 * 60_000;
+/** The most other pull requests a boat links that are tried for one item in a pass. */
+const MAX_LINKED = 3;
+
+/** The pull request that decides an item's state: the newest open one, else the newest merged, else the newest closed. */
+export function decidingPr(prs: PullRequest[]): PullRequest | undefined {
+  const newest = (state: PullRequest["state"]) =>
+    prs.filter((p) => p.state === state).sort((x, y) => (x.createdAt ?? "").localeCompare(y.createdAt ?? "") || x.number - y.number).at(-1);
+  return newest("open") ?? newest("merged") ?? newest("closed");
+}
+
+/**
+ * The state the evidence says an item is in; the first rule that holds wins.
+ * None of its pull requests open and one merged is `done`. A boat on it running a
+ * turn is `now` (as Boat has it: a conversation mid-turn). A boat that needs
+ * the person, an open pull request no boat is working on, pull requests all
+ * closed without merging, and boats that ended without a pull request are
+ * `you`. An item no boat has run on is
+ * `left`. A boat still being set up, or one that could not be read, says
+ * nothing yet: the item holds its state (undefined). `firm` evidence (a pull
+ * request's state, a turn running) overrides a state a person or coordinator
+ * set; the rest only moves an item when it changes.
+ */
+export function deriveState(item: Pick<WorkItem, "boats">, e: ItemEvidence): DerivedState | undefined {
+  const prs = e.prs ?? (e.pr ? [e.pr] : []);
+  const open = prs.filter((p) => p.state === "open");
+  const pr = decidingPr(prs);
+  if (pr?.state === "merged" && !open.length) return { state: "done", why: `pull request #${pr.number} merged`, firm: true };
+  const working = e.live.find((l) => l.glance?.working);
+  if (working) return { state: "now", why: `${working.boat.name} is working`, firm: true };
+  const needs = e.live.find((l) => l.glance?.status === "needs_you");
+  if (needs) return { state: "you", why: `${needs.boat.name} needs you${needs.glance?.reason ? `: ${needs.glance.reason}` : ""}`, firm: false };
+  const young = (b: BoatInfo) => !b.createdAt || (e.now ?? Date.now()) - Date.parse(b.createdAt) < QUIET_BOAT_MS;
+  if (e.live.some((l) => l.boat.state === "launching" || !l.glance || (!l.glance.events && l.glance.status !== "failed" && young(l.boat)))) return undefined;
+  if (pr?.state === "open") return { state: "you", why: `pull request #${pr.number} is open for review`, firm: true };
+  // Closed without merging is not finished: the person redoes it or drops it, and a `done` they set then stays.
+  if (pr?.state === "closed") return { state: "you", why: `pull request #${pr.number} closed without merging`, firm: true, unlessDone: true };
+  if (e.live.length) {
+    const failed = e.live.find((l) => l.glance?.status === "failed");
+    return { state: "you", why: failed ? `${failed.boat.name} failed${failed.glance?.reason ? `: ${failed.glance.reason}` : ""}` : `${e.live.map((l) => l.boat.name).join(", ")} stopped working with no pull request`, firm: false };
+  }
+  if (item.boats.length) return { state: "you", why: `${item.boats.at(-1)} is gone with no pull request`, firm: false };
+  return { state: "left", why: "not started", firm: false };
+}
+
+export interface WorkTrackerOptions {
+  github?: GitHubReader;
+  /** Reads boats as the page sees them (with notify_person counted); the default reads Boat. */
+  glance?: (boats: BoatInfo[]) => Promise<Glance[]>;
+  /** Boats being set up right now, which Boat may not list yet or which have no events. */
+  launching?: () => string[];
+  log?: (line: string) => void;
+  now?: () => number;
+  /** A pull request of an item was merged or closed (or first found so): the page tells the item's coordinator. */
+  onPrFinished?: (item: WorkItem, pr: PullRequest) => void;
+}
+
+/** Keeps items in step with Boat and GitHub. */
+export class WorkTracker {
+  readonly fleet: Fleet;
+  private github: GitHubReader;
+  private glance: (boats: BoatInfo[]) => Promise<Glance[]>;
+  private launching: () => string[];
+  private log: (line: string) => void;
+  private onPrFinished: (item: WorkItem, pr: PullRequest) => void;
+  private now: () => number;
+  private inflight: Promise<void> | undefined;
+  private disposed = false;
+  /** The turn each boat was on when its branch was last read, so a branch is read again when a turn ends. */
+  private branchReadAt = new Map<string, string>();
+  private reading = new Set<string>();
+  /** When each finished item was last asked about. */
+  private doneCheckedAt = new Map<string, number>();
+  /** Pull request links a boat gave that belong to other work, per item. */
+  private notOurs = new Map<string, Set<string>>();
+  private warned = new Set<string>();
+
+  constructor(fleet: Fleet, opts: WorkTrackerOptions = {}) {
+    this.fleet = fleet;
+    this.github = opts.github ?? githubReader(githubToken(fleet));
+    this.glance = opts.glance ?? ((boats) => glanceFleet(fleet, boats));
+    this.launching = opts.launching ?? (() => []);
+    this.log = opts.log ?? (() => {});
+    this.now = opts.now ?? Date.now;
+    this.onPrFinished = opts.onPrFinished ?? (() => {});
+    // Before a boat is deleted its branch and pull request go on its item; the hooks already there still run.
+    const before = fleet.hooks.beforeStop;
+    fleet.hooks.beforeStop = async (name) => {
+      await before?.(name);
+      if (!this.disposed) await this.keepBoat(name).catch((e) => this.warn(`reading ${name} before it stops`, e));
+    };
+  }
+
+  /** Stops this tracker: no more passes, and a boat stopped later is not read for it. */
+  dispose(): void {
+    this.disposed = true;
+  }
+
+  private get store(): WorkStore {
+    return this.fleet.work;
+  }
+
+  private warn(what: string, e: unknown): void {
+    const line = `work items: ${what}: ${(e as Error).message}`;
+    if (this.warned.has(line)) return;
+    this.warned.add(line);
+    this.log(line);
+  }
+
+  /**
+   * Reads a boat's branches and the pull request from each, and keeps them on
+   * its item; the next pass moves its state. A pull request counts only when
+   * its head commit was made in the boat's clone, so the same branch name used
+   * by another boat, run or coordinator does not cross over.
+   */
+  async keepBoat(name: string, boat?: BoatInfo): Promise<void> {
+    boat ??= await this.fleet.find(name);
+    if (!boat.item || !this.store.get(boat.item)) return;
+    // It is on Boat now, so once it is gone it is gone, not still being made.
+    this.seen(boat.item, boat.name);
+    this.store.update(boat.item, { boats: [boat.name] }, "flotilla");
+    const { branches, commits } = await this.readGit(boat);
+    if (!branches.length) return;
+    // A boat may push several branches and leave the earlier ones; each is looked up.
+    const others = this.store.list().filter((i) => i.id !== boat.item);
+    const since = this.store.get(boat.item)!.createdAt;
+    const found = await Promise.all(
+      branches.map((b) =>
+        this.github.pullForBranch(b.repo, b.branch, since, commits.get(b.repo) ?? new Set()).catch((e) => (this.warn(`GitHub for ${b.repo}:${b.branch}`, e), undefined)),
+      ),
+    );
+    // Each pull request found joins the item's others, unless another item has it already.
+    const item = this.store.get(boat.item)!;
+    const prs = prsOfItem(item);
+    const fresh: PullRequest[] = [];
+    for (const p of found) {
+      if (!p || [...prs, ...fresh].some((x) => x.url === p.url) || others.some((o) => prsOfItem(o).some((x) => x.url === p.url))) continue;
+      fresh.push(p);
+    }
+    const added = fresh.length ? oldestFirst([...prs, ...fresh]) : undefined;
+    const pr = added ? decidingPr(added) : item.pr;
+    // The item's branch is the one its pull request came from; a branch name alone may be another's.
+    const after = this.store.update(item.id, { branch: item.branch ?? pr?.branch, repo: item.repo ?? pr?.repo ?? branches[0].repo, ...(added ? { prs: added, pr } : {}) }, "flotilla");
+    this.tellFinished(prs, after);
+  }
+
+  private async readGit(boat: BoatInfo): Promise<BoatGit> {
+    const r = await quietly(() => this.fleet.exec(boat.name, BOAT_BRANCHES_SCRIPT, 60));
+    if (r.exitCode !== 0) throw new Error((r.stderr || r.stdout).trim().slice(-200) || `exit ${r.exitCode}`);
+    return readBoatGit(r.stdout);
+  }
+
+  /** Reads every live boat that is on an item for its branch: the usage sweep's schedule. */
+  async sweep(): Promise<void> {
+    if (this.disposed) return;
+    const boats = (await this.fleet.list()).filter((b) => b.item && b.role !== "coordinator");
+    await Promise.all(boats.map((b) => this.keepBoat(b.name, b).catch((e) => this.warn(`reading ${b.name}`, e))));
+  }
+
+  /** One pass over every item that is not finished. Concurrent callers share one pass. */
+  sync(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    this.inflight ??= this.pass().finally(() => (this.inflight = undefined));
+    return this.inflight;
+  }
+
+  private async pass(): Promise<void> {
+    const now = this.now();
+    const boats = (await this.fleet.list()).filter((b) => b.role !== "coordinator");
+    const launching = new Set(this.launching());
+    const onItems = boats.filter((b) => b.item);
+    const listed = new Set(boats.map((b) => b.name));
+    const glances = new Map<string, Glance>();
+    if (onItems.length) for (const g of await this.glance(onItems)) glances.set(g.name, g);
+    const items = this.store.list();
+    // Who could a linked pull request be: the items whose boats link it, the item that already has it, the item on its branch.
+    const claims: Claims = { linkedBy: new Map(), heldBy: new Map(), branchOf: new Map() };
+    for (const b of onItems) {
+      for (const p of glances.get(b.name)?.prs ?? []) {
+        const url = parsePrUrl(p.url)?.url;
+        if (!url) continue;
+        if (!claims.linkedBy.has(url)) claims.linkedBy.set(url, new Set());
+        claims.linkedBy.get(url)!.add(b.item!);
+      }
+    }
+    for (const i of items) {
+      for (const p of prsOfItem(i)) claims.heldBy.set(p.url, i.id);
+      if (i.branch) claims.branchOf.set(i.branch, i.id);
+    }
+    // Items are looked at side by side, so a slow boat or a slow GitHub holds back only its own.
+    await Promise.all(items.map((item) => this.passItem(item, now, onItems, listed, launching, glances, claims).catch((e) => this.warn(`item ${item.id}`, e))));
+  }
+
+  private async passItem(item: WorkItem, now: number, onItems: BoatInfo[], listed: Set<string>, launching: Set<string>, glances: Map<string, Glance>, claims: Claims): Promise<void> {
+    if (this.disposed) return;
+    const mine = onItems.filter((b) => b.item === item.id);
+    if (item.derived === "done" && !mine.length) {
+      // Merged pull requests are final; a closed one is asked about now and then, in case it is reopened.
+      if (prsOfItem(item).every((p) => p.state === "merged")) return;
+      if (now - (this.doneCheckedAt.get(item.id) ?? 0) < DONE_RECHECK_MS) return;
+      this.doneCheckedAt.set(item.id, now);
+    }
+    // A boat a boat launched carries the item too, and joins its list.
+    const fresh = mine.map((b) => b.name).filter((n) => !item.boats.includes(n));
+    const live: ItemEvidence["live"] = mine.map((b) => ({ boat: launching.has(b.name) ? { ...b, state: "launching" } : b, glance: glances.get(b.name) }));
+    // A boat on the item that Boat does not list yet is still being made, by the page or by another process.
+    for (const n of item.boats) {
+      if (listed.has(n)) continue;
+      const added = item.boatsAddedAt?.[n];
+      if (launching.has(n) || (added !== undefined && now - added < LAUNCH_GRACE_MS && !this.wasListed(item.id, n))) {
+        live.push({ boat: { id: "", name: n, state: "launching", harness: "", accounts: [] }, glance: undefined });
+      }
+    }
+    for (const b of mine) this.seen(item.id, b.name);
+    let prs = prsOfItem(item);
+    try {
+      prs = await this.prsOf(item, live, claims);
+    } catch (e) {
+      this.warn(`GitHub for ${item.id}`, e);
+    }
+    // A branch read may have added pull requests since the item was listed: what it found is kept beside what this pass read.
+    const current = this.store.get(item.id) ?? item;
+    const seenUrls = new Set(prs.map((p) => p.url));
+    prs = oldestFirst([...prs, ...prsOfItem(current).filter((p) => !seenUrls.has(p.url))]);
+    const pr = decidingPr(prs);
+    const derived = deriveState({ boats: [...current.boats, ...fresh] }, { live, prs, now });
+    // When GitHub was asked is not news: the item is written only when a pull request itself changed.
+    const bare = (list: PullRequest[]) => JSON.stringify(list.map((p) => ({ ...p, checkedAt: 0 })));
+    const prChanged = prs.length > 0 && bare(prs) !== bare(prsOfItem(current));
+    const change = { ...(fresh.length ? { boats: fresh } : {}), ...(pr && prChanged ? { prs, pr, branch: pr.branch ?? current.branch, repo: pr.repo } : {}) };
+    // Evidence that moved since flotilla last looked moves the item. A state a person or coordinator set holds otherwise,
+    // unless firm evidence (a turn running, a pull request's state) says something else.
+    // A state a person or coordinator set last holds against soft evidence (a boat gone, a boat that ended), but not
+    // against firm evidence, and a hand-set `now` gives way when no turn runs.
+    const last = current.history.at(-1);
+    const handSet = Boolean(last && last.by !== "flotilla" && last.from !== undefined);
+    const moved =
+      derived !== undefined &&
+      derived.state !== current.state &&
+      ((derived.firm && !(handSet && derived.unlessDone && current.state === "done")) || current.state === "now" || (!handSet && derived.state !== current.derived));
+    // Firm evidence for the state the item is in already, for a new reason (an open pull request closed), is recorded as the reason.
+    const restate = derived !== undefined && derived.firm && derived.state === current.state;
+    if (this.disposed) return;
+    const after = this.store.update(
+      item.id,
+      { ...change, ...(moved || restate ? { state: derived.state } : derived ? { derived: derived.state } : {}) },
+      "flotilla",
+      derived?.why,
+      { derived: moved || restate, restate },
+    );
+    this.tellFinished(prsOfItem(current), after);
+    // A turn that ended is a moment to read the boat's branches, for pull requests its history does not name; the next pass uses what it finds.
+    for (const l of live) {
+      const g = l.glance;
+      if (!g || g.working || !g.promptId || this.branchReadAt.get(l.boat.name) === g.promptId || this.reading.has(l.boat.name)) continue;
+      this.branchReadAt.set(l.boat.name, g.promptId);
+      this.reading.add(l.boat.name);
+      void this.keepBoat(l.boat.name, l.boat)
+        .catch((e) => this.warn(`reading ${l.boat.name}`, e))
+        .finally(() => this.reading.delete(l.boat.name));
+    }
+  }
+
+  /** Each pull request the write merged or closed, or put on the item already so, goes to `onPrFinished` once. */
+  private tellFinished(before: PullRequest[], after: WorkItem): void {
+    for (const p of prsOfItem(after)) {
+      if (p.state === "open") continue;
+      const was = before.find((b) => b.url === p.url);
+      if (was && was.state !== "open") continue;
+      try {
+        this.onPrFinished(after, p);
+      } catch (e) {
+        this.warn(`telling ${after.id}'s coordinator`, e);
+      }
+    }
+  }
+
+  /** Boats seen on Boat for each item, so one that is gone is not taken for one still being made. */
+  private listedBoats = new Map<string, Set<string>>();
+  private seen(item: string, boat: string): void {
+    let s = this.listedBoats.get(item);
+    if (!s) this.listedBoats.set(item, (s = new Set()));
+    s.add(boat);
+  }
+  private wasListed(item: string, boat: string): boolean {
+    return this.listedBoats.get(item)?.has(boat) ?? false;
+  }
+
+  /**
+   * The item's pull requests as GitHub has them now: the ones it has, those
+   * its boats opened since, and, with none, the newest from its branch. A
+   * boat's history names every pull request it saw, so a link counts as the
+   * item's only when it was opened after the item was planned, is not another
+   * item's or from another item's branch, and is linked by this item's boats
+   * alone or comes from this item's branch.
+   */
+  private async prsOf(item: WorkItem, live: ItemEvidence["live"], claims: Claims): Promise<PullRequest[]> {
+    const rejected = this.notOurs.get(item.id) ?? new Set<string>();
+    this.notOurs.set(item.id, rejected);
+    const known = await Promise.all(prsOfItem(item).map(async (p) => (p.state === "merged" ? p : ((await this.github.pull(p.repo, p.number)) ?? p))));
+    const have = new Set(known.map((p) => p.url));
+    const links = [...new Set(live.flatMap((l) => l.glance?.prs ?? []).map((p) => parsePrUrl(p.url)?.url).filter((u): u is string => Boolean(u)))]
+      .filter((u) => !have.has(u) && !rejected.has(u) && (claims.heldBy.get(u) ?? item.id) === item.id)
+      .reverse()
+      .slice(0, MAX_LINKED);
+    for (const url of links) {
+      const p = parsePrUrl(url)!;
+      const candidate = await this.github.pull(p.repo, p.number);
+      if (!candidate) continue;
+      const opened = candidate.createdAt ? Date.parse(candidate.createdAt) : NaN;
+      if (!Number.isNaN(opened) && opened < item.createdAt) {
+        rejected.add(url);
+        continue;
+      }
+      const branchOwner = candidate.branch ? claims.branchOf.get(candidate.branch) : undefined;
+      if (branchOwner && branchOwner !== item.id) continue;
+      const onlyOurs = [...(claims.linkedBy.get(url) ?? [item.id])].every((id) => id === item.id);
+      if (onlyOurs || (item.branch && candidate.branch === item.branch)) known.push(candidate);
+    }
+    if (!known.length && item.repo && item.branch) {
+      const fromBranch = await this.github.pullForBranch(item.repo, item.branch, item.createdAt);
+      if (fromBranch) known.push(fromBranch);
+    }
+    return oldestFirst(known);
+  }
+}
+
+/** Every pull request an item has; an item from before there could be several has one in `pr`. */
+export function prsOfItem(item: Pick<WorkItem, "pr" | "prs">): PullRequest[] {
+  return item.prs?.length ? item.prs : item.pr ? [item.pr] : [];
+}
+
+/** Pull requests oldest first, by when GitHub says each was opened, then by number. */
+export function oldestFirst(prs: PullRequest[]): PullRequest[] {
+  return [...prs].sort((a, b) => (a.createdAt ?? "").localeCompare(b.createdAt ?? "") || a.number - b.number);
+}
+
+interface Claims {
+  /** Pull request URL → the items whose boats link it. */
+  linkedBy: Map<string, Set<string>>;
+  /** Pull request URL → the item that has it. */
+  heldBy: Map<string, string>;
+  /** Git branch → the item on it. */
+  branchOf: Map<string, string>;
+}

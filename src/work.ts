@@ -1,0 +1,303 @@
+// Work items: what a coordinator planned and what came of it, kept on this
+// machine so a boat's branch and pull request outlive the boat. An item is a
+// ticket; a boat is a run on it. The page moves items between states from what
+// it sees on Boat and GitHub; a coordinator, the page and `flotilla work` can
+// change them too.
+import { randomBytes } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { expandHome } from "./env.ts";
+
+export const WORK_PATH = expandHome(process.env.FLOTILLA_WORK ?? "~/.config/flotilla/work.json");
+
+/** Not started (`left`), being worked (`now`), waiting on a person (`you`), finished (`done`). */
+export const WORK_STATES = ["left", "now", "you", "done"] as const;
+export type WorkState = (typeof WORK_STATES)[number];
+
+export interface PullRequest {
+  url: string;
+  /** `owner/name` on GitHub. */
+  repo: string;
+  number: number;
+  state: "open" | "merged" | "closed";
+  /** The branch it merges from, as GitHub reports it. */
+  branch?: string;
+  /** Opened as a draft. */
+  draft?: boolean;
+  /** Its head commit's checks, while it is open: any failing, any still running, or all passed. */
+  checks?: "pending" | "green" | "failing";
+  mergedAt?: string;
+  closedAt?: string;
+  /** When it was opened, as GitHub reports it. */
+  createdAt?: string;
+  /** When GitHub was last asked about it (ms). */
+  checkedAt?: number;
+  /** The commit its head branch points at. */
+  head?: string;
+}
+
+export interface StateChange {
+  at: number;
+  from?: WorkState;
+  to: WorkState;
+  /** Who moved it: `flotilla` (from what it saw), a coordinator id, or `person`. */
+  by: string;
+  why?: string;
+}
+
+export interface WorkItem {
+  id: string;
+  /** The coordinator whose plan it is; unset for an item made by hand. */
+  coordinator?: string;
+  goal?: string;
+  /** The branch of the plan it sits on, e.g. "Checkout" (a name, not a git branch). */
+  group: string;
+  title: string;
+  state: WorkState;
+  /** Boats that ran on it, oldest first, including ones that are gone. */
+  boats: string[];
+  /** When each boat was put on it (ms), so one Boat does not list yet is told from one that is gone. */
+  boatsAddedAt?: Record<string, number>;
+  /** The git branch its work is on, as last read from a boat or GitHub. */
+  branch?: string;
+  /** `owner/name` of the repository the branch is in. */
+  repo?: string;
+  /** The pull request that decides its state (the newest open one, else the newest merged or closed). */
+  pr?: PullRequest;
+  /** Every pull request its boats opened, oldest first; `pr` is one of them. */
+  prs?: PullRequest[];
+  notes?: string;
+  history: StateChange[];
+  createdAt: number;
+  updatedAt: number;
+  /** The state flotilla last derived from evidence; a manual state holds until the evidence moves off this. */
+  derived?: WorkState;
+}
+
+export interface NewItem {
+  title: string;
+  group?: string;
+  goal?: string;
+  notes?: string;
+  coordinator?: string;
+  state?: WorkState;
+}
+
+export interface ItemChange {
+  title?: string;
+  group?: string;
+  goal?: string;
+  notes?: string;
+  state?: WorkState;
+  branch?: string;
+  repo?: string;
+  pr?: PullRequest;
+  prs?: PullRequest[];
+  /** What flotilla's evidence says, recorded without moving the state (a hand-set state it does not override). */
+  derived?: WorkState;
+  /** Boats to add to its list. */
+  boats?: string[];
+}
+
+export const isWorkState = (s: unknown): s is WorkState => typeof s === "string" && (WORK_STATES as readonly string[]).includes(s);
+
+/** How long a change waits for another process's, and how old a lock is before it counts as left behind. */
+const LOCK_WAIT_MS = 10_000;
+const LOCK_STALE_MS = 15_000;
+
+const ITEM_ID_RE = /^w[a-z0-9]{1,16}$/;
+export const isItemId = (s: unknown): s is string => typeof s === "string" && ITEM_ID_RE.test(s);
+
+/** The items, kept in one JSON file and re-read when another process changed it. */
+export class WorkStore {
+  readonly path: string;
+  private items = new Map<string, WorkItem>();
+  private now: () => number;
+
+  constructor(path = WORK_PATH, now: () => number = Date.now) {
+    this.path = path;
+    this.now = now;
+    this.load();
+  }
+
+  // Re-read on every call: the file is small, and another process (the page, `flotilla mcp`, `flotilla work`) may have changed it.
+  private load(): void {
+    if (!existsSync(this.path)) return;
+    const raw = JSON.parse(readFileSync(this.path, "utf8")) as { items?: WorkItem[] };
+    this.items = new Map((raw.items ?? []).map((i) => [i.id, { ...i, boats: i.boats ?? [], history: i.history ?? [] }]));
+  }
+
+  /**
+   * Runs a change with the file locked, read fresh inside the lock, so two
+   * processes changing items at once each keep the other's change. A lock
+   * older than LOCK_STALE_MS was left by a process that died, and is taken.
+   */
+  private locked<T>(change: () => T): T {
+    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
+    const lock = `${this.path}.lock`;
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    for (;;) {
+      try {
+        closeSync(openSync(lock, "wx", 0o600));
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        try {
+          if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) unlinkSync(lock);
+        } catch {
+          // Gone already: the next try takes it.
+        }
+        if (Date.now() > deadline) throw new Error(`work items are locked by another process (${lock})`);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 + Math.floor(Math.random() * 10));
+      }
+    }
+    try {
+      this.load();
+      return change();
+    } finally {
+      try {
+        unlinkSync(lock);
+      } catch {
+        // Taken as stale by another process; nothing to release.
+      }
+    }
+  }
+
+  private save(): void {
+    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
+    const tmp = `${this.path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ items: [...this.items.values()] }, null, 1) + "\n", { mode: 0o600 });
+    renameSync(tmp, this.path);
+  }
+
+  private newId(): string {
+    for (;;) {
+      const id = `w${randomBytes(3).toString("hex")}`;
+      if (!this.items.has(id)) return id;
+    }
+  }
+
+  get(id: string): WorkItem | undefined {
+    this.load();
+    const i = this.items.get(id);
+    return i && structuredClone(i);
+  }
+
+  /** Every item, oldest first; with `coordinator`, that coordinator's. */
+  list(filter: { coordinator?: string; state?: WorkState } = {}): WorkItem[] {
+    this.load();
+    return [...this.items.values()]
+      .filter((i) => (filter.coordinator === undefined || i.coordinator === filter.coordinator) && (!filter.state || i.state === filter.state))
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((i) => structuredClone(i));
+  }
+
+  add(items: NewItem[], by = "person"): WorkItem[] {
+    return this.locked(() => this.addLocked(items, by));
+  }
+
+  private addLocked(items: NewItem[], by: string): WorkItem[] {
+    const now = this.now();
+    const made: WorkItem[] = [];
+    for (const n of items) {
+      const title = n.title?.trim();
+      if (!title) throw new Error("a work item needs a title");
+      if (n.state !== undefined && !isWorkState(n.state)) throw new Error(`state must be one of ${WORK_STATES.join(", ")}`);
+      const state = n.state ?? "left";
+      const item: WorkItem = {
+        id: this.newId(),
+        ...(n.coordinator ? { coordinator: n.coordinator } : {}),
+        ...(n.goal?.trim() ? { goal: n.goal.trim() } : {}),
+        group: n.group?.trim() || title,
+        title,
+        state,
+        boats: [],
+        ...(n.notes?.trim() ? { notes: n.notes.trim() } : {}),
+        history: [{ at: now, to: state, by, why: "planned" }],
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.items.set(item.id, item);
+      made.push(structuredClone(item));
+    }
+    if (made.length) this.save();
+    return made;
+  }
+
+  /**
+   * Changes an item. A state given by a person or coordinator holds until the
+   * evidence changes (`derived` marks what flotilla last saw); flotilla's own
+   * moves pass `derived: true`, and `restate` records a new reason for the
+   * state an item is already in.
+   */
+  update(id: string, change: ItemChange, by = "person", why?: string, opts: { derived?: boolean; restate?: boolean } = {}): WorkItem {
+    return this.locked(() => this.updateLocked(id, change, by, why, opts));
+  }
+
+  private updateLocked(id: string, change: ItemChange, by: string, why: string | undefined, opts: { derived?: boolean; restate?: boolean }): WorkItem {
+    const item = this.items.get(id);
+    if (!item) throw new Error(`no work item ${id}`);
+    if (change.state !== undefined && !isWorkState(change.state)) throw new Error(`state must be one of ${WORK_STATES.join(", ")}`);
+    const now = this.now();
+    let changed = false;
+    const set = <K extends keyof WorkItem>(k: K, v: WorkItem[K] | undefined) => {
+      if (v === undefined) return;
+      if (JSON.stringify(item[k]) === JSON.stringify(v)) return;
+      item[k] = v;
+      changed = true;
+    };
+    if (change.title !== undefined && change.title.trim()) set("title", change.title.trim());
+    if (change.group !== undefined && change.group.trim()) set("group", change.group.trim());
+    if (change.goal !== undefined) set("goal", change.goal.trim());
+    if (change.notes !== undefined) set("notes", change.notes.trim());
+    set("branch", change.branch);
+    set("repo", change.repo);
+    set("pr", change.pr);
+    set("prs", change.prs);
+    for (const b of change.boats ?? []) {
+      if (!item.boats.includes(b)) {
+        item.boats.push(b);
+        item.boatsAddedAt = { ...item.boatsAddedAt, [b]: now };
+        changed = true;
+      }
+    }
+    const seen = opts.derived && change.state ? change.state : change.derived;
+    if (seen && item.derived !== seen) {
+      item.derived = seen;
+      changed = true;
+    }
+    if (change.state && change.state !== item.state) {
+      item.history.push({ at: now, from: item.state, to: change.state, by, ...(why ? { why } : {}) });
+      item.state = change.state;
+      changed = true;
+    } else if (change.state && opts.restate && why && item.history.at(-1)?.why !== why) {
+      // The same state for a new reason, as when an open pull request is closed unmerged: the reason shown is the newest.
+      item.history.push({ at: now, from: item.state, to: item.state, by, why });
+      changed = true;
+    }
+    if (changed) {
+      item.updatedAt = now;
+      this.save();
+    }
+    return structuredClone(item);
+  }
+
+  remove(id: string): void {
+    this.locked(() => {
+      if (this.items.delete(id)) this.save();
+    });
+  }
+}
+
+/**
+ * The item a coordinator may change: its own, or one no coordinator has.
+ * Without a coordinator, as at a terminal or on the page, any item.
+ */
+export function guardItem(store: WorkStore, id: string, coordinator?: string): WorkItem {
+  const item = store.get(id);
+  if (!item) throw new Error(`no work item ${id}`);
+  if (coordinator && item.coordinator && item.coordinator !== coordinator) {
+    throw new Error(`${id} is another coordinator's work item (${item.coordinator}); leave it to that coordinator`);
+  }
+  return item;
+}

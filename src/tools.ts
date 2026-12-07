@@ -8,6 +8,7 @@ import type { Config } from "./config.ts";
 import type { BoatInfo, Fleet } from "./fleet.ts";
 import { redactDeep } from "./redact.ts";
 import { SIMULATORS, isRysticEnabled } from "./simulators.ts";
+import { WORK_STATES, guardItem, type WorkStore } from "./work.ts";
 
 /** Who is calling a tool and how long they will wait. */
 export interface ToolContext {
@@ -180,6 +181,10 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
       .optional()
       .describe("Extra outbound hostnames, wildcards, or public CIDRs added to this boat's allow-list (service accounts with declared hosts add theirs automatically)"),
     allow_env_files: z.boolean().optional().describe("Explicitly opt in to sending the pack's envFiles as real secrets (off by default)"),
+    item: z
+      .string()
+      .optional()
+      .describe("The work item (from work_add or work_list) this boat works on; it carries it as a label. Without one, an item named after the boat is made for it"),
   };
 
   return [
@@ -252,7 +257,7 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
         ? "Launch a new boat (a cloud sandbox running one coding agent). Give a name and any of: an agent preset, a harness, a model. A model alone picks its harness; a harness alone gets its default model; the account is the first that can run the model unless `accounts` names one. Pass `sims` (e.g. [\"stripe\", \"slack\"]) to include Rystic simulators (using your Rystic API key; no real third-party vendor API keys needed). `task` is sent as the first prompt. Returns the boat and, with a task, the prompt_id to wait on."
         : "Launch a new boat (a cloud sandbox running one coding agent). Give a name and any of: an agent preset, a harness, a model. A model alone picks its harness; a harness alone gets its default model; the account is the first that can run the model unless `accounts` names one. `task` is sent as the first prompt. Returns the boat and, with a task, the prompt_id to wait on.",
       shape: launchShape,
-      run: async (fleet, a, ctx) => {
+      run: async (fleet, a, ctx) => launchOnItem(fleet, a, ctx, async (item) => {
         const networkAllow = [
           ...(Array.isArray(a.network_allow) ? a.network_allow : []),
           ...(Array.isArray(a.networkAllow) ? a.networkAllow : []),
@@ -263,9 +268,10 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
           allowEnvFiles: a.allow_env_files,
           ...(networkAllow.length ? { networkAllow } : {}),
           ...(ctx?.coordinator ? { coordinator: ctx.coordinator } : {}),
+          ...(item ? { item } : {}),
         });
-        return { boat: r.name, id: r.id, state: r.state, harness: r.harness, model: r.model, accounts: r.accounts, ...(r.sims?.length ? { sims: r.sims } : {}), ...(r.network ? { network: r.network } : {}), prompt_id: r.turn?.promptId, ...(r.warnings ? { warnings: r.warnings } : {}) };
-      },
+        return { boat: r.name, id: r.id, ...(r.item ? { item: r.item } : {}), state: r.state, harness: r.harness, model: r.model, accounts: r.accounts, ...(r.sims?.length ? { sims: r.sims } : {}), ...(r.network ? { network: r.network } : {}), prompt_id: r.turn?.promptId, ...(r.warnings ? { warnings: r.warnings } : {}) };
+      }),
     },
     ...(rysticOn
       ? [
@@ -349,6 +355,7 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
         return { exit_code: r.exitCode, stdout: clip(r.stdout, 6000), stderr: clip(r.stderr, 2000) };
       },
     },
+    ...workTools,
     {
       name: "fleet_stop",
       description: "Remove a boat for good. Its files are not kept.",
@@ -361,6 +368,93 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
     },
   ];
 }
+
+/**
+ * The item a launch is a run on: the one it names (which must be the caller's
+ * or no coordinator's), or one made for it named after the boat. On a boat,
+ * a launch with none carries its launcher's item instead (Fleet.check).
+ */
+function itemForLaunch(fleet: Fleet, a: { name?: unknown; item?: unknown }, ctx?: ToolContext): { id: string; made: boolean } | undefined {
+  const work = (fleet as { work?: WorkStore }).work;
+  const name = typeof a.name === "string" ? a.name.trim() : "";
+  if (typeof a.item === "string" && a.item.trim()) {
+    if (!work) throw new Error("this fleet keeps no work items");
+    return { id: guardItem(work, a.item.trim(), ctx?.coordinator).id, made: false };
+  }
+  if (!work || fleet.onBoat || !name) return undefined;
+  const [made] = work.add([{ title: name, group: name, coordinator: ctx?.coordinator }], ctx?.coordinator ?? "person");
+  return { id: made.id, made: true };
+}
+
+/** Launches a boat as a run on its item: the item shows it from the start, and a launch that fails leaves no item made for it. */
+async function launchOnItem<T>(fleet: Fleet, a: { name?: unknown; item?: unknown }, ctx: ToolContext | undefined, launch: (item?: string) => Promise<T>): Promise<T> {
+  const item = itemForLaunch(fleet, a, ctx);
+  if (!item) return launch();
+  const work = fleet.work;
+  const name = String(a.name).trim();
+  // The item moves to now when the boat's first turn runs, as Boat shows it; until then it only lists the boat.
+  work.update(item.id, { boats: [name] }, "flotilla");
+  try {
+    return await launch(item.id);
+  } catch (e) {
+    if (item.made) work.remove(item.id);
+    else {
+      const left = work.get(item.id);
+      if (left) work.update(item.id, { notes: [left.notes, `launching ${name} failed: ${(e as Error).message}`].filter(Boolean).join("\n") }, "flotilla");
+    }
+    throw e;
+  }
+}
+
+const itemShape = {
+  title: z.string().describe("What will exist when it is done, in a few words"),
+  group: z.string().optional().describe("The branch of the plan it sits on, e.g. \"Checkout\" (defaults to its title)"),
+  goal: z.string().optional().describe("The goal it serves"),
+  notes: z.string().optional(),
+};
+
+/** Work items as tools: the plan a coordinator records before it launches, and what came of each part. */
+export const workTools: FleetTool[] = [
+  {
+    name: "work_add",
+    description:
+      "Record your plan as work items before you launch: one item per piece of work a boat will do, each in state `left` (not started). Name the item in fleet_launch's `item` so the boat is a run on it. Returns the items with their ids.",
+    shape: { items: z.array(z.object(itemShape)).min(1) },
+    run: async (fleet, a, ctx) => fleet.work.add((a.items ?? []).map((i: any) => ({ ...i, coordinator: ctx?.coordinator })), ctx?.coordinator ?? "person"),
+  },
+  {
+    name: "work_list",
+    description:
+      "List work items: your own and those no coordinator has (all: true for every coordinator's). Each has a state (left: not started, now: a boat is on it, you: waits on the person, done), its boats, git branch, pull request and history. States move on their own from Boat and GitHub.",
+    shape: { all: z.boolean().optional(), state: z.enum(WORK_STATES).optional() },
+    run: async (fleet, a, ctx) => {
+      const me = ctx?.coordinator;
+      return fleet.work
+        .list(a?.state ? { state: a.state } : {})
+        .filter((i) => !me || a?.all || !i.coordinator || i.coordinator === me)
+        .map(({ derived: _derived, ...i }) => (me ? { ...i, coordinator: i.coordinator === me ? "you" : (i.coordinator ?? "none") } : i));
+    },
+  },
+  {
+    name: "work_update",
+    description:
+      "Change one of your work items: its title, group, goal, notes or state (left, now, you, done). A state you set holds until flotilla sees something new on Boat or GitHub. Use it to rewrite a plan as it changes, or to mark an item done that needs no pull request.",
+    shape: {
+      id: z.string(),
+      title: z.string().optional(),
+      group: z.string().optional(),
+      goal: z.string().optional(),
+      notes: z.string().optional(),
+      state: z.enum(WORK_STATES).optional(),
+      why: z.string().optional().describe("Why the state changed, kept in its history"),
+    },
+    run: async (fleet, a, ctx) => {
+      guardItem(fleet.work, a.id, ctx?.coordinator);
+      const { id, why, ...change } = a;
+      return fleet.work.update(id, change, ctx?.coordinator ?? "person", why);
+    },
+  },
+];
 
 export const fleetTools: FleetTool[] = fleetToolsFor();
 
