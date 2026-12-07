@@ -1,7 +1,8 @@
-// The work tree: person → coordinator → goal → state → branch → work item → pull request, in the
+// The work tree: person → goal → coordinator → state → branch → work item → pull request, in the
 // `work-tree` skill's row shape (docs/work-tree/DISPLAY-RULES.md). One pure builder joins the
 // coordinators, the boats and the work items; `/api/tree`, the live `/tree` page and
-// `flotilla tree --json|--html` all draw what it returns.
+// `flotilla tree --json|--html` all draw what it returns. Coordinators that serve one goal share one
+// goal box, and a coordinator with no goal hangs straight off the person.
 import { readFileSync } from "node:fs";
 import { redactDeep } from "./redact.ts";
 import type { WorkItem, WorkState } from "./work.ts";
@@ -58,6 +59,11 @@ export interface TreeOwner {
   cls: "run" | "wait" | "agent";
   /** ISO time of the newest change in its rows. */
   at: string;
+  /**
+   * The goals it serves, each drawn before it (Person → Goal → Agent). Owners whose goal has the same
+   * label share one goal box, so every owner of one goal carries the same label, cls and title, and the
+   * owners come one after another. None: the owner hangs straight off the person.
+   */
   goals: { label: string; cls: "goal" | "goalmet"; title: string }[];
   branches: TreeBranch[];
 }
@@ -365,41 +371,95 @@ export function buildTree(raw: TreeInput): Tree {
     newest = Math.max(newest, at);
   }
 
+  // Owners that serve one goal share one goal box (Person → Goal → Agent): the goal is keyed by its text,
+  // whatever its case, and drawn with the first owner's words. It is met once every owner serving it has met it.
+  const goalKey = (text: string): string => text.replace(/\s+/g, " ").trim().toLowerCase();
+  type SharedGoal = { key: string; text: string; label: string; met: boolean; owners: Draft[]; hasEndStep: boolean };
+  const shared = new Map<string, SharedGoal>();
+  const kept = [...owners.values()].filter((o) => o.branches.size || o.goal?.text).sort((a, b) => a.order - b.order);
+  for (const o of kept) {
+    if (!o.goal?.text) continue;
+    const key = goalKey(o.goal.text);
+    let g = shared.get(key);
+    if (!g) shared.set(key, (g = { key, text: o.goal.text, label: clip(o.goal.text, MAX.goal), met: true, owners: [], hasEndStep: false }));
+    g.owners.push(o);
+    g.met &&= Boolean(o.goal.met);
+    // The goal's end step is a work item in the group "Goal" when a coordinator made one.
+    if (o.branches.has(GOAL)) g.hasEndStep = true;
+  }
+  const goalOf = (o: Draft): SharedGoal | undefined => (o.goal?.text ? shared.get(goalKey(o.goal.text)) : undefined);
+  const goalTitle = (g: SharedGoal): string => {
+    if (g.owners.length === 1) {
+      const c = g.owners[0].goal!;
+      return lines(`Goal: ${g.text}`, g.met ? `Met ${utc(c.metAt)}` : "Not met yet", c.setAt !== undefined && `Set by the coordinator ${utc(c.setAt)}`);
+    }
+    const by = (o: Draft, at: number | undefined) => `${o.label}${at !== undefined ? ` ${utc(at)}` : ""}`;
+    const met = g.owners.filter((o) => o.goal!.met);
+    const notYet = g.owners.filter((o) => !o.goal!.met);
+    return lines(
+      `Goal: ${g.text}`,
+      g.met ? `Met by every coordinator serving it: ${met.map((o) => by(o, o.goal!.metAt)).join(", ")}` : "Not met yet",
+      !g.met && met.length > 0 && `Met by ${met.map((o) => by(o, o.goal!.metAt)).join(", ")}; not yet by ${notYet.map((o) => o.label).join(", ")}`,
+      `Served by ${g.owners.length} coordinators: ${g.owners.map((o) => o.label).join(", ")}`,
+      `Set by ${g.owners.map((o) => by(o, o.goal!.setAt)).join(", ")}`,
+    );
+  };
+  for (const g of shared.values()) {
+    counts.goals++;
+    if (g.met) counts.goalsMet++;
+  }
+  // Each goal's owners one after another, where its first owner stands; an owner with no goal stays where it stands.
+  const firstOf = (o: Draft): number => goalOf(o)?.owners[0].order ?? o.order;
+  kept.sort((a, b) => firstOf(a) - firstOf(b) || a.order - b.order);
+  // Every coordinator keeps its own end step for its goal (a work item in the group "Goal"). When several serve
+  // one goal, their end steps are one step of that goal: drawn once (DISPLAY-RULES.md, Items 7), on the goal's
+  // last owner, so it ends the goal's box. The row shown is the one furthest from done (one waiting on the person
+  // first), so it reads done only when every one is; its hover names each of them.
+  const END_FIRST: Record<WorkState, number> = { you: 0, now: 1, left: 2, done: 3 };
+  for (const g of shared.values()) {
+    const ends = g.owners.flatMap((o) => (o.branches.get(GOAL)?.items ?? []).map((i) => ({ o, i })));
+    const steps = ends.filter((e) => e.i.id);
+    if (g.owners.length < 2 || steps.length < 2) continue;
+    const shown = [...steps].sort((a, b) => END_FIRST[a.i.s] - END_FIRST[b.i.s])[0];
+    const STATE_WORD: Record<WorkState, string> = { done: "done", now: "now", you: "waits on you", left: "not started" };
+    const t = lines(
+      shown.i.t,
+      `One end step for the goal, which ${g.owners.map((o) => o.label).join(", ")} serve; each keeps its own:`,
+      ...steps.map((e) => `  ${e.o.label}: work item ${e.i.id}, ${STATE_WORD[e.i.s]}`),
+    );
+    const last = g.owners[g.owners.length - 1];
+    const merged: TreeBranch = { label: GOAL, title: GOAL, goal: "", items: [{ ...shown.i, t }, ...ends.filter((e) => !e.i.id).map((e) => e.i)] };
+    for (const o of g.owners) o.branches.delete(GOAL);
+    last.branches.set(GOAL, merged);
+  }
+
   const out: TreeOwner[] = [];
-  for (const o of owners.values()) {
-    // The goal's end step is a work item in the group "Goal" when the coordinator made one;
-    // it is drawn last, and the stand-in below is drawn only when there is none.
+  for (const o of kept) {
+    // The goal's end step is a work item in the group "Goal" when the coordinator made one; it is drawn last.
     const goalBranch = o.branches.get(GOAL);
     const branches = [...o.branches.values()].filter((b) => b !== goalBranch);
     if (goalBranch) branches.push(goalBranch);
-    if (!branches.length && !o.goal?.text) continue;
     for (const b of branches) b.items.sort((x, y) => STATE_ORDER[x.s] - STATE_ORDER[y.s]);
     const goals: TreeOwner["goals"] = [];
-    if (o.goal?.text && goalBranch) {
-      const label = clip(o.goal.text, MAX.goal);
-      const met = Boolean(o.goal.met);
-      goals.push({ label, cls: met ? "goalmet" : "goal", title: lines(`Goal: ${o.goal.text}`, met ? `Met ${utc(o.goal.metAt)}` : "Not met yet", o.goal.setAt !== undefined && `Set by the coordinator ${utc(o.goal.setAt)}`) });
-      for (const b of branches) b.goal = label;
-      counts.goals++;
-      if (met) counts.goalsMet++;
-    } else if (o.goal?.text) {
-      const label = clip(o.goal.text, MAX.goal);
-      const met = Boolean(o.goal.met);
-      goals.push({ label, cls: met ? "goalmet" : "goal", title: lines(`Goal: ${o.goal.text}`, met ? `Met ${utc(o.goal.metAt)}` : "Not met yet", o.goal.setAt !== undefined && `Set by the coordinator ${utc(o.goal.setAt)}`) });
-      for (const b of branches) b.goal = label;
-      // The goal is the last item under Left, in a branch named "Goal" (DISPLAY-RULES.md, Items 7).
-      branches.push({
-        label: "Goal",
-        title: `Goal: ${o.goal.text}`,
-        goal: label,
-        items: [
-          met
-            ? { l: clip(o.goal.text, MAX.item), r: "✓ done", t: `Goal met: ${o.goal.text}`, lc: "agent", rc: "agent", s: "done" }
-            : { l: clip(o.goal.text, MAX.item), r: "not started", t: `Goal: ${o.goal.text}`, lc: "future", rc: "future", s: "left" },
-        ],
-      });
-      counts.goals++;
-      if (met) counts.goalsMet++;
+    const g = goalOf(o);
+    if (g) {
+      goals.push({ label: g.label, cls: g.met ? "goalmet" : "goal", title: goalTitle(g) });
+      for (const b of branches) b.goal = g.label;
+      // No coordinator of the goal made its end step: a stand-in is the last item under Left, in a branch named
+      // "Goal" (DISPLAY-RULES.md, Items 7), drawn once per goal, on its last owner, so it ends the goal's box.
+      if (!g.hasEndStep && g.owners[g.owners.length - 1] === o) {
+        const served = g.owners.length > 1 ? `\nServed by ${g.owners.map((x) => x.label).join(", ")}` : "";
+        branches.push({
+          label: "Goal",
+          title: `Goal: ${g.text}`,
+          goal: g.label,
+          items: [
+            g.met
+              ? { l: clip(g.text, MAX.item), r: "✓ done", t: `Goal met: ${g.text}${served}`, lc: "agent", rc: "agent", s: "done" }
+              : { l: clip(g.text, MAX.item), r: "not started", t: `Goal: ${g.text}${served}`, lc: "future", rc: "future", s: "left" },
+          ],
+        });
+      }
     }
     const working = o.boats.filter((b) => b.glance?.working);
     counts.running += working.length + (o.busy ? 1 : 0);
@@ -407,18 +467,19 @@ export function buildTree(raw: TreeInput): Tree {
     const boatNames = [...new Set(o.boats.map((b) => b.name))];
     out.push({
       id: o.id,
-      order: o.order,
+      // Where it is drawn: owners of one goal sit together.
+      order: out.length,
       label: o.label,
-      title: lines(o.title, o.busy ? "Its chat is working" : "Its chat is idle", boatNames.length > 0 && `Boats: ${boatNames.join(", ")}`),
+      title: lines(o.title, g && `Goal: ${g.text}`, o.busy ? "Its chat is working" : "Its chat is idle", boatNames.length > 0 && `Boats: ${boatNames.join(", ")}`),
       cls: o.busy || working.length ? "run" : waiting ? "wait" : "agent",
       at: iso(o.at),
       goals,
       branches,
     });
   }
-  out.sort((a, b) => a.order - b.order);
 
-  const goalTexts = out.flatMap((o) => o.goals.map((g) => g.title.split("\n")[0].replace(/^Goal: /, "")));
+  // Each goal once, however many coordinators serve it.
+  const goalTexts = [...shared.values()].map((g) => g.text);
   const names = out.map((o) => o.label);
   const meta: TreeMeta = {
     h1: goalTexts.length ? goalTexts.join(" · ") : "Work tree",
@@ -440,7 +501,43 @@ export function buildTree(raw: TreeInput): Tree {
   return redactDeep({ meta, owners: out });
 }
 
-/** The tree as plain text: heading, counts, each owner's items by state, and what waits on the person. */
+/** One box that hangs off the person: a goal with every agent that serves it, or an agent with no goal. */
+export interface TreeTop {
+  goal: TreeOwner["goals"][number] | null;
+  agents: { owner: TreeOwner; branches: TreeBranch[] }[];
+}
+
+/**
+ * What hangs off the person, as the page draws it (Person → Goal → Agent), in the order it first appears:
+ * one goal per goal label, holding each agent that serves it with its branches under that goal, and an
+ * agent's branches under no goal as that agent alone. A branch sits under the goal its `goal` names, else
+ * the owner's first goal; `goal: ""` (or an owner with no goals) is no goal. A goal reads met only when
+ * every agent serving it says so. `tops()` in src/ui/tree.html does the same for the page.
+ */
+export function treeTops(tree: Tree): TreeTop[] {
+  const out: TreeTop[] = [];
+  const byGoal = new Map<string, TreeTop>();
+  for (const o of tree.owners) {
+    const goals = (o.goals ?? []).filter((g) => g?.label);
+    const under = new Map<string, TreeBranch[]>(goals.map((g) => [g.label, []]));
+    const none: TreeBranch[] = [];
+    for (const b of o.branches ?? []) {
+      if (!b.items?.length) continue;
+      const g = !goals.length || b.goal === "" ? undefined : (goals.find((x) => x.label === b.goal) ?? goals[0]);
+      (g ? under.get(g.label)! : none).push(b);
+    }
+    for (const g of goals) {
+      let top = byGoal.get(g.label);
+      if (!top) byGoal.set(g.label, (top = { goal: { ...g }, agents: [] })), out.push(top);
+      else if (g.cls !== "goalmet") top.goal!.cls = "goal";
+      top.agents.push({ owner: o, branches: under.get(g.label)! });
+    }
+    if (none.length) out.push({ goal: null, agents: [{ owner: o, branches: none }] });
+  }
+  return out;
+}
+
+/** The tree as plain text: heading, counts, each goal and its agents' items by state, and what waits on the person. */
 export function treeText(tree: Tree): string {
   const STATE: Record<WorkState, string> = { done: "Done", now: "Now", you: "On you", left: "Left" };
   // Finished work first: every merged pull request, whatever the state of its item, so work that merged
@@ -455,8 +552,9 @@ export function treeText(tree: Tree): string {
     tree.meta.counts.map((c) => `${c.n} ${c.label}`).join(" · "),
     listed.length ? `Finished, merged: ${listed.join(", ")}` : "Finished, merged: no pull requests",
   ];
-  for (const o of tree.owners) {
-    out.push("", `${o.label}${o.goals.length ? ` → goal: ${o.goals.map((g) => `${g.label}${g.cls === "goalmet" ? " (met)" : " (not met)"}`).join(", ")}` : ""}`);
+  // Person → Goal → Agent, as the page draws it: a goal, then each agent serving it, one step in; an agent with no goal at the left.
+  const agent = (o: TreeOwner, branches: TreeBranch[], pad: string): void => {
+    out.push(`${pad}${o.label}`);
     for (const s of ["done", "now", "you", "left"] as const) {
       // An item's whole title (its hover's first line) and its other pull requests, which the boxes leave to the hover.
       const row = (b: TreeBranch, i: TreeItem): string => {
@@ -466,11 +564,16 @@ export function treeText(tree: Tree): string {
           .map((m) => `${m[1]} ${m[2]}`);
         const followUp = /^Part of this work already merged/m.test(i.t) ? ["a follow-up to work that already merged"] : [];
         const rest = [...followUp, ...(also.length ? [`pull request ${also.join(", ")}`] : [])];
-        return `    ${b.label.padEnd(16)} ${i.r ?? ""}`.padEnd(42) + ` ${nameOf(i)}${rest.length ? ` (${rest.join("; ")})` : ""}`;
+        return `${pad}    ${b.label.padEnd(16)} ${i.r ?? ""}`.padEnd(42 + pad.length) + ` ${nameOf(i)}${rest.length ? ` (${rest.join("; ")})` : ""}`;
       };
-      const rows = o.branches.flatMap((b) => b.items.filter((i) => i.s === s).map((i) => row(b, i)));
-      if (rows.length) out.push(`  ${STATE[s]}`, ...rows);
+      const rows = branches.flatMap((b) => b.items.filter((i) => i.s === s).map((i) => row(b, i)));
+      if (rows.length) out.push(`${pad}  ${STATE[s]}`, ...rows);
     }
+  };
+  for (const top of treeTops(tree)) {
+    out.push("");
+    if (top.goal) out.push(`Goal: ${top.goal.label} (${top.goal.cls === "goalmet" ? "met" : "not met"})`);
+    for (const a of top.agents) agent(a.owner, a.branches, top.goal ? "  " : "");
   }
   // What waits on the person, as the page's "Needs you" list; a tree saved before that list keeps its footnote.
   const needs = tree.meta.needs;

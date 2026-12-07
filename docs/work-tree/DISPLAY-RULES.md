@@ -2,15 +2,18 @@
 
 One format for every work tree, new or reset. The page draws the layout; whoever writes rows follows these rules. Goals are set by the coordinator.
 
-In flotilla, `src/tree.ts` writes the rows from coordinators, boats and work items, `src/ui/tree.html` draws them (`/tree`, and `flotilla tree --html`), and `template.html` here is the work-tree skill's page as it was copied.
+In flotilla, `src/tree.ts` writes the rows from coordinators, boats and work items, `src/ui/tree.html` draws them (`/tree`, and `flotilla tree --html`), and `template.html` here is the work-tree skill's page as it was copied, before the goal came first; it still draws the Agent column before the Goal column.
 
 ## Columns
 
-Seven, always in this order: Person, Agent, Goal, State, Branch, Ticket or run, Pull request.
+Seven, always in this order: Person, Goal, Agent, State, Branch, Ticket or run, Pull request.
 
-1. **Agent:** one row per chat or Boat box (`owners/<id>`). Its style is `run` while a chat there works, `wait` when it is stopped on the person, `agent` otherwise.
-2. **Goal:** `goals: [{label, cls, title}]` on the owner row; `cls` is `goal`, or `goalmet` once met. A concrete thing that exists, named as its end state in 17 characters or fewer ("OpenAI released"); never "Needs X". The coordinator sets its own goal from its first task, with no person asked; in flotilla it is `CoordinatorInfo.goal`. An agent with no goal (a chat the person adds things to by hand) skips this column.
-3. **State:** Done, Now, On you, Left, in that order under every goal. The page builds this column from the items; nobody writes a state box, and an empty state is not drawn. "Show finished work" opens and closes Done.
+1. **Goal:** `goals: [{label, cls, title}]` on the owner row; `cls` is `goal`, or `goalmet` once met. A concrete thing that exists, named as its end state in 17 characters or fewer ("OpenAI released"); never "Needs X". The coordinator sets its own goal from its first task, with no person asked; in flotilla it is `CoordinatorInfo.goal`.
+   - **One box per goal.** Several agents that serve one goal sit under a single goal box, never one goal box per agent. The page keys the box by its `label`, so every owner row of one goal carries the same `label`, `cls` and `title`, and those rows come one after another, where the goal's first agent stands. In flotilla, coordinators whose goal has the same text, whatever its case, share the box, drawn with the first one's words.
+   - **Met** once every agent serving it has met it; until then the box is `goal`, and its hover says who has met it and who has not. Goals met in the header counts each goal once.
+   - **No goal, no box.** An agent with no goal (a chat the person adds things to by hand) hangs straight off the person: no goal box, and never an empty one. A branch with `goal: ""` hangs off its agent the same way.
+2. **Agent:** one row per chat or Boat box (`owners/<id>`), under each goal it serves, or straight off the person when it has none. An agent that serves a goal stays under it even before it has items there. Its style is `run` while a chat there works, `wait` when it is stopped on the person, `agent` otherwise.
+3. **State:** Done, Now, On you, Left, in that order under every agent, under each goal it serves. The page builds this column from the items; nobody writes a state box, and an empty state is not drawn. "Show finished work" opens and closes Done.
 4. **Branch:** what the work is, in 16 characters or fewer (Wave 1, Found on the way, Main red). Never a state word, and no status in the name ("Wave 1", not "Wave 1: done"). A branch with items in several states shows once under each. The page styles the branch from its state.
 5. **Ticket or run:** the left box of an item.
 6. **Pull request:** the right box of an item.
@@ -36,13 +39,13 @@ An item is `{l, r, t, lc, rc, s}`.
 | left | `not started` | `future` |
 
 6. **`t`** (hover) carries everything else: ticket number and full title, what happened, wave, who merged, and times in UTC. For `you` it says exactly what the person must do. No times, counts or sentences in `l` or `r`.
-7. **The goal is the last item under Left**, in a branch named "Goal": `l` is the end step ("Released", "Site merges"), `r` is `not started`. When the goal is met, the item becomes `done` and the goal's `cls` becomes `goalmet`. In flotilla it is the coordinator's own work item in the group "Goal", drawn once.
+7. **The goal is the last item under Left**, in a branch named "Goal": `l` is the end step ("Released", "Site merges"), `r` is `not started`. When the goal is met, the item becomes `done` and the goal's `cls` becomes `goalmet`. In flotilla it is the coordinator's own work item in the group "Goal", drawn once. It is drawn once per goal, not once per agent, on the goal's last agent, so it ends the goal's box: when several agents of the goal each keep one, it is one row, the one furthest from done (one waiting on the person first), so it reads done only when every one is, and its hover names each agent's; when no agent of the goal made one, flotilla draws a stand-in.
 8. Several pull requests for one ticket: `r` shows the one that decides its state; the rest go in the hover.
 
 ## Header
 
-1. Title and subtitle name the outcome and its goals, not one ticket or box.
-2. Counts, in this order, each across every agent on the page and recounted on every write: goals met of N, items done of N, chats running, pull requests open, waiting on you. A number that cannot be recounted is dropped.
+1. Title and subtitle name the outcome and its goals, each goal once, not one ticket or box.
+2. Counts, in this order, each across every agent on the page and recounted on every write: goals met of N (each goal once, however many agents serve it), items done of N, chats running, pull requests open, waiting on you. A number that cannot be recounted is dropped.
 3. The footnote says what waits on the person, one line per item, or "Nothing waits on you."
 
 ## Writing

@@ -5,7 +5,7 @@
 <title>Work tree</title>
 <!-- The work-tree skill's page (docs/work-tree/template.html), reading flotilla's /api/tree instead of a Claude Artifact database. Rules: docs/work-tree/DISPLAY-RULES.md. -->
 <style>
-/* Layout: one column. Count line, legend, then one left-to-right tree: person, agent on its Boat box, goal, state (Done, Now, On you, Left), branch, ticket or run, pull request or result. An agent with no goal skips the goal column. */
+/* Layout: one column. Count line, legend, then one left-to-right tree: person, goal, agent on its Boat box, state (Done, Now, On you, Left), branch, ticket or run, pull request or result. Agents that serve one goal sit under one goal box; an agent with no goal hangs straight off the person. */
 :root {
   --paper: #ffffff;
   --ink: #000000;
@@ -120,8 +120,8 @@ var BAKED = null;
 var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
 (function () {
   var NS = "http://www.w3.org/2000/svg";
-  var X = [8, 86, 196, 338, 414, 544, 690], W = [60, 92, 124, 58, 112, 128, 104], VW = 802;
-  var COLS = ["Person", "Agent", "Goal", "State", "Branch", "Ticket or run", "Pull request"];
+  var X = [8, 86, 228, 338, 414, 544, 690], W = [60, 124, 92, 58, 112, 128, 104], VW = 802;
+  var COLS = ["Person", "Goal", "Agent", "State", "Branch", "Ticket or run", "Pull request"];
   var STATES = [["done", "Done", "agent"], ["now", "Now", "run"], ["you", "On you", "wait"], ["left", "Left", "future"]];
   var rowH = 22, boxH = 16, gap = 14, ownerGap = 18, top = 30;
   var STYLES = { person: 1, agent: 1, none: 1, run: 1, wait: 1, future: 1, goal: 1, goalmet: 1 };
@@ -157,9 +157,10 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
   }
   function count(p) { return Array.isArray(p) ? { n: str(p[0]), label: str(p[1]) } : { n: str((p || {}).n), label: str((p || {}).label) }; }
   // An owner row may carry goals: [{label, cls, title}]. Each of its branches sits behind a goal: the one its
-  // own "goal" field names, else the owner's first goal; goal "" (or an owner with no goals) means no goal,
-  // and the states then hang straight off the agent. Under a goal (or agent) the items are split by state:
-  // Done, Now, On you, Left, always in that order; a branch shows under each state it has items in.
+  // own "goal" field names, else the owner's first goal; goal "" (or an owner with no goals) means no goal.
+  // Under each of its goals (and under no goal) the owner's items are split by state: Done, Now, On you,
+  // Left, always in that order; a branch shows under each state it has items in. tops() then puts the goal
+  // before the agent.
   function owner(o) {
     var groups = (o.goals || []).map(function (g) {
       g = g || {};
@@ -187,16 +188,38 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
         return { id: S[0], label: S[1], cls: S[2], branches: bs };
       }).filter(function (st) { return st.branches.length; });
     });
+    // An agent stays under each goal it serves, even before it has items there (another agent of the goal
+    // may hold the goal's end step); its work under no goal shows only when there is some.
     return { label: str(o.label), title: str(o.title), cls: cls(o.cls),
-      groups: groups.filter(function (g) { return g.states.length; }) };
+      groups: groups.filter(function (g) { return g.goal || g.states.length; }) };
+  }
+  // What hangs off the person, in the order it first appears: one goal box per goal label, holding every agent
+  // that serves it (one agent box per agent, with that goal's states), and an agent's work under no goal as the
+  // agent alone, straight off the person. A goal box reads met only when every agent serving it says so.
+  function tops(owners) {
+    var out = [], byGoal = Object.create(null);
+    owners.forEach(function (o) {
+      o.groups.forEach(function (g) {
+        var a = { label: o.label, title: o.title, cls: o.cls, states: g.states, key: o.label + "/" + (g.goal ? g.goal.label : "") };
+        if (!g.goal) { out.push({ goal: null, agents: [a], key: "agent:" + o.label }); return; }
+        var tp = byGoal[g.goal.label];
+        if (!tp) {
+          tp = byGoal[g.goal.label] = { goal: { label: g.goal.label, cls: g.goal.cls, title: g.goal.title }, agents: [], key: "goal:" + g.goal.label };
+          out.push(tp);
+        } else if (g.goal.cls !== "goalmet") tp.goal.cls = "goal";
+        tp.agents.push(a);
+      });
+    });
+    return out;
   }
   function normalize(D) {
+    var owners = (D.owners || []).map(owner).filter(function (o) { return o.groups.length; });
     return {
       h1: str(D.h1),
       needs: (Array.isArray(D.needs) ? D.needs : []).map(str),
       person: { label: str((D.person || {}).label || "You"), title: str((D.person || {}).title) },
       counts: (D.counts || []).map(count),
-      owners: (D.owners || []).map(owner).filter(function (o) { return o.groups.length; })
+      tops: tops(owners)
     };
   }
 
@@ -243,11 +266,10 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
 
   function render(raw) {
     lastRaw = raw;
-    var D = normalize(raw), seen = {}, owners = D.owners;
-    owners.forEach(function (o) {
-      o.groups.forEach(function (g) {
-        g.key = o.label + "/" + (g.goal ? g.goal.label : "");
-        g.states.forEach(function (st) { st.key = g.key + "/" + st.id; st.branches = foldList(st.branches, st.key); });
+    var D = normalize(raw), seen = {}, tops = D.tops;
+    tops.forEach(function (tp) {
+      tp.agents.forEach(function (a) {
+        a.states.forEach(function (st) { st.key = a.key + "/" + st.id; st.branches = foldList(st.branches, st.key); });
       });
     });
     document.getElementById("h1").textContent = D.h1;
@@ -263,7 +285,7 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
     needs.forEach(function (n) { var li = document.createElement("li"); li.textContent = n; list.appendChild(li); });
     document.getElementById("needs").hidden = !needs.length;
     var holder = document.getElementById("tree"); holder.textContent = "";
-    if (!owners.length) return;
+    if (!tops.length) return;
     var svg = document.createElementNS(NS, "svg");
     var edges = document.createElementNS(NS, "g"), nodes = document.createElementNS(NS, "g");
 
@@ -307,22 +329,21 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
       b.y = (first + last) / 2;
       y += gap;
     }
-    owners.forEach(function (o) {
-      var kids = [];
-      o.groups.forEach(function (g) {
-        g.states.forEach(function (st) {
+    function mid(list) { return (list[0].y + list[list.length - 1].y) / 2; }
+    tops.forEach(function (tp) {
+      tp.agents.forEach(function (a) {
+        a.states.forEach(function (st) {
           st.branches.forEach(lay);
-          st.y = (st.branches[0].y + st.branches[st.branches.length - 1].y) / 2;
-          if (!g.goal) kids.push(st.y);
+          st.y = mid(st.branches);
         });
-        g.y = (g.states[0].y + g.states[g.states.length - 1].y) / 2;
-        if (g.goal) kids.push(g.y);
+        // An agent with nothing under its goal yet takes one row of its own.
+        if (a.states.length) a.y = mid(a.states); else { a.y = y; y += rowH + gap; }
+        y += ownerGap;
       });
-      o.y = (kids[0] + kids[kids.length - 1]) / 2;
-      y += ownerGap;
+      tp.y = mid(tp.agents);
     });
     var height = y - gap - ownerGap + 10;
-    var rootY = (owners[0].y + owners[owners.length - 1].y) / 2;
+    var rootY = mid(tops);
 
     COLS.forEach(function (name, i) {
       var t = document.createElementNS(NS, "text");
@@ -339,15 +360,16 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
         if (it.r) { node(6, it.y, it.r, it.rc, b.key + "/" + it.l + "/6", it.t); edge(5, it.y, 6, it.y); }
       });
     }
+    // Person → Goal → Agent: a goal box, then each agent serving it; an agent with no goal straight off the person.
     node(0, rootY, D.person.label, "person", "root", D.person.title);
-    owners.forEach(function (o) {
-      node(1, o.y, o.label, o.cls, o.label, o.title);
-      edge(0, rootY, 1, o.y);
-      o.groups.forEach(function (g) {
-        if (g.goal) { node(2, g.y, g.goal.label, g.goal.cls, g.key + "/goal", g.goal.title); edge(1, o.y, 2, g.y); }
-        g.states.forEach(function (st) {
-          node(3, st.y, st.label, st.cls, st.key, st.label + (g.goal ? ": " + g.goal.label : ""));
-          if (g.goal) edge(2, g.y, 3, st.y); else edge(1, o.y, 3, st.y);
+    tops.forEach(function (tp) {
+      if (tp.goal) { node(1, tp.y, tp.goal.label, tp.goal.cls, tp.key, tp.goal.title); edge(0, rootY, 1, tp.y); }
+      tp.agents.forEach(function (a) {
+        node(2, a.y, a.label, a.cls, tp.key + "/" + a.label, a.title);
+        if (tp.goal) edge(1, tp.y, 2, a.y); else edge(0, rootY, 2, a.y);
+        a.states.forEach(function (st) {
+          node(3, st.y, st.label, st.cls, st.key, st.label + ": " + a.label + (tp.goal ? ", goal " + tp.goal.label : ""));
+          edge(2, a.y, 3, st.y);
           st.branches.forEach(function (b) { branch(b, st.y); });
         });
       });
@@ -355,7 +377,7 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
 
     svg.setAttribute("viewBox", "0 0 " + VW + " " + height);
     svg.setAttribute("role", "img");
-    svg.setAttribute("aria-label", D.h1 + ": tree from person to agents, goals, states, branches, tickets and pull requests");
+    svg.setAttribute("aria-label", D.h1 + ": tree from person to goals, agents, states, branches, tickets and pull requests");
     svg.appendChild(edges); svg.appendChild(nodes);
     holder.appendChild(svg);
     prev = seen;
