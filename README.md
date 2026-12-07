@@ -284,10 +284,29 @@ works, and clones at launch. `flotilla pack` shows each pack and its image.
 
 ## Sharing a Boat account
 
-By default `boat.namePrefix` is empty, so you see every flotilla boat on your
-Boat account. Teammates sharing one Boat account or key can each set a prefix
+By default `boat.namePrefix` is empty. Teammates sharing one Boat account or key can each set a prefix
 with `flotilla init --prefix <name>-` (or `boat.namePrefix` in the config) so
 each sees, reads and stops only their own boats.
+
+Each install also lists only the boats it launched. The first time flotilla reads
+its config it writes an install id there (`home`), and every boat it launches,
+and every boat those boats launch, carries that id in its `flotilla.home`
+label. `flotilla ls`, `flotilla tree`, the page, `/tree` and coordinator
+check-ins are built only from boats with this install's id. So two home boxes on
+one Boat account, or a laptop and a cloud home box (`flotilla cloud up` gives the
+home box its own id), never list each other's boats, even with the same prefix.
+Boats launched before the label existed get it on startup (the page's service, or
+any `flotilla` command on your machine), but only when this install's own records
+claim them: the boat works for a coordinator this install keeps, it is that
+coordinator's cloud boat, its sandbox id is a launch in this install's audit log,
+or it was launched by such a boat. No other boat is labelled, and an unlabelled
+boat no install claims is listed nowhere. It runs until its TTL ends.
+
+Every boat and coordinator also records who started it: the config's `person`
+(for example your email), or `git config user.email` when that is unset. A boat
+carries it in its `flotilla.by` label, a coordinator in its record. `flotilla ls`
+shows it in a `by` column, and the tree shows it under each coordinator and beside
+each boat row. Boats and coordinators from before this show `unknown`.
 
 The config holds no secrets, only where each one is, so a team can pass one
 around. What stays local is the prefix, anything kept in a machine's secret
@@ -432,8 +451,8 @@ conversation.
 
 Outside the page, `FLOTILLA_COORDINATOR=<id>` names the coordinator, with the
 same rules, for `flotilla mcp` and for `flotilla launch` (or pass
-`--coordinator <id>`). `flotilla ls` shows each boat's coordinator, and
-`flotilla ls --coordinator <id>` only that coordinator's boats.
+`--coordinator <id>`). `flotilla ls` shows each boat's coordinator and who
+started it, and `flotilla ls --coordinator <id>` only that coordinator's boats.
 
 A coordinator runs on an **Anthropic API key by default** (`ANTHROPIC_API_KEY`).
 Running it on a Claude subscription login stays possible by selecting an account
@@ -583,6 +602,8 @@ flotilla launch api --agent claude --item w1a2b3c --task "…"
 The tree draws the whole fleet in black and white: you, each goal, the coordinators that
 serve it (one goal box for all of them; a coordinator with no goal hangs straight off you),
 the states (Done, Now, On you, Left), the branches of its plan, each item and its pull request.
+Who started each coordinator is written under its box, and who started each row's boat is in
+a last column, "Started by" (`unknown` for ones from before that was recorded).
 Running work has moving dashes, what waits on you is black with a ring, and a box that
 changed flashes. The rules for every box are in
 [`docs/work-tree/DISPLAY-RULES.md`](docs/work-tree/DISPLAY-RULES.md).

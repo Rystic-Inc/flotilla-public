@@ -422,7 +422,8 @@ test("agents that serve one goal sit together under it, and an agent with no goa
   );
   // The outline reads the same way: the goal, its agents one step in, an agent with no goal at the left.
   const text = treeText(tree);
-  assert.match(text, /\nGoal: Checkout live \(not met\)\n {2}Ada\n {4}Done\n {6}Payments +✓ #9 merged +Webhook\n {4}Left\n {6}Payments +not started +Refunds page\n {2}Lin\n {2}Ned\n {4}Now\n {6}Cart +running +Cart API\n {4}Left\n {6}Goal +not started +Checkout live\n\nGrace\n {2}Now\n {4}Misc +blocked: no boat +Docs typo\n\nGoal: Docs site live \(not met\)\n {2}Mae\n/);
+  // Coordinators and a boat from before people were recorded read "unknown".
+  assert.match(text, /\nGoal: Checkout live \(not met\)\n {2}Ada \(started by unknown\)\n {4}Done\n {6}Payments +✓ #9 merged +Webhook\n {4}Left\n {6}Payments +not started +Refunds page\n {2}Lin \(started by unknown\)\n {2}Ned \(started by unknown\)\n {4}Now\n {6}Cart +running +Cart API {2}\[by unknown\]\n {4}Left\n {6}Goal +not started +Checkout live\n\nGrace \(started by unknown\)\n {2}Now\n {4}Misc +blocked: no boat +Docs typo\n\nGoal: Docs site live \(not met\)\n {2}Mae \(started by unknown\)\n/);
 });
 
 test("a goal several agents serve is met only once every one of them has met it", () => {
@@ -501,11 +502,14 @@ function drawPage(tree: Tree) {
   const W = [...(/W = \[([^\]]+)\]/.exec(script)![1].split(",").map(Number))];
   const [edgesG, nodesG] = svg.children;
   const cols = nodesG.children.filter((n) => n.tag === "text").map((n) => n.text);
+  // The "Started by" cells are text, not boxes.
+  const byCells = nodesG.children.filter((n) => n.tag === "g" && n.attrs.class === "bycell").map((g) => ({ y: Number(g.children[0].attrs.y) - 0.5, text: g.children[0].text, title: g.children[1].text }));
   const boxes = nodesG.children
-    .filter((n) => n.tag === "g")
+    .filter((n) => n.tag === "g" && n.attrs.class !== "bycell")
     .map((g) => {
       const r = g.children.find((c) => c.tag === "rect" && c.attrs.class !== "ring")!;
-      return { col: X.indexOf(Number(r.attrs.x)), y: Number(r.attrs.y) + Number(r.attrs.height) / 2, label: g.children.find((c) => c.tag === "text")!.text, cls: g.attrs.class };
+      const texts = g.children.filter((c) => c.tag === "text");
+      return { col: X.indexOf(Number(r.attrs.x)), y: Number(r.attrs.y) + Number(r.attrs.height) / 2, label: texts[0].text, sub: texts.find((c) => c.attrs.class === "by")?.text, cls: g.attrs.class };
     });
   const edges = edgesG.children.map((p) => {
     const [x1, y1, , , y2, x2] = /^M(\S+) (\S+)H(\S+)V(\S+)H(\S+)$/.exec(p.attrs.d)!.slice(1).map(Number).reduce<number[]>((a, n, i) => (i === 2 ? [...a, n, n] : [...a, n]), []);
@@ -516,12 +520,13 @@ function drawPage(tree: Tree) {
     const e = edges.find((x) => x.x2 === X[b.col] && x.y2 === b.y);
     return e && boxes.find((p) => X[p.col] + W[p.col] === e.x1 && p.y === e.y1);
   };
-  return { cols, boxes, parent };
+  return { cols, boxes, byCells, parent, viewBox: svg.attrs.viewBox };
 }
 
 test("the page draws Person, Goal, Agent: one goal box per goal, and an agent with no goal off the person", () => {
   const { cols, boxes, parent } = drawPage(fleetWithGoals());
-  assert.deepEqual(cols, ["Person", "Goal", "Agent", "State", "Branch", "Ticket or run", "Pull request"]);
+  // A row with a boat on it: the last column says who started it.
+  assert.deepEqual(cols, ["Person", "Goal", "Agent", "State", "Branch", "Ticket or run", "Pull request", "Started by"]);
   const at = (col: number) => boxes.filter((b) => b.col === col);
   assert.deepEqual(at(0).map((b) => b.label), ["You"]);
   assert.deepEqual(at(1).map((b) => [b.label, b.cls]), [["Checkout live", "goal"], ["Docs site live", "goal"]], "one goal box per goal, none empty");

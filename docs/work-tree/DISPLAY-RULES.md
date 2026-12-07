@@ -18,6 +18,8 @@ Seven, always in this order: Person, Goal, Agent, State, Branch, Ticket or run, 
 5. **Ticket or run:** the left box of an item.
 6. **Pull request:** the right box of an item.
 
+In flotilla, who started each agent and boat is shown as well, outside the seven columns. An owner row's `by` (its coordinator's person, `unknown` for one from before people were recorded, or for work no open coordinator owns, the people who started its boats) is a line of small text under the agent's box. An item's `by` (who started the boat on the row: a boat's own row, or a work item's with boats, `unknown` for a boat with no `flotilla.by` label) is plain text in an eighth column, "Started by", drawn only when some row has a boat. The hover holds the whole name.
+
 ## Items
 
 An item is `{l, r, t, lc, rc, s}`.

@@ -27,7 +27,7 @@ import {
 } from "./accounts.ts";
 import type { CredentialProfile } from "./boat.ts";
 import { CREDENTIALS, describeAccount, hostsOfAccounts, isPlan, isServiceAccount, kindsOf, launchChoices, loadCatalog, type Catalog, type CredentialKind } from "./catalog.ts";
-import { CONFIG_PATH, defaultConfig, loadConfig, saveConfig, type Config } from "./config.ts";
+import { CONFIG_PATH, defaultConfig, ensureHome, loadConfig, saveConfig, type Config } from "./config.ts";
 import { DEFAULT_CHECK_IN_MINUTES, DEFAULT_WATCH_SECONDS } from "./checkin.ts";
 import { coordinatorAuth } from "./coordinator.ts";
 import { describeSlack } from "./slack-setup.ts";
@@ -84,12 +84,16 @@ export const STARTER_TASKS: StarterTask[] = [
   },
 ];
 
-/** The config, written with defaults the first time so no command needs `init` run before it. */
+/**
+ * The config, written with defaults the first time so no command needs `init` run before it. A config
+ * from before install ids gets its `home` here, once, so the boats it launches from then on are its own.
+ */
 export function ensureConfig(path = CONFIG_PATH): Config {
   if (!existsSync(path)) {
     saveConfig(defaultConfig(), path);
     process.stderr.write(`flotilla: wrote a starting config to ${path}\n`);
   }
+  ensureHome(path);
   return loadConfig(path);
 }
 

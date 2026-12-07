@@ -7,7 +7,7 @@ import { BoatError, type NetworkPolicy, type Sandbox } from "./boat.ts";
 import { ACCOUNT_NAME_RE, defaultStore, type SecretStore } from "./accounts.ts";
 import { quietly } from "./audit.ts";
 import { CREDENTIALS } from "./catalog.ts";
-import { saveConfig, type Account, type CloudConfig, type Config } from "./config.ts";
+import { cleanPerson, newHomeId, saveConfig, type Account, type CloudConfig, type Config } from "./config.ts";
 import { loadEnv, resolveSecret } from "./env.ts";
 import {
   BOAT_PROXY_SENTINEL,
@@ -79,6 +79,10 @@ export interface CloudHomeConfigInput {
   rysticEnabled?: boolean;
   /** Accounts whose secrets were written to the home boat's secret files (see `cloudSecretAccounts`). */
   secretAccounts?: string[];
+  /** Who starts its boats: this machine's person, written out since the home boat has no git email of theirs. */
+  person?: string;
+  /** The home boat's own install id, so it lists only the boats it launched; it makes one itself when unset. */
+  home?: string;
 }
 
 /** The home boat's 0600 file holding one variable of an account it carries. */
@@ -206,6 +210,7 @@ async function syncCloudAccounts(fleet: Fleet, sandboxId: string, warnings: stri
  * - keeps `secretAccounts` (service accounts such as GitHub and Linear), each variable read from a 0600 file on the home boat
  * - runs the coordinator through Boat's AI credentials proxy (`coordinator.boatProxy = true`)
  * - carries optional Slack (via a 0600 file, never macOS keychain commands) and optional Rystic only when configured
+ * - records the person who starts its boats, and its own install id (not this machine's: it lists only its own boats)
  */
 export function cloudHomeConfig(config: Config, input: CloudHomeConfigInput): Config {
   const keptAccounts = Object.keys(config.accounts).filter((name) => {
@@ -254,7 +259,10 @@ export function cloudHomeConfig(config: Config, input: CloudHomeConfigInput): Co
         }
       : undefined;
 
+  const person = cleanPerson(input.person) ?? cleanPerson(config.person);
   return {
+    ...(person ? { person } : {}),
+    ...(input.home ? { home: input.home } : {}),
     envFiles: [],
     boat: {
       ...config.boat,
@@ -704,6 +712,8 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     slack: slackMeta,
     rysticEnabled,
     secretAccounts: carried.accounts,
+    person: fleet.person,
+    home: newHomeId(),
   });
 
   const bundle = opts.source ? undefined : bundleLocalFlotilla();

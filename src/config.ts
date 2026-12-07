@@ -1,4 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { expandHome, type SecretRef } from "./env.ts";
 import type { RysticConfig } from "./simulators.ts";
@@ -152,6 +155,16 @@ export interface CloudConfig {
 }
 
 export interface Config {
+  /**
+   * Who starts the boats and coordinators of this install (e.g. an email). Every boat carries it in its
+   * `flotilla.by` label and every coordinator record in `person`. When unset, `git config user.email` is used.
+   */
+  person?: string;
+  /**
+   * This install's id: every boat it launches carries it in its `flotilla.home` label, and it lists only
+   * boats with its id (or with none, from before the label). Written once, the first time the config is read.
+   */
+  home?: string;
   envFiles: string[];
   boat: {
     apiKey: SecretRef;
@@ -279,7 +292,64 @@ export function loadConfig(path = CONFIG_PATH): Config {
   };
 }
 
+/**
+ * Gives the config file an install id (`home`) when it has none, the first time it is read, and returns
+ * the id the file holds. Only that field is added; the rest of the file is written back as it was.
+ */
+export function ensureHome(path = CONFIG_PATH): string | undefined {
+  const read = (): Record<string, unknown> => JSON.parse(readFileSync(path, "utf8"));
+  let raw: Record<string, unknown>;
+  try {
+    raw = read();
+  } catch {
+    // A config that cannot be read is reported by whatever loads it next.
+    return undefined;
+  }
+  if (typeof raw.home === "string" && raw.home.trim()) return raw.home;
+  try {
+    writeFileSync(path, JSON.stringify({ home: newHomeId(), ...raw }, null, 2) + "\n", { mode: 0o600 });
+    // Two processes that start at once may each write one; both go on with the one the file kept.
+    const kept = read().home;
+    return typeof kept === "string" ? kept : undefined;
+  } catch (e) {
+    process.stderr.write(`flotilla: could not write an install id to ${path} (${(e as Error).message}); this install lists every boat until it can\n`);
+    return undefined;
+  }
+}
+
 export function saveConfig(config: Config, path = CONFIG_PATH): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeFileSync(path, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
 }
+
+/** A fresh install id for `Config.home`: `h` and twelve hex digits. */
+export function newHomeId(): string {
+  return `h${randomBytes(6).toString("hex")}`;
+}
+
+/** The longest `person` written to a boat's label; a longer one is cut. */
+export const PERSON_MAX = 100;
+
+/** A person as it goes in a label and a record: one line, no control characters, at most PERSON_MAX characters. */
+export function cleanPerson(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const s = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, PERSON_MAX).trim();
+  return s || undefined;
+}
+
+/** `git config user.email` as the person who runs flotilla here, read from the home directory so no repository's own setting stands in. */
+export function gitEmail(): string | undefined {
+  try {
+    return execFileSync("git", ["config", "--get", "user.email"], { cwd: homedir(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Who starts this install's boats and coordinators: the config's `person`, else `git config user.email`, else no one known. */
+export function personOf(config: Pick<Config, "person">, fallback: () => string | undefined = gitEmail): string | undefined {
+  return cleanPerson(config.person) ?? cleanPerson(fallback());
+}
+
+/** What is shown for a boat or coordinator that records no person (one from before the label). */
+export const UNKNOWN_PERSON = "unknown";
