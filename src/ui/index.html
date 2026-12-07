@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="flotilla-token" content="__FLOTILLA_PAGE_TOKEN__">
 <title>Flotilla</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
@@ -597,10 +598,14 @@
 </dialog>
 <script>
 const $ = (id) => document.getElementById(id);
+// This launch's page token, written in by the server: every API request carries it.
+const PAGE_TOKEN = document.querySelector('meta[name="flotilla-token"]')?.content ?? "";
+// Event streams and images cannot send a header, so they carry the token in the URL.
+const withToken = (u) => `${u}${u.includes("?") ? "&" : "?"}token=${encodeURIComponent(PAGE_TOKEN)}`;
 const api = async (path, body) => {
   let res;
   try {
-    res = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) });
+    res = await fetch(path, body === undefined ? { headers: { "x-flotilla": PAGE_TOKEN } } : { method: "POST", headers: { "content-type": "application/json", "x-flotilla": PAGE_TOKEN }, body: JSON.stringify(body) });
   } catch {
     // The browser's own words for this ("NetworkError", "Failed to fetch") say nothing of what to do.
     throw new Error("The request did not reach flotilla. Check that `flotilla up` is still running in a terminal, then try again.");
@@ -1142,7 +1147,7 @@ function watchSelected() {
   const b = selectedBoat(), name = selected;
   if (b && !b.id && b.state === "failed") { source?.close(); source = null; return; }
   if (source || !name) return;
-  source = new EventSource(`/api/boats/${name}/stream`);
+  source = new EventSource(withToken(`/api/boats/${name}/stream`));
   source.onmessage = (m) => { for (const e of JSON.parse(m.data).events) events.set(e.id, e); if (selected === name) renderActivity(); };
 }
 
@@ -1353,7 +1358,7 @@ function addRelay(m) {
 }
 async function startRelay() {
   try { for (const m of await api("/api/relay/messages")) addRelay(m); } catch {}
-  const s = new EventSource("/api/relay/stream"); s.onmessage = (m) => addRelay(JSON.parse(m.data).message);
+  const s = new EventSource(withToken("/api/relay/stream")); s.onmessage = (m) => addRelay(JSON.parse(m.data).message);
 }
 
 // ---- Usage ----
@@ -1834,7 +1839,7 @@ function openCoord(id) {
   const ph = el("div", "empty", "Ask this coordinator to split a job across boats. Each coordinator keeps its own conversation and its own boats."); ph.dataset.ph = "1";
   $("chat").replaceChildren(ph);
   showBusy(Boolean(coordOf(id)?.busy)); showCoordAccount(); renderTabs(); renderBoats();
-  const s = (chatSource = new EventSource(`/api/coordinators/${encodeURIComponent(id)}/stream`));
+  const s = (chatSource = new EventSource(withToken(`/api/coordinators/${encodeURIComponent(id)}/stream`)));
   s.onmessage = (m) => { if (chatSource === s) chatEvent(JSON.parse(m.data)); };
 }
 function summarizeCoordTools(tools) {
@@ -1879,7 +1884,7 @@ function appendChatEvent(e) {
     if (Array.isArray(e.images) && e.images.length) {
       const strip = el("div", "msg-imgs");
       for (const img of e.images) {
-        const src = `/api/coordinators/${encodeURIComponent(current)}/images/${encodeURIComponent(img.id)}`;
+        const src = withToken(`/api/coordinators/${encodeURIComponent(current)}/images/${encodeURIComponent(img.id)}`);
         const link = el("a"); link.href = src; link.target = "_blank"; link.rel = "noopener";
         const pic = el("img"); pic.src = src; pic.alt = "Attached image";
         link.append(pic); strip.append(link);

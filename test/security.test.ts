@@ -85,16 +85,16 @@ test("the loopback server blocks DNS rebinding, cross-origin, cross-site, prefli
 
     // Disallowed Origins (external website, sandboxed null, another localhost port) are rejected.
     for (const origin of ["https://evil.example", "null", "http://localhost:3000"]) {
-      const r = await rawHttp(ui.url, { method: "POST", path: "/api/boats", headers: { host: `127.0.0.1:${port}`, origin, "x-flotilla": "1", "content-type": "application/json" }, body: "{}" });
+      const r = await rawHttp(ui.url, { method: "POST", path: "/api/boats", headers: { host: `127.0.0.1:${port}`, origin, "x-flotilla": ui.token, "content-type": "application/json" }, body: "{}" });
       assert.equal(r.status, 403, `expected 403 for Origin: ${origin}`);
       assert.equal(r.headers["access-control-allow-origin"], undefined);
     }
 
-    // Same-origin Origin is allowed when x-flotilla: 1 is present.
+    // Same-origin Origin is allowed when the page token is present.
     const ok = await rawHttp(ui.url, {
       method: "POST",
       path: "/api/boats",
-      headers: { host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}`, "sec-fetch-site": "same-origin", "x-flotilla": "1", "content-type": "application/json" },
+      headers: { host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}`, "sec-fetch-site": "same-origin", "x-flotilla": ui.token, "content-type": "application/json" },
       body: JSON.stringify({ name: "safe", harness: "claude", model: "m", env: { EVIL: "1" }, extraRules: "injected" }),
     });
     assert.equal(ok.status, 202);
@@ -103,7 +103,7 @@ test("the loopback server blocks DNS rebinding, cross-origin, cross-site, prefli
 
     // Sec-Fetch-Site blocks cross-site and cross-port (same-site) reads and writes to /api/*.
     for (const site of ["cross-site", "same-site"]) {
-      const r = await rawHttp(ui.url, { path: "/api/boats", headers: { host: `127.0.0.1:${port}`, "sec-fetch-site": site } });
+      const r = await rawHttp(ui.url, { path: "/api/boats", headers: { host: `127.0.0.1:${port}`, "sec-fetch-site": site, "x-flotilla": ui.token } });
       assert.equal(r.status, 403, `expected 403 for Sec-Fetch-Site: ${site}`);
     }
 
@@ -113,11 +113,11 @@ test("the loopback server blocks DNS rebinding, cross-origin, cross-site, prefli
     assert.equal(preflight.headers["access-control-allow-origin"], undefined);
 
     // Malformed JSON returns 400; invalid ttl_minutes returns 400; oversized body returns 413.
-    const badJson = await rawHttp(ui.url, { method: "POST", path: "/api/boats", headers: { host: `127.0.0.1:${port}`, "x-flotilla": "1" }, body: "{not json" });
+    const badJson = await rawHttp(ui.url, { method: "POST", path: "/api/boats", headers: { host: `127.0.0.1:${port}`, "x-flotilla": ui.token }, body: "{not json" });
     assert.equal(badJson.status, 400);
-    const badTtl = await rawHttp(ui.url, { method: "POST", path: "/api/boats", headers: { host: `127.0.0.1:${port}`, "x-flotilla": "1" }, body: JSON.stringify({ name: "x", ttl_minutes: 99999 }) });
+    const badTtl = await rawHttp(ui.url, { method: "POST", path: "/api/boats", headers: { host: `127.0.0.1:${port}`, "x-flotilla": ui.token }, body: JSON.stringify({ name: "x", ttl_minutes: 99999 }) });
     assert.equal(badTtl.status, 400);
-    const huge = await rawHttp(ui.url, { method: "POST", path: "/api/boats", headers: { host: `127.0.0.1:${port}`, "x-flotilla": "1" }, body: "a".repeat(1_048_600) });
+    const huge = await rawHttp(ui.url, { method: "POST", path: "/api/boats", headers: { host: `127.0.0.1:${port}`, "x-flotilla": ui.token }, body: "a".repeat(1_048_600) });
     assert.equal(huge.status, 413);
   } finally {
     await ui.close();

@@ -83,15 +83,15 @@ async function page(fake: ReturnType<typeof fakeBoat>, opts: Partial<Parameters<
   fleet.pollMs = 1;
   const ui = await serveUi(fleet, { port: 0, saveConfig: () => {}, coordinators: join(mkdtempSync(join(tmpdir(), "flotilla-page-")), "coordinators"), ...opts });
   const post = async (path: string, body: unknown = {}) => {
-    const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) });
+    const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": ui.token }, body: JSON.stringify(body) });
     return { status: res.status, body: (await res.json()) as any };
   };
-  const boats = async () => (await (await fetch(`${ui.url}/api/boats`)).json()) as (BoatInfo & { error?: string })[];
-  const coordinator = (((await (await fetch(`${ui.url}/api/coordinators`)).json()) as any).coordinators as { id: string }[])[0].id;
+  const boats = async () => (await (await fetch(`${ui.url}/api/boats`, { headers: { "x-flotilla": ui.token } })).json()) as (BoatInfo & { error?: string })[];
+  const coordinator = (((await (await fetch(`${ui.url}/api/coordinators`, { headers: { "x-flotilla": ui.token } })).json()) as any).coordinators as { id: string }[])[0].id;
   /** What a page that has this coordinator's chat open has been sent. */
   const chat = async () => {
     const stop = new AbortController();
-    const res = await fetch(`${ui.url}/api/coordinators/${coordinator}/stream`, { signal: stop.signal });
+    const res = await fetch(`${ui.url}/api/coordinators/${coordinator}/stream`, { signal: stop.signal, headers: { "x-flotilla": ui.token } });
     const reader = res.body!.getReader();
     setTimeout(() => stop.abort(), 60);
     let text = "";
@@ -241,7 +241,7 @@ test("the boats list is not held back by a boat whose history is slow or cannot 
   const ui = await serveUi(fleet, { port: 0, saveConfig: () => {}, glanceWaitMs: 40 });
   try {
     const started = Date.now();
-    const lists = (await Promise.all([1, 2, 3].map(async () => (await fetch(`${ui.url}/api/boats`)).json()))) as (BoatInfo & { glance?: { events: number } })[][];
+    const lists = (await Promise.all([1, 2, 3].map(async () => (await fetch(`${ui.url}/api/boats`, { headers: { "x-flotilla": ui.token } })).json()))) as (BoatInfo & { glance?: { events: number } })[][];
     assert.ok(Date.now() - started < 1500, `the list took ${Date.now() - started}ms`);
     for (const list of lists) {
       // Every boat is listed; only the one that could be read in time carries what its agent last did.
@@ -295,7 +295,7 @@ test("the page loads nothing from outside itself, as its content security policy
   const fake = fakeBoat();
   const p = await page(fake);
   try {
-    const res = await fetch(p.ui.url);
+    const res = await fetch(p.ui.url, { headers: { "x-flotilla": p.ui.token } });
     const csp = res.headers.get("content-security-policy") ?? "";
     for (const part of ["default-src 'none'", "script-src 'unsafe-inline'", "style-src 'unsafe-inline'", "connect-src 'self'", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self'"]) {
       assert.ok(csp.includes(part), `the page's policy lost ${part}`);
@@ -303,7 +303,8 @@ test("the page loads nothing from outside itself, as its content security policy
     assert.equal(res.headers.get("x-frame-options"), "DENY");
     assert.equal(res.headers.get("x-content-type-options"), "nosniff");
     assert.equal(res.headers.get("referrer-policy"), "no-referrer");
-    assert.equal(await res.text(), PAGE);
+    // The page is served as written, with this launch's token in place of the placeholder.
+    assert.equal(await res.text(), PAGE.replace("__FLOTILLA_PAGE_TOKEN__", p.ui.token));
   } finally {
     await p.ui.close();
   }
@@ -337,7 +338,7 @@ test("boat row controls use an accessible lock icon with tooltip and a tell form
   const ui = await serveUi(fleet, { port: 0, saveConfig: () => {} });
   try {
     const post = async (path: string, body: unknown) => {
-      const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) });
+      const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": ui.token }, body: JSON.stringify(body) });
       return { status: res.status, body: (await res.json()) as any };
     };
     const empty = await post("/api/boats/alpha/tell", { text: "   " });
@@ -346,7 +347,7 @@ test("boat row controls use an accessible lock icon with tooltip and a tell form
 
     // Open the boat activity SSE stream and verify tell triggers an immediate refresh (< 500ms, well below the 2s poll).
     const stop = new AbortController();
-    const streamRes = await fetch(`${ui.url}/api/boats/alpha/stream`, { signal: stop.signal });
+    const streamRes = await fetch(`${ui.url}/api/boats/alpha/stream`, { signal: stop.signal, headers: { "x-flotilla": ui.token } });
     const reader = streamRes.body!.getReader();
     const decoder = new TextDecoder();
     await reader.read(); // ": open\n\n"

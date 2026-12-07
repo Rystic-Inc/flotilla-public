@@ -231,6 +231,16 @@ export class UsageTracker {
     this.ledger.add({ id: `coordinator:${coordinator.id}:${account}`, name: coordinator.name, accounts: [account], harness: COORDINATOR_HARNESS, coordinator: coordinator.id }, usage);
   }
 
+  /**
+   * Today's (UTC) estimated spend in dollars: Boat's meters plus tokens billed
+   * by the token, as last collected. Best-effort: where Boat's AI proxy is off,
+   * token counts come from files on the boat, which the boat can write.
+   */
+  spentToday(now = Date.now()): number {
+    const s = summarize(this.ledger.all(), this.fleet.config, dayOf(now));
+    return (s.boatCost ?? 0) + (s.billedCost ?? 0);
+  }
+
   /** `days` counts back from today (UTC): 1 is today alone. `fresh` rereads the plan limits. */
   async report(days?: number, fresh = false): Promise<UsageReport> {
     const sinceDay = days ? dayOf(Date.now() - (days - 1) * 86_400_000) : "";
