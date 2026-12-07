@@ -116,11 +116,15 @@ const remoteFetch: typeof fetch = async (input, init) => {
   return new Response("{}", { status: 404 });
 };
 
-function setup(home: { state: string; type?: string } | undefined, opts: { refuseTypes?: string[]; cloud?: Partial<NonNullable<Config["cloud"]>> } = {}) {
+function setup(
+  home: { state: string; type?: string } | undefined,
+  opts: { refuseTypes?: string[]; cloud?: Partial<NonNullable<Config["cloud"]>>; prepare?: (config: Config) => void; env?: Record<string, string> } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), "flotilla-cloud-resize-"));
   const store = fileStore(join(dir, "secrets"));
   const boat = fakeBoat(home, opts);
   const config = defaultConfig("test-");
+  opts.prepare?.(config);
   if (home) {
     config.cloud = {
       sandboxId: HOME_ID,
@@ -135,6 +139,7 @@ function setup(home: { state: string; type?: string } | undefined, opts: { refus
   const fleet = new Fleet(config, new BoatClient({ apiKey: "boat_admin_key", apiUrl: "https://boat.test/api/v1", fetch: boat.fetchImpl }), {
     BOAT_API_KEY: "boat_admin_key",
     ANTHROPIC_API_KEY: "sk-ant-real-key",
+    ...opts.env,
   });
   fleet.pollMs = 1;
   const saved: Config[] = [];
@@ -336,5 +341,50 @@ test("cloud up --max-boats on a new home boat puts boat.maxBoats in the config i
     assert.equal(t.config.cloud?.maxBoats, 8);
   } finally {
     t.cleanup();
+  }
+});
+
+test("on an existing home boat, --type and --max-boats work together with the service-account sync: resize, maxBoats, secret files, accounts merge, then restart", async () => {
+  const GH = "ghp_local_github_token_123";
+  const t = setup(
+    { state: "running", type: "default" },
+    {
+      prepare: (config) => {
+        config.accounts.github = { vendor: "github", env: { GH_TOKEN: { fromEnv: "LOCAL_GH" }, GITHUB_TOKEN: { fromEnv: "LOCAL_GH" } } };
+        config.packs.work = { repos: ["org/repo"], accounts: ["github"] };
+      },
+      env: { LOCAL_GH: GH },
+    },
+  );
+  const home = mkdtempSync(join(tmpdir(), "flotilla-cloud-home-"));
+  try {
+    const r = await t.up({ type: "large", maxBoats: 12 });
+    assert.equal(r.action, "resized");
+    assert.deepEqual(r.resize, { from: "default", to: "large" });
+    assert.equal(r.maxBoats, 12);
+    assert.deepEqual(r.warnings, []);
+
+    const resumeAt = t.calls.findIndex((c) => c.path.endsWith("/resume"));
+    const cmds = t.calls.map((c, i) => ({ i, cmd: c.path.endsWith("/commands") ? String(c.body.command) : "" })).filter((c) => c.cmd);
+    const at = (pred: (cmd: string) => boolean) => cmds.find((c) => pred(c.cmd))?.i ?? -1;
+    const setMax = at((c) => c === cloudMaxBoatsScript(12));
+    const secrets = at((c) => c.includes("secrets/github.GH_TOKEN"));
+    const merge = at((c) => c.includes("c.accounts="));
+    const restart = at((c) => c.includes("systemctl restart"));
+    assert.ok(resumeAt >= 0 && resumeAt < setMax && setMax < secrets && secrets < merge && merge < restart, JSON.stringify({ resumeAt, setMax, secrets, merge, restart }));
+
+    // Run those commands, in that order, on a home boat's disk: both changes land in its config.
+    mkdirSync(join(home, ".config/flotilla"), { recursive: true });
+    const cfgPath = join(home, ".config/flotilla/config.json");
+    writeFileSync(cfgPath, JSON.stringify({ boat: { namePrefix: "test-", maxBoats: 16 }, accounts: {}, agents: {}, packs: { work: { repos: ["org/repo"], accounts: [] } } }), { mode: 0o600 });
+    for (const i of [setMax, secrets, merge]) await run("bash", ["-c", String(t.calls[i].body.command)], { env: { ...process.env, HOME: home } });
+    const after = JSON.parse(readFileSync(cfgPath, "utf8"));
+    assert.equal(after.boat.maxBoats, 12);
+    assert.deepEqual(after.packs.work.accounts, ["github"]);
+    assert.equal(after.accounts.github.env.GH_TOKEN.fromFile, "~/.config/flotilla/secrets/github.GH_TOKEN");
+    assert.equal(readFileSync(join(home, ".config/flotilla/secrets/github.GH_TOKEN"), "utf8").trim(), GH);
+  } finally {
+    t.cleanup();
+    rmSync(home, { recursive: true, force: true });
   }
 });
