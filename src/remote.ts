@@ -124,7 +124,7 @@ export class RemoteClient {
     return this.call("GET", "/api/boats");
   }
 
-  coordinators(): Promise<{ coordinators: { id: string; name: string; busy: boolean; account: string | null }[]; choices: unknown[] }> {
+  coordinators(): Promise<{ coordinators: { id: string; name: string; goal: { text: string; met?: boolean; setAt: number; metAt?: number } | null; busy: boolean; account: string | null }[]; choices: unknown[] }> {
     return this.call("GET", "/api/coordinators");
   }
 
