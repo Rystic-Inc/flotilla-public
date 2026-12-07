@@ -205,12 +205,13 @@ test("cloud up --type on a home boat already that size changes nothing and repor
   }
 });
 
-test("cloud up without --type reuses the home boat at its size and says nothing about size", async () => {
-  const t = setup({ state: "running", type: "default" });
+test("cloud up without --type reuses a home boat that matches boat.type at its size and says nothing about size", async () => {
+  const t = setup({ state: "running", type: "default" }, { prepare: (config) => (config.boat.type = "default") });
   try {
     const r = await t.up();
     assert.equal(r.action, "reused");
     assert.equal(r.resize, undefined);
+    assert.deepEqual(r.warnings, []);
     assert.deepEqual(lifecycle(t.calls), []);
     assert.equal(cloudUpReport(r).some((l) => l.includes("type:")), false);
   } finally {
@@ -386,5 +387,36 @@ test("on an existing home boat, --type and --max-boats work together with the se
   } finally {
     t.cleanup();
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("on an existing home boat, --type wins over the config's boat.type, and a plain cloud up after it does not undo the resize", async () => {
+  const t = setup({ state: "running", type: "large" }, { prepare: (config) => (config.boat.type = "large") });
+  try {
+    const r = await t.up({ type: "small" });
+    assert.equal(r.action, "resized");
+    assert.deepEqual(r.resize, { from: "large", to: "small" });
+
+    // boat.type is still large, but without --type the home boat keeps the size it was given: no stop, no resume.
+    t.calls.length = 0;
+    const r2 = await t.up();
+    assert.equal(r2.action, "reused");
+    assert.equal(r2.resize, undefined);
+    assert.deepEqual(lifecycle(t.calls), []);
+    assert.equal(t.sandboxes.get(HOME_ID).type, "small");
+    assert.equal(r2.warnings.length, 1);
+    assert.match(r2.warnings[0], /the home boat is small but boat.type in the config is large; it was not resized\. Pass --type large to resize it/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("a new home boat is made at the config's boat.type when no --type is given", async () => {
+  const t = setup(undefined, { prepare: (config) => (config.boat.type = "small") });
+  try {
+    await t.up({ source: "https://github.com/Rystic-Inc/flotilla-public.git" });
+    assert.equal(t.calls.find((c) => c.method === "POST" && c.path === "/sandboxes")?.body.type, "small");
+  } finally {
+    t.cleanup();
   }
 });
