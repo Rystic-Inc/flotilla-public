@@ -543,6 +543,8 @@ export function boatConfig(
     rystic: undefined,
     coordinator: undefined,
     relay: undefined,
+    // The person's home boat is theirs to target, not a boat's: with it, `flotilla launch` on the boat would refuse.
+    cloud: undefined,
   };
 }
 

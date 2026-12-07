@@ -48,6 +48,48 @@ export function isRemoteSelected(
   return Boolean(config.cloud?.defaultRemote);
 }
 
+/** The cloud home boat `flotilla cloud up` saved in this config (a stopped one counts: it resumes), or undefined. */
+export function configuredHomeBoat(config: Pick<Config, "cloud">): { name?: string; url?: string } | undefined {
+  const cloud = config.cloud;
+  // `flotilla cloud use local` alone writes `cloud: { defaultRemote: false }`: that is no home boat.
+  if (!cloud?.sandboxId && !cloud?.url) return undefined;
+  return { ...(cloud.name ? { name: cloud.name } : {}), ...(cloud.url ? { url: cloud.url } : {}) };
+}
+
+/**
+ * Why `flotilla up`, `flotilla ui` or `flotilla launch` must not start on this machine, or
+ * undefined when it may. With a cloud home boat configured, a local page would run a second set
+ * of coordinators and check-ins beside the home boat's, and a local launch would put boats outside
+ * it, so neither starts unless `--local` is passed. The home boat itself never refuses.
+ */
+export function localStartRefusal(
+  config: Pick<Config, "cloud">,
+  command: "up" | "ui" | "launch",
+  opts: { local?: boolean; env?: Record<string, string | undefined> } = {},
+): string | undefined {
+  if (opts.local) return undefined;
+  const env = opts.env ?? process.env;
+  if (env.FLOTILLA_CLOUD_HOME === "1") return undefined;
+  const home = configuredHomeBoat(config);
+  if (!home) return undefined;
+  const which = [home.name, home.url].filter(Boolean).join(" at ");
+  const lead = `a cloud home boat is configured${which ? ` (${which})` : ""}; its coordinators and check-ins run there`;
+  const steps: [string, string][] =
+    command === "launch"
+      ? [
+          ["Launch on the home boat:", "flotilla --remote launch …"],
+          ["Make the home boat the default:", "flotilla cloud use remote"],
+          ["Launch from this machine anyway:", "flotilla launch --local …"],
+        ]
+      : [
+          ["Open the home boat's page:", `flotilla ${command} --remote   (or flotilla cloud open)`],
+          ["Make the home boat the default:", "flotilla cloud use remote"],
+          ["Start on this machine anyway:", `flotilla ${command} --local`],
+        ];
+  const what = command === "launch" ? "start boats from this machine" : "start a second page and coordinator on this machine";
+  return `${lead}, so \`flotilla ${command}\` does not ${what}.\n` + steps.map(([label, cmd]) => `  ${label.padEnd(33)}${cmd}`).join("\n");
+}
+
 /** Resolves the cloud URL and stored auth/host tokens for remote CLI calls, or returns undefined in local mode. */
 export function resolveRemoteTarget(
   config: Pick<Config, "cloud" | "envFiles">,
