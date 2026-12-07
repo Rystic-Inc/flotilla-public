@@ -1,0 +1,367 @@
+// The e2e harness's own checks, on recorded shapes. These test the checker,
+// not flotilla: flotilla's proof is the harness run against GitHub and Boat.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { accuracy, closedUnmergedParts, compareSnapshot, openParts, flattenTree, parseReply, scoreReadability, timing, truthChanges, verdict } from "../e2e/lib/checks.ts";
+import { parseEnvFile, scrub } from "../e2e/lib/env.ts";
+import { renderReport, summaryLine } from "../e2e/lib/report.ts";
+import { boatDelete, prState, readBoat } from "../e2e/lib/truth.ts";
+import type { RunResult, TreeSnapshot, TruthPr, TruthReading, TruthSandbox } from "../e2e/lib/types.ts";
+
+const T0 = Date.parse("2026-12-07T00:00:00Z");
+const pr = (number: number, state: TruthPr["state"], extra: Partial<TruthPr> = {}): TruthPr => ({
+  number,
+  url: `https://github.com/o/r/pull/${number}`,
+  title: `part ${number}`,
+  state,
+  head: `b${number}`,
+  base: "run/x",
+  createdAt: new Date(T0).toISOString(),
+  mergedAt: state === "merged" ? new Date(T0 + 100_000).toISOString() : null,
+  closedAt: state !== "open" ? new Date(T0 + 100_000).toISOString() : null,
+  draft: false,
+  ...extra,
+});
+const box = (id: string, agent: TruthSandbox["agent"], role: string | null = null): TruthSandbox => ({
+  id,
+  name: `flt-e2e-x-${id}`,
+  state: "running",
+  agent,
+  role,
+  coordinator: null,
+  parent: null,
+  labels: {},
+  createdAt: null,
+});
+const reading = (at: number, prs: TruthPr[], boxes: TruthSandbox[] = []): TruthReading => ({ at, github: { prs }, boat: { sandboxes: boxes } });
+const tree = (items: object[]) => ({ meta: { h1: "t" }, owners: [{ id: "c1", label: "Coord", goals: [{ label: "Words shipped", cls: "goal" }], branches: [{ label: "Wave 1", items }] }] });
+const snap = (at: number, body: unknown, status = 200): TreeSnapshot => ({ at, status, body });
+
+test("prState reads merged, open and closed unmerged", () => {
+  assert.equal(prState({ state: "closed", merged_at: "x" }), "merged");
+  assert.equal(prState({ state: "open", merged_at: null }), "open");
+  assert.equal(prState({ state: "closed", merged_at: null }), "closed");
+});
+
+test("flattenTree reads the work-tree row shape, flat or under meta/page", () => {
+  const items = flattenTree(tree([{ l: "Slugify", r: "#3 green", t: "", lc: "agent", rc: "run", s: "now" }]));
+  assert.equal(items.length, 1);
+  assert.equal(items[0].goal, "Words shipped");
+  assert.equal(flattenTree({ "meta/page": {}, owners: [] }).length, 0);
+  assert.deepEqual(flattenTree(null), []);
+});
+
+test("no tree is a mismatch that names the HTTP status", () => {
+  const m = compareSnapshot({ at: T0, status: 404, body: { error: "not found" }, error: "GET /api/tree returned 404" }, reading(T0, []));
+  assert.equal(m.length, 1);
+  assert.equal(m[0].key, "tree");
+  assert.match(m[0].message, /404/);
+});
+
+test("a merged PR must show as done with ✓ #N merged", () => {
+  const r = reading(T0, [pr(3, "merged")]);
+  assert.equal(compareSnapshot(snap(T0, tree([{ l: "Slugify", r: "✓ #3 merged", lc: "agent", rc: "agent", s: "done" }])), r).length, 0);
+  const bad = compareSnapshot(snap(T0, tree([{ l: "Slugify", r: "#3 green", lc: "agent", rc: "none", s: "now" }])), r);
+  assert.equal(bad.length, 1);
+  assert.match(bad[0].message, /merged on GitHub/);
+});
+
+test("a PR missing from the tree, shown twice, or unknown to GitHub is a mismatch", () => {
+  const r = reading(T0, [pr(3, "open"), pr(4, "open")]);
+  const m = compareSnapshot(
+    snap(T0, tree([
+      { l: "A", r: "#3 checks", s: "now" },
+      { l: "B", r: "#3 green", s: "now" },
+      { l: "C", r: "#9 green", s: "now" },
+    ])),
+    r,
+  );
+  const msgs = m.map((x) => x.message).join("\n");
+  assert.match(msgs, /#4 is open on GitHub but is not on the tree/);
+  assert.match(msgs, /#3 shows on 2 items/);
+  assert.match(msgs, /no PR #9/);
+});
+
+test("a closed-unmerged PR must not read as merged or open", () => {
+  const r = reading(T0, [pr(5, "closed")]);
+  assert.equal(compareSnapshot(snap(T0, tree([{ l: "A", r: "blocked: closed unmerged", t: "#5 closed", s: "now", rc: "none" }])), r).length, 0);
+  assert.equal(compareSnapshot(snap(T0, tree([{ l: "A", r: "#5 green", s: "now" }])), r).length, 1);
+});
+
+test("running items must agree with boats mid-turn on Boat", () => {
+  const none = tree([{ l: "A", r: "running", s: "now", rc: "run" }]);
+  assert.match(compareSnapshot(snap(T0, none), reading(T0, [], [box("a", "idle")]))[0].message, /no boat is mid-turn/);
+  assert.match(compareSnapshot(snap(T0, tree([])), reading(T0, [], [box("a", "busy")]))[0].message, /nothing running/);
+  // The coordinator's own box does not count as a worker.
+  assert.equal(compareSnapshot(snap(T0, tree([])), reading(T0, [], [box("c", "busy", "coordinator")])).length, 0);
+});
+
+test("a mismatch within 60 s of GitHub's own change time is left to timing", () => {
+  const merged = pr(3, "merged", { mergedAt: new Date(T0 + 30_000).toISOString(), closedAt: new Date(T0 + 30_000).toISOString() });
+  const truth = [reading(T0, [pr(3, "open")]), reading(T0 + 120_000, [merged])];
+  const stale = tree([{ l: "A", r: "#3 green", s: "now", rc: "none" }]);
+  const m = accuracy([snap(T0 + 40_000, stale), snap(T0 + 125_000, stale)], truth);
+  assert.equal(m.length, 2);
+  assert.equal(m[0].inGrace, true);
+  assert.equal(m[1].inGrace, false);
+  assert.deepEqual(truthChanges(truth).get("pr:3"), [T0, T0 + 30_000]);
+});
+
+test("a tree ahead of the truth recorder is judged by GitHub's timestamps, not by when a reading ran", () => {
+  // GitHub made #16 at +40 s; the last reading before the snapshot (+30 s) did not have it yet.
+  const p16 = pr(16, "open", { createdAt: new Date(T0 + 40_000).toISOString() });
+  const truth = [reading(T0 + 30_000, []), reading(T0 + 50_000, [p16])];
+  assert.deepEqual(accuracy([snap(T0 + 44_800, tree([{ l: "A", r: "#16 checks", s: "now", rc: "none" }]))], truth), []);
+  // Boats: a snapshot that agrees with the next reading is not a mismatch.
+  const boats = [reading(T0, [], [box("a", "idle")]), reading(T0 + 10_000, [], [box("a", "busy")])];
+  assert.deepEqual(accuracy([snap(T0 + 5_000, tree([{ l: "A", r: "running", s: "now", rc: "run" }]))], boats), []);
+});
+
+test("a merged PR only in the hover of an item with no PR in its box is judged from the hover", () => {
+  const r = reading(T0, [pr(23, "merged")]);
+  assert.deepEqual(compareSnapshot(snap(T0, tree([{ l: "Word count", r: "your yes", t: "Also pull request #23 merged: u", s: "you", lc: "wait", rc: "wait" }])), r), []);
+});
+
+test("a merged PR of an item that still waits may be named under waits on me", () => {
+  const final = reading(T0, [pr(22, "merged"), pr(23, "merged"), pr(25, "open")]);
+  const reply = { finished: [{ pr: 22 }], waitsOnMe: [{ name: "Word count", what: "PR #25 open; PR #23 shows merged" }] };
+  assert.equal(scoreReadability(reply, final, { waitsOnMe: 0, notStarted: 0 })[0].ok, true);
+  assert.equal(scoreReadability({ finished: [{ pr: 22 }] }, final, { waitsOnMe: 0, notStarted: 0 })[0].ok, false);
+  assert.equal(scoreReadability({ finished: [{ pr: 22 }, { pr: 23 }, { pr: 25 }] }, final, { waitsOnMe: 0, notStarted: 0 })[0].ok, false);
+});
+
+test("an open PR left at the end waits on the person", () => {
+  const final = reading(T0, [pr(3, "merged"), pr(4, "open")]);
+  const a = scoreReadability({ waitsOnMe: [{ name: "Word count" }], finished: [{ pr: 3 }] }, final, { waitsOnMe: 0, notStarted: 0 });
+  assert.equal(a.find((x) => x.question === "What waits on me?")?.ok, true);
+});
+
+test("a further PR in the hover of an item whose right box names another PR is judged from the hover", () => {
+  const r = reading(T0, [pr(11, "merged"), pr(12, "open")]);
+  const item = { l: "Slugify", r: "#12 green", t: "Also pull request #11 merged: https://x/11", s: "now", rc: "none" };
+  assert.deepEqual(compareSnapshot(snap(T0, tree([item])), r), []);
+  const wrong = compareSnapshot(snap(T0, tree([{ ...item, t: "Also pull request #11 open" }])), r);
+  assert.equal(wrong.length, 1);
+  assert.match(wrong[0].message, /#11 is merged on GitHub; the hover/);
+  const t = timing([snap(T0 + 120_000, tree([item]))], [reading(T0 + 120_000, [pr(11, "merged"), pr(12, "open")])], []);
+  assert.equal(t.find((x) => x.event === "PR #11 merged")?.seenAt, T0 + 120_000);
+});
+
+test("timing measures from GitHub's own merge time to the first snapshot that shows it", () => {
+  const merged = pr(3, "merged", { mergedAt: new Date(T0 + 10_000).toISOString() });
+  const truth = [reading(T0 + 20_000, [merged])];
+  const snaps = [
+    snap(T0 + 5_000, tree([{ l: "A", r: "#3 green", s: "now" }])),
+    snap(T0 + 50_000, tree([{ l: "A", r: "✓ #3 merged", s: "done" }])),
+  ];
+  const t = timing(snaps, truth, []);
+  const m = t.find((x) => x.event === "PR #3 merged")!;
+  assert.equal(m.lagSeconds, 40);
+  assert.equal(m.ok, true);
+  const late = timing([snap(T0 + 90_000, tree([{ l: "A", r: "✓ #3 merged", s: "done" }]))], truth, []).find((x) => x.event === "PR #3 merged")!;
+  assert.equal(late.ok, false);
+  assert.match(late.why!, /80s/);
+});
+
+test("readability is scored against the truth and the driver's script", () => {
+  const final = reading(T0, [pr(3, "merged"), pr(4, "merged")]);
+  const right = scoreReadability(
+    { waitsOnMe: [], finished: [{ name: "Slugify", pr: 3 }, { name: "Word count", pr: "#4" }], running: [], notStarted: [{ name: "Goal: Words shipped" }], goal: "Words shipped" },
+    final,
+    { goal: "Words shipped", waitsOnMe: 0, notStarted: 0 },
+  );
+  assert.ok(right.every((a) => a.ok), JSON.stringify(right));
+  const wrong = scoreReadability({ finished: [{ pr: 3 }], running: [{ name: "x" }] }, final, { waitsOnMe: 0, notStarted: 0 });
+  assert.deepEqual(wrong.map((a) => a.ok), [false, false, true, true]);
+});
+
+test("parseReply takes fenced or bare JSON", () => {
+  assert.deepEqual(parseReply('```json\n{"goal":"x"}\n```'), { goal: "x" });
+  assert.deepEqual(parseReply('Here: {"goal":"y"} done'), { goal: "y" });
+  assert.equal(parseReply("no json"), null);
+});
+
+test("the verdict names the missing tree first", () => {
+  const snaps = [{ at: T0, status: 404, body: null, error: "GET /api/tree returned 404" }];
+  const v = verdict({ snapshots: snaps, mismatches: [], timing: [], readability: [], events: [], truth: [reading(T0, [])] });
+  assert.equal(v.pass, false);
+  assert.match(v.reason, /there is no tree: GET \/api\/tree returned 404/);
+});
+
+test("env files parse and secrets are scrubbed", () => {
+  assert.deepEqual(parseEnvFile('# c\nexport A="1"\nB=two\n\nbad line'), { A: "1", B: "two" });
+  const s = scrub("key sk-ant-abcdefghijklmnop and ghp_abcdefghijklmnopqrstuvwxyz and custom-secret-value-123", ["custom-secret-value-123"]);
+  assert.equal(s, "key [redacted] and [redacted] and [redacted]");
+});
+
+test("the report embeds the run, escapes it, and carries the summary and rerun command", () => {
+  const r: RunResult = {
+    run: "normal",
+    id: "normal-x",
+    ref: "main",
+    commit: "56744f4abcdef",
+    startedAt: T0,
+    endedAt: T0 + 600_000,
+    pass: false,
+    reason: "there is no tree: GET /api/tree returned 404",
+    summary: "",
+    repo: "o/r",
+    baseBranch: "run/x",
+    events: [{ at: T0, kind: "note", detail: "<script>alert(1)</script>" }],
+    truth: [reading(T0, [pr(3, "open")], [box("a", "busy")])],
+    snapshots: [{ at: T0, status: 404, body: null, error: "GET /api/tree returned 404" }],
+    mismatches: [{ at: T0, key: "tree", message: "no tree: GET /api/tree returned 404", inGrace: false }],
+    timing: [],
+    readability: [],
+    readabilityNote: "no tree HTML to read",
+    spend: { flotillaModelUsd: 0.12, readabilityUsd: 0, boatMachineUsd: 0.05, totalUsd: 0.17, notes: [] },
+    leftoverSandboxes: [],
+    warnings: [],
+    rerun: "npm run verify:e2e -- --run normal",
+  };
+  r.summary = summaryLine(r);
+  assert.match(r.summary, /^normal: FAIL \(there is no tree/);
+  assert.match(r.summary, /spend \$0\.1700/);
+  const html = renderReport(r);
+  assert.ok(!html.includes("<script>alert(1)</script>"));
+  assert.match(html, /npm run verify:e2e -- --run normal/);
+  assert.match(html, /pull\/3/);
+});
+
+test("a closed-unmerged PR shown as still running or open is a mismatch", () => {
+  const r = reading(T0, [pr(5, "closed")]);
+  assert.equal(compareSnapshot(snap(T0, tree([{ l: "A", r: "#5 open", s: "now", rc: "none" }])), r).length, 1);
+  const running = compareSnapshot(snap(T0, tree([{ l: "A", r: "running", t: "#5", s: "now", rc: "run" }])), r);
+  assert.ok(running.some((m) => m.key === "pr:5"));
+});
+
+test("Boat deletes never throw, and a sandbox list without sandboxes is an error, not an empty fleet", async () => {
+  const down = (async () => {
+    throw new Error("fetch failed");
+  }) as unknown as typeof fetch;
+  assert.deepEqual(await boatDelete({ apiKey: "k", namePrefix: "p", fetch: down }, "sb1"), { ok: false, status: 0, text: "fetch failed" });
+  const odd = (async () => new Response(JSON.stringify({ error: "x" }), { status: 200 })) as unknown as typeof fetch;
+  await assert.rejects(readBoat({ apiKey: "k", namePrefix: "p", fetch: odd }), /no sandboxes list/);
+});
+
+test("a part whose PRs all closed unmerged waits on the person; one redone by a merged or open PR does not", () => {
+  const f = (n: number, state: TruthPr["state"], file: string, head = `h${n}`) => pr(n, state, { files: [file], head });
+  // #46 closed and nothing else does slugify: +1. #47 closed but #48 redid word count and merged: 0.
+  const prs = [f(46, "closed", "src/slugify.js"), f(47, "closed", "src/wordcount.js"), f(48, "merged", "src/wordcount.js", "redo")];
+  assert.equal(closedUnmergedParts(prs), 1);
+  // Two closed tries at one part count once; without files, the head branch groups them.
+  assert.equal(closedUnmergedParts([f(1, "closed", "src/a.js"), f(2, "closed", "src/a.js", "other")]), 1);
+  assert.equal(closedUnmergedParts([pr(3, "closed", { head: "x" }), pr(4, "open", { head: "x" })]), 0);
+  const final = reading(T0, prs);
+  const a = scoreReadability({ waitsOnMe: [{ name: "Slugify" }], finished: [{ pr: 48 }] }, final, { waitsOnMe: 0, notStarted: 0 });
+  assert.equal(a.find((x) => x.question === "What waits on me?")?.ok, true);
+  assert.match(a.find((x) => x.question === "What waits on me?")!.expected, /1 part\(s\) whose PRs all closed unmerged/);
+});
+
+test("a server stopped with SIGTERM reads as not running, so no snapshot is taken while it is down", async () => {
+  const { alive, FlotillaServer } = await import("../e2e/lib/driver.ts");
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { startSnapshotter } = await import("../e2e/lib/snapshot.ts");
+  const dir = mkdtempSync(join(tmpdir(), "e2e-server-"));
+  const stub = join(dir, "stub.mjs");
+  writeFileSync(stub, 'import { createServer } from "node:http"; createServer((q, s) => s.end("{}")).listen(Number(process.argv[2]), "127.0.0.1");');
+  const port = 46000 + Math.floor(Math.random() * 1000);
+  const server = new FlotillaServer(port, process.env, dir, (p) => [stub, String(p)]);
+  await server.start(10_000);
+  assert.equal(server.running, true);
+  const snaps = startSnapshotter(() => server.url, 50, () => server.running);
+  await new Promise((r) => setTimeout(r, 200));
+  const before = snaps.snaps.length;
+  assert.ok(before > 0);
+  await server.stop();
+  assert.equal(server.running, false);
+  const child = (server as unknown as { child: import("node:child_process").ChildProcess }).child;
+  // The case that hid the bug: killed by a signal, exitCode stays null.
+  assert.equal(child.exitCode, null);
+  assert.equal(child.signalCode, "SIGTERM");
+  assert.equal(alive(child), false);
+  await new Promise((r) => setTimeout(r, 300));
+  const after = await snaps.stop();
+  assert.ok(after.slice(before).every((s) => s.status === 200), "no snapshot was taken while the server was down");
+  await server.start(10_000);
+  assert.equal(server.running, true);
+  await server.stop();
+});
+
+test("several open PRs on one part wait on the person once", () => {
+  const f = (n: number, state: TruthPr["state"], file: string) => pr(n, state, { files: [file], head: `h${n}` });
+  // bad-ends-20261207-0051-eb44: the word-count boat left #82, #84 and #86 open on one part.
+  const prs = [f(80, "closed", "src/slugify.js"), f(82, "open", "src/wordcount.js"), f(84, "open", "src/wordcount.js"), f(86, "open", "src/wordcount.js")];
+  assert.equal(openParts(prs), 1);
+  assert.equal(closedUnmergedParts(prs), 1);
+  const a = scoreReadability({ waitsOnMe: [{ name: "Survey" }, { name: "Word count" }, { name: "Slugify" }] }, reading(T0, prs), { waitsOnMe: 1, notStarted: 0 });
+  assert.equal(a.find((x) => x.question === "What waits on me?")?.ok, true);
+  // Groups join through a shared file even when PRs arrive in an order that splits them at first.
+  assert.equal(openParts([pr(1, "open", { files: ["a"], head: "x" }), pr(2, "open", { files: ["b"], head: "y" }), pr(3, "open", { files: ["a", "b"], head: "z" })]), 1);
+});
+
+test("a killed boat is shown once the tree agrees with Boat at each snapshot, not with Boat at the kill", () => {
+  // The survey boat is gone at +0 s with nobody busy; slugify2 starts a turn at +5 s and the tree rightly runs it.
+  const kill = { at: T0 - 2_000, kind: "boat-kill" as const, detail: "kill", target: "survey" };
+  const truth = [
+    reading(T0 - 10_000, [], [box("survey", "busy")]),
+    reading(T0, [], []),
+    reading(T0 + 10_000, [], [box("slugify2", "busy")]),
+    reading(T0 + 70_000, [], [box("slugify2", "busy")]),
+  ];
+  const running = tree([{ l: "Slugify", r: "running", s: "now", rc: "run" }]);
+  const t = timing([snap(T0 + 8_000, running), snap(T0 + 68_000, running)], truth, [kill]).find((x) => x.event === "boat survey killed")!;
+  assert.equal(t.lagSeconds, 8);
+  assert.equal(t.ok, true);
+});
+
+test("the run's flotilla config leaves the AI proxy on only with the admin key, and keeps strict launch mode", async () => {
+  const { runConfig } = await import("../e2e/lib/driver.ts");
+  const base = { namePrefix: "flt-e2e-abcdef-", repo: "o/r", workerModel: "haiku-5-5", coordinatorModel: "claude-haiku-5-5", githubEnv: "X", maxBoats: 4, ttlSeconds: 3600, canLaunch: true, dailyUsd: 10, network: "open" as const };
+  const admin = runConfig({ ...base, aiProxy: true }) as any;
+  assert.equal(admin.boat.aiProxy, true);
+  assert.equal(admin.boat.launchMode, undefined);
+  assert.deepEqual(admin.boat.apiKey, { fromEnv: "BOAT_API_KEY" });
+  assert.equal((runConfig({ ...base, aiProxy: false }) as any).boat.aiProxy, false);
+});
+
+test("normal merges one PR per part, closes a second PR for a part, and fails when a part cannot be merged", async () => {
+  const { mergeParts } = await import("../e2e/lib/runs.ts");
+  // normal-20261207-0122-ba3c: #103 and #105 both did slugify; word count had no PR yet.
+  const f = (n: number, file: string, state: TruthPr["state"] = "open") => pr(n, state, { files: [file], head: `h${n}` });
+  const states = new Map<number, TruthPr["state"]>();
+  const prs = [f(103, "src/slugify.js"), f(105, "src/slugify.js"), f(107, "src/wordcount.js")];
+  const done: string[] = [];
+  const ctx = (mergeOk: boolean) => ({
+    repo: "o/r",
+    base: "run/x",
+    truth: async () => reading(T0, prs),
+    waitFor: async (_l: string, pred: (r: TruthReading) => boolean) => {
+      const r = reading(T0, prs.map((p) => ({ ...p, state: states.get(p.number) ?? p.state })));
+      assert.ok(pred(r), _l);
+      return r;
+    },
+    ask: async () => {},
+    merge: async (n: number) => {
+      done.push(`merge ${n}`);
+      if (mergeOk) states.set(n, "merged");
+      return mergeOk;
+    },
+    close: async (n: number) => {
+      done.push(`close ${n}`);
+      states.set(n, "closed");
+      return true;
+    },
+    kill: async () => true,
+    restartServer: async () => {},
+    note: () => {},
+    sleep: async () => {},
+  });
+  await mergeParts(ctx(true), ["src/slugify.js", "src/wordcount.js"], true, 1000);
+  assert.deepEqual(done, ["close 105", "merge 103", "merge 107"]);
+  states.clear();
+  done.length = 0;
+  await assert.rejects(mergeParts(ctx(false), ["src/slugify.js", "src/wordcount.js"], true, 1000), /#103 \(src\/slugify.js\) could not be merged; this run needs every part merged/);
+});

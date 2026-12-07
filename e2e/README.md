@@ -1,0 +1,147 @@
+# End-to-end tree check
+
+The harness that proves flotilla's work tree against evidence flotilla
+does not produce: GitHub, the Boat API and the driver's own log.
+
+```bash
+npm run verify:e2e -- --run normal --repo <you>/flotilla-tree-sandbox
+```
+
+Its Boat key is `BOAT_E2E_API_KEY` when set, an admin key kept for harness runs, and
+`BOAT_API_KEY` otherwise. The report names the variable, never its value.
+
+`--ai-proxy on` lets flotilla turn on Boat's AI proxy and mint launch-scoped keys for
+boats that may launch, in strict launch mode. The delegation run needs this. It works
+only with a **personal** Boat admin key: flotilla refuses an organization key ("Your Boat
+organization key cannot configure Boat's AI proxy"). Teardown revokes the launch keys,
+and the report counts them. The default is `--ai-proxy off`, where model keys go to boats
+directly.
+It also needs `ANTHROPIC_API_KEY` and `GH_TOKEN` (or `GITHUB_TOKEN`),
+from the environment or `~/.config/flotilla/e2e.env` (`--env-file` names another file).
+Boats get `E2E_BOAT_GITHUB_TOKEN` when it is set, ideally a fine-grained token for
+the sample repo. Otherwise they get `GH_TOKEN`, and the report warns about it. Each run
+writes `e2e-runs/<run id>/` (git-ignored) holding `report.html`, `result.json`,
+`driver.jsonl`, `server.log`, `summary.txt`, the exported tree HTML and the screen
+recording. The exit code is 0 only when the run passes.
+
+`--help` lists the options. Two of them clean up after a crash:
+
+- `--cleanup flt-e2e-xxxxxx-` deletes every Boat sandbox of that run. It takes only
+  a whole run prefix, because the Boat account is shared.
+- `--rerender <dir>` rebuilds a report from its `result.json`.
+- `--recheck <dir>` re-scores a finished run's recorded data (snapshots, truth, the
+  readability reply) with the current checks, at no cost, and rewrites its report.
+
+Ctrl-C, SIGTERM, SIGHUP and a crash all skip the readability check and go straight to
+teardown. A second signal prints the `--cleanup` command instead of killing the
+teardown.
+
+## The runs
+
+| `--run` | What the driver does from outside |
+|---|---|
+| `normal` | Gives a two-part task (two boats, two PRs). Waits until each part has a PR, judged by the files it changes, so two PRs on one part don't count. Closes any second PR for a part, merges one PR per part with `gh`, and waits for the boats to go quiet. If a part's PR cannot be merged, the run fails: normal is two pull requests, both merged. |
+| `bad-ends` | Adds a third part (a survey) that opens no PR and is left for the person to read, closes the first PR unmerged, deletes a boat mid-turn through the Boat API. Its script expects 1 item waiting on the person (the survey), plus the PRs left open and the closed-unmerged parts. |
+| `needs-person` | Gives a task that waits on a decision only the person can make, and never answers. The coordinator is told to plan two items, the decision (waits on the person) and "Slugify implemented" (not started), so the script expects 1 waiting and 1 not started. The run is meant to stop before any launch: no sandbox and 0/0 timing are expected, and its report says so. |
+| `restart` | The normal task, but stops `flotilla ui` for 30 s once the first PR is open, then starts it again. It merges by part like normal, and fails the same way. |
+| `delegation` | One boat that may launch boats, told to have a child boat open the PR. |
+
+`normal` is the main run. The other four are still being tuned
+against real behaviour.
+
+## What a run does
+
+1. **Isolation.** Each run gets its own HOME and `FLOTILLA_CONFIG` under its run
+   directory, so it never touches `~/.config/flotilla`. Its config has no secrets,
+   only names of environment variables. Boats are size `small` with a TTL of 60
+   minutes. `maxBoats` is 4, boats run Haiku 5.5 at low effort, the local coordinator
+   runs `--coordinator-model` (default `claude-haiku-5-5`), and every boat name starts
+   with a random `flt-e2e-xxxxxx-` prefix.
+2. **Sample repo.** The throwaway private repo you name with `--repo`
+   holds the seed from `e2e/sample/` under the tag `seed-v2` (bump `SEED_TAG` in `lib/driver.ts` when the sample changes). If the repo or the tag is
+   missing, the harness creates it. Each run cuts its own base branch, `run/<run id>`,
+   from the seed, and every PR of the run targets that branch.
+3. **Driver.** It starts `flotilla ui`, sends the run's task to its coordinator
+   (`POST /api/coordinators/<id>/ask`), and then waits only on GitHub and Boat. It
+   merges and closes PRs with `gh`, deletes sandboxes through the Boat API, and
+   stops and starts the server. Every action is written to `driver.jsonl` with its
+   time.
+4. **Truth recorder** (`lib/truth.ts`). Every 10 s it reads GitHub's PRs into the
+   base branch (state, head branch, merge time) and the Boat API's sandboxes with the
+   run's prefix: state, plus whether an agent turn is running (`/conversations`). It
+   imports nothing from flotilla.
+5. **Snapshotter.** Every 10 s it reads `GET /api/tree`. It takes no snapshot while
+   the driver has the server stopped on purpose.
+6. **Recording.** Headless Chrome keeps `/tree` open and takes a frame every 5 s.
+   ffmpeg turns the frames into a WebM, which is embedded in the report.
+7. **Teardown.** It stops the server and reads Boat's machine time for every sandbox
+   the run saw. It deletes every sandbox with the run's prefix, and every sandbox the
+   recorder saw if Boat cannot list them. It revokes any launch-scoped Boat key a boat
+   held. It then lists them again up to three times, deleting again, and writes any
+   survivor into the report. A run that leaves a sandbox fails. A run that passes `--max-usd` (default
+   $10, checked against flotilla's own estimate every minute) ends early and still
+   tears down.
+
+## The checks
+
+The tree is read in the `work-tree` skill's row shape (`DISPLAY-RULES.md`): `owners`,
+each with `goals` and `branches` of items `{l, r, t, lc, rc, s}`, plus the page meta.
+The body can be `{meta, owners}` or `{"meta/page", owners}`, and either can sit under
+a `tree` key. If the tree settles on another shape, change `treeOwners` and
+`flattenTree` in `lib/checks.ts`.
+
+**Accuracy.** Every snapshot is compared with the truth at its moment.
+
+- **PRs:** state comes from GitHub's own `created_at`, `merged_at` and `closed_at` (from
+  the latest reading), not from when a reading happened to run. So a tree that shows a
+  PR seconds before the recorder sees it is not wrong.
+- **Boats:** state comes from the latest Boat reading. A snapshot that agrees with the
+  next reading, within 15 s, is not a mismatch either.
+
+- A merged PR must sit on one item with `s: "done"` and `r: "✓ #N merged"`.
+- An open PR must sit on an item that is `now` or `you` and does not say merged.
+- A closed-unmerged PR must not read as merged, open (`#N open|checks|green|failing|draft`)
+  or running.
+- A PR is found by `#N` in the item's right box, else in its hover. A PR found only in
+  the hover (a further PR of the item, DISPLAY-RULES Items 8) is judged from the hover:
+  "#N merged" there must agree with GitHub. A closed one's item must not still run,
+  unless its box names another PR.
+- A PR on no item, a PR on two items, or a `#N` that GitHub does not have on the run's
+  base branch is a mismatch.
+- If boats are mid-turn on Boat, at least one item must be running (`s: "now"` and
+  `rc: "run"` or `r: "running"`). If no boat is mid-turn, no item may be running. The
+  coordinator's own sandbox does not count.
+- A missing tree (any status but 200, or no `owners`) is a mismatch.
+
+A mismatch less than 60 s after the truth changed for its key (GitHub's timestamp,
+for a PR) is left to the timing check. Every other mismatch fails the run.
+
+**Timing.** For each PR, the clock starts at GitHub's own `created_at`, `merged_at` or
+`closed_at`. For a killed boat, it starts at the first Boat reading that shows the boat
+gone. After a restart, it starts when the server came back. In each case the clock stops
+at the first snapshot that shows the change. More than 60 s, or never, fails the run.
+
+**Readability.** The exported HTML comes from `flotilla tree --html`, or failing that
+`GET /tree`. It goes, alone, to a fresh model (`--readability-model`, default
+`claude-haiku-5-5`) through the Messages API, with no tools and no other context.
+The model answers in JSON: what waits on me, what finished and with which PRs, what is
+running, what has not started, and what the goal is. The answers are scored as follows:
+
+- Finished: every PR named must be merged on GitHub, and every merged PR must be named.
+  A merged PR of an item that still waits or runs may instead be named, with its merge,
+  under that answer.
+- Running: the count must equal the boats mid-turn on Boat.
+- Waits on me: the run script's count, plus, when no boat is working at the end:
+  - one for each part of the task with a PR still open, which waits on the person to
+    merge or close it (several open PRs on one part, such as a boat's retries, count once);
+  - one for each part of the task whose PRs all closed unmerged, with no merged or open
+    PR doing that part. The item waits for the person to redo it or drop it. A PR's part is the files it changes, read
+    from GitHub for the final reading, or its head branch when the files are unknown.
+- Not started: the run script's count. The goal's own end step is allowed here.
+- Goal: the answer must contain the run script's `Outcome:` text.
+
+**Spend.** The report writes it per run, in three parts:
+
+- flotilla's own model estimate for the coordinator and boats, at list prices;
+- the readability call's token cost;
+- Boat machine time for every sandbox, from `GET /sandboxes/{id}/usage`.
