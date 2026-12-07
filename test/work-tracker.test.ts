@@ -580,6 +580,8 @@ test("the page sends an item's coordinator a check-in when its pull request merg
   try {
     const b = (await post("/api/coordinators", { name: "B" })).created;
     await post("/api/coordinators", { name: "C" });
+    // B has a goal not yet met, so its check-in says how to mark it met.
+    await post(`/api/coordinators/${b.id}/ask`, { text: "Outcome: 1 Words shipped" });
     const [item] = w.work.add([{ title: "Words shipped", coordinator: b.id }], b.id);
     w.pulls.set(47, pr(47, "open", { createdAt: ago(-1000) }));
     w.work.update(item.id, { prs: [w.pulls.get(47)!], pr: w.pulls.get(47)! });
@@ -589,6 +591,7 @@ test("the page sends an item's coordinator a check-in when its pull request merg
     const news = prompts.filter((p) => p.includes("#47"));
     assert.equal(news.length, 1, "one check-in, to B only");
     assert.match(news[0], new RegExp(`^\\[check-in\\] News from your work items\\. This is the page, not the person\\.\\n- Words shipped \\(${item.id}\\): pull request #47 merged \\(https://github\\.com/o/r/pull/47\\)`));
+    assert.match(news[0], /If your goal "Words shipped" is now met, call goal_set with met: true\. Do not launch or stop boats\./);
   } finally {
     await ui.close();
   }

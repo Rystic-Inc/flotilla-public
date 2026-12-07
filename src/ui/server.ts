@@ -33,6 +33,10 @@ import {
   coordinatorChoices,
   newCoordinatorId,
   newCoordinatorName,
+  isGoalSet,
+  nextGoal,
+  outcomeOf,
+  goalText,
   parseImageAttachments,
   type CoordinatorBackend,
   type CoordinatorCloud,
@@ -53,12 +57,14 @@ import { accountEnv, checkSetup, isUnsetPlaceholder, problemOf as configProblemO
 import { findRysticAccount, isRysticEnabled, simulatorCatalog, type SimulatorUi } from "../simulators.ts";
 import { asActor } from "../audit.ts";
 import { logLine, redact, redactDeep } from "../redact.ts";
-import { fleetToolsFor, type FleetTool, type ToolContext } from "../tools.ts";
+import { GOAL_FIRST, fleetToolsFor, goalTool, type FleetTool, type ToolContext } from "../tools.ts";
 import type { UsageTracker } from "../usage/tracker.ts";
 import { WORK_STATES, WorkStore, isWorkState, type ItemChange, type PullRequest, type WorkItem, type WorkState } from "../work.ts";
 import { WORK_SYNC_SECONDS, WorkTracker, type WorkTrackerOptions } from "../work-tracker.ts";
 
 const PAGE = new URL("./index.html", import.meta.url);
+/** The group of a coordinator's plan that holds its goal's end step. */
+export const GOAL_GROUP = "Goal";
 
 /** Polls one boat's events while a page is watching it, and fans them out. */
 class BoatWatch {
@@ -675,6 +681,9 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         : {
             ...t,
             run: async (f, args, ctx) => {
+              // The goal comes first, so the tree has it before the first boat shows.
+              const seat = seats.get(id);
+              if (seat && !seat.info.goal) throw new Error(GOAL_FIRST);
               const a = (args ?? {}) as { name?: unknown; agent?: unknown; harness?: unknown; model?: unknown; accounts?: unknown; sims?: unknown };
               const name = typeof a.name === "string" ? a.name.trim() : "";
               // A name the fleet already has, or that is already launching, is refused by the launch itself: that refusal says nothing of the boat that holds the name.
@@ -703,6 +712,91 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
             },
           },
     );
+  /** A goal_set call on a coordinator's info; a local one's is seen twice (its run and its turn), which keeps the first. */
+  const recordGoal = (info: CoordinatorInfo, input: unknown): void => {
+    let goal = nextGoal(info.goal, input, Date.now());
+    if (!goal) return;
+    // Met means what it names exists: not while the plan still has work open for it.
+    if (goal.met && !(info.goal?.met && info.goal.text === goal.text) && openFor(info, goal.text).length) goal = nextGoal(info.goal, { goal: goal.text, met: false }, Date.now());
+    if (!goal) return;
+    const was = info.goal?.text;
+    info.goal = goal;
+    syncGoalItem(info, was);
+  };
+  /**
+   * The goal's end step: one work item of the coordinator's in the group "Goal", named as the goal,
+   * `left` until the goal is met and then `done`. It is kept the last item of the plan while it is
+   * left: when the plan grows after it, it is made again after the rest. `was` is the goal it had,
+   * whose items move to the new one.
+   */
+  const syncGoalItem = (info: CoordinatorInfo, was?: string): void => {
+    try {
+      const work = workStore();
+      const plan = work.list({ coordinator: info.id });
+      const ends = plan.filter((i) => i.group === GOAL_GROUP);
+      const goal = info.goal;
+      if (!goal) {
+        for (const i of ends) if (i.state === "left") work.remove(i.id);
+        return;
+      }
+      if (was && was !== goal.text) for (const i of plan) if (i.group !== GOAL_GROUP && i.goal === was) work.update(i.id, { goal: goal.text }, info.id, "the goal changed");
+      let end = ends.at(-1);
+      for (const i of ends) if (i !== end && i.state === "left") work.remove(i.id);
+      if (end && !goal.met && end.state === "left" && plan.at(-1)?.id !== end.id) {
+        work.remove(end.id);
+        end = undefined;
+      }
+      if (!end) {
+        const [made] = work.add([{ title: goal.text, group: GOAL_GROUP, goal: goal.text, coordinator: info.id }], info.id);
+        // No boat runs on it, so what flotilla sees of it is `left`; met or not is the coordinator's word, which holds.
+        work.update(made.id, { state: "left" }, "flotilla", "the goal's end step", { derived: true });
+        end = made;
+      }
+      work.update(end.id, { title: goal.text, goal: goal.text, state: goal.met ? "done" : "left" }, info.id, goal.met ? "goal met" : undefined);
+    } catch (e) {
+      report("the goal's work item")(e);
+    }
+  };
+  /** The coordinator's plan items for this goal that are not done, the end step aside. */
+  const openFor = (info: CoordinatorInfo, goal: string) => {
+    try {
+      return workStore()
+        .list({ coordinator: info.id })
+        .filter((i) => i.group !== GOAL_GROUP && (!i.goal || i.goal === goal) && i.state !== "done");
+    } catch {
+      return [];
+    }
+  };
+  /**
+   * A coordinator's goal_set refuses met while its plan has work open; its work_add makes items serve
+   * its goal unless they name another, and keeps the goal's end step after them.
+   */
+  const goalAware = (tools: FleetTool[], info: CoordinatorInfo): FleetTool[] =>
+    tools.map((t) =>
+      t.name === "goal_set"
+        ? {
+            ...t,
+            run: async (f, args, ctx) => {
+              const a = (args ?? {}) as { goal?: unknown; met?: unknown };
+              const open = a.met === true && typeof a.goal === "string" ? openFor(info, a.goal.replace(/\s+/g, " ").trim()) : [];
+              if (open.length) throw new Error(`the goal is not met yet: ${open.map((i) => `"${i.title}" is ${i.state}${i.pr ? ` (pull request #${i.pr.number} ${i.pr.state})` : ""}`).join("; ")}. Met means what it names exists, e.g. its pull requests are merged.`);
+              return t.run(f, args, ctx);
+            },
+          }
+        : t.name !== "work_add"
+        ? t
+        : {
+            ...t,
+            run: async (f, args, ctx) => {
+              const a = (args ?? {}) as { items?: { goal?: string }[] };
+              const goal = info.goal?.text;
+              const items = Array.isArray(a.items) && goal ? a.items.map((i) => (i && typeof i === "object" && !i.goal?.trim() ? { ...i, goal } : i)) : a.items;
+              const made = await t.run(f, { ...a, items }, ctx);
+              syncGoalItem(info);
+              return made;
+            },
+          },
+    );
   const open = (state: CoordinatorState): Seat => {
     if (!fleet) throw new Error("Connect Boat before opening a coordinator");
     const info = state.info;
@@ -710,7 +804,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
       ? new CloudCoordinator(fleet, info.id, info.cloud, info.account)
       : new Coordinator(
           fleet,
-          () => followLaunches(notifier ? [...currentTools(), notifyTool(notifier, () => info.name)] : currentTools(), info.id),
+          () => followLaunches(goalAware([goalTool((a) => recordGoal(info, a)), ...currentTools(), ...(notifier ? [notifyTool(notifier, () => info.name)] : [])], info), info.id),
           opts.runCoordinator,
           info.id,
         );
@@ -737,6 +831,11 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
     channel.onIdle = () => {
       if (seat.checkInDue) void look(true, seat);
     };
+    // The goal is read from the goal_set call as the turn reports it, so a cloud coordinator's counts the same as a local one's.
+    channel.subscribe((e) => {
+      if (e.kind !== "tool" || !isGoalSet(e.name)) return;
+      recordGoal(info, e.input);
+    }, channel.history.length);
     channel.onAttention = (text) => void notifier?.send(`*${info.name}*: ${text}`).catch(report("slack"));
     seats.set(info.id, seat);
     seat.keep();
@@ -811,9 +910,11 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         continue;
       }
       const list = lines.join("\n");
+      // The goal is met when what it names exists, which a merge can be the last step of.
+      const goal = seat.info.goal && !seat.info.goal.met ? ` If your goal "${seat.info.goal.text}" is now met, call goal_set with met: true.` : "";
       const sent = seat.channel.news(
-        `[check-in] News from your work items while you work. This is the page, not the person.\n${list}\n\nSee what it means for your plan and what the person asked for (work_list), then go back to what you were doing.`,
-        `[check-in] News from your work items. This is the page, not the person.\n${list}\n\nLook at your plan (work_list) and what the person asked for, and record what this changes: if it is now done, say so and mark it done; if not, say what is left. Do not launch or stop boats.`,
+        `[check-in] News from your work items while you work. This is the page, not the person.\n${list}\n\nSee what it means for your plan and what the person asked for (work_list), then go back to what you were doing.${goal}`,
+        `[check-in] News from your work items. This is the page, not the person.\n${list}\n\nLook at your plan (work_list) and what the person asked for, and record what this changes: if it is now done, say so and mark it done; if not, say what is left.${goal} Do not launch or stop boats.`,
       );
       if (sent) workNews.delete(id);
     }
@@ -906,7 +1007,14 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
 
   const latest = () => [...seats.values()].sort((a, b) => b.touched - a.touched || b.info.createdAt - a.info.createdAt)[0];
   const viewOf = (seat: Seat) => {
-    const base = { id: seat.info.id, name: seat.info.name, busy: seat.channel.busy, createdAt: seat.info.createdAt };
+    const base = {
+      id: seat.info.id,
+      name: seat.info.name,
+      goal: seat.info.goal ?? null,
+      ...(seat.info.outcome ? { outcome: seat.info.outcome } : {}),
+      busy: seat.channel.busy,
+      createdAt: seat.info.createdAt,
+    };
     if (seat.coordinator instanceof CloudCoordinator && seat.info.cloud) {
       return {
         ...base,
@@ -1750,6 +1858,19 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
           }
           const storedImages = parsed.attachments.map((img, i) => saveImage(id, img.mediaType, parsed.buffers[i]));
           seat.touched = Date.now();
+          // The person's own "Outcome: <#> <text>" names the goal; a text too long for one is the coordinator's to shorten.
+          const outcome = outcomeOf(text);
+          if (outcome) {
+            const goal = goalText(outcome.text);
+            if (goal) recordGoal(seat.info, { goal });
+            // A new outcome too long for a goal leaves none until the coordinator shortens it, so its launches wait for that.
+            else if (outcome.outcome !== seat.info.outcome) {
+              delete seat.info.goal;
+              syncGoalItem(seat.info);
+            }
+            seat.info.outcome = outcome.outcome;
+            seat.keep();
+          }
           seat.channel.ask(text, parsed.attachments.length ? { images: parsed.attachments, storedImages } : undefined);
           return send(res, 200, { queued: true, ...viewOf(seat) });
         }
@@ -1794,6 +1915,10 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         seat.info.account = account;
         seat.coordinator.account = account;
         seat.coordinator.reset();
+        // The new conversation sets its own goal from its first task.
+        delete seat.info.goal;
+        delete seat.info.outcome;
+        syncGoalItem(seat.info);
         const { apiKey: _key, claudeConfigDir: _dir, ...rest } = config.coordinator ?? {};
         config.coordinator = { ...rest, account };
         save(config);

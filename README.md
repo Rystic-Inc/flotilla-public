@@ -419,6 +419,17 @@ A coordinator steers only its own boats and those with no coordinator:
 `fleet_list` shows it its own boats and those with none, or every boat with
 `all: true`. You, from the page or a terminal, can act on any boat.
 
+Each coordinator sets its own **goal** from its first task, with no one asked:
+what will exist when the work is done, named as its end state in 17 characters
+or fewer ("Checkout shipped"). It calls `goal_set` before its first launch (its
+`fleet_launch` is refused until it has one, on the page or in a cloud
+coordinator's sandbox), sets it again when the scope changes, and marks it met
+once it has checked. A line `Outcome: <#> <text>` in your message (the outcome
+is a number, as `#3`) sets the goal from that text when it fits, and otherwise
+the coordinator shortens it. The goal shows beside the
+coordinator's name on the page and in `/api/coordinators`, and is kept with its
+conversation.
+
 Outside the page, `FLOTILLA_COORDINATOR=<id>` names the coordinator, with the
 same rules, for `flotilla mcp` and for `flotilla launch` (or pass
 `--coordinator <id>`). `flotilla ls` shows each boat's coordinator, and
