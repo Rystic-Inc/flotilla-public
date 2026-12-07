@@ -78,6 +78,8 @@ Cloud
   flotilla cloud down [--snapshot <name>] [--delete]    stop the home boat (keeps Boat disk snapshot) or --delete
   flotilla cloud use <remote|local>                     choose whether CLI commands target cloud by default
       Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, sims, options, usage, tree.
+      With a home boat configured, up, ui and launch start nothing on this machine unless --local is passed;
+      up --remote (or ui --remote) opens the home boat's page.
 
 More
   flotilla ui [--port <n>] [--open]                     the page, without opening a browser unless --open
@@ -326,8 +328,20 @@ async function main(argv: string[]): Promise<void> {
   }
 
   if (command === "up" || command === "ui") {
-    const port = values.port !== undefined ? Number(values.port) : Number(process.env.FLOTILLA_PORT ?? 4517);
     const open = (command === "up" || Boolean(values.open)) && !values["no-open"];
+    const { configuredHomeBoat, isRemoteSelected, localStartRefusal } = await import("./remote.ts");
+    const local = Boolean(values.local || leadingLocal);
+    // With a home boat, `--remote` (or `flotilla cloud use remote`) opens its page instead, as `flotilla cloud open` does.
+    if (configuredHomeBoat(config) && isRemoteSelected(config, { remote: Boolean(values.remote || leadingRemote), local })) {
+      const resolved = (await import("./cloud.ts")).resolveCloudOpen(config);
+      process.stdout.write(resolved.openUrl + "\n");
+      process.stderr.write("This is the cloud home boat's page. Treat this URL like a password; the token in the #fragment signs your browser in and is cleared from the address bar.\n");
+      if (open) openBrowser(resolved.openUrl);
+      return;
+    }
+    const refusal = localStartRefusal(config, command, { local });
+    if (refusal) fail(refusal);
+    const port = values.port !== undefined ? Number(values.port) : Number(process.env.FLOTILLA_PORT ?? 4517);
     const publicOrigin = values["public-url"] ?? process.env.FLOTILLA_PUBLIC_URL ?? undefined;
     const authTokenFile = values["auth-token-file"] ?? process.env.FLOTILLA_AUTH_TOKEN_FILE ?? undefined;
     const authToken =
@@ -411,10 +425,14 @@ async function main(argv: string[]): Promise<void> {
   }
 
   const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "network", "sims", "options", "usage", "tree"]);
-  const { resolveRemoteTarget, RemoteClient } = await import("./remote.ts");
+  const { resolveRemoteTarget, RemoteClient, localStartRefusal } = await import("./remote.ts");
   const remoteTarget = REMOTE_COMMANDS.has(command)
     ? resolveRemoteTarget(config, { remote: Boolean(values.remote || leadingRemote), local: Boolean(values.local || leadingLocal) })
     : undefined;
+  if (command === "launch" && !remoteTarget) {
+    const refusal = localStartRefusal(config, "launch", { local: Boolean(values.local || leadingLocal) });
+    if (refusal) fail(refusal);
+  }
 
   if (remoteTarget) {
     const remote = new RemoteClient(remoteTarget);
