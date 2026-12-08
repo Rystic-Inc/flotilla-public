@@ -1241,9 +1241,9 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         // With Boat's restatements of steers kept: once a turn has continued a steer, only they carry its status.
         const events = await activeFleet.history(b.name, undefined, { echoes: true });
         let promptRun: { status: string; done: boolean } | undefined;
-        if (glanceOf(b.name, events, { state: b.state }).working && b.id && typeof activeFleet.boat?.promptStatus === "function") {
+        if (glanceOf(b.name, events, { state: b.state }).working && b.id && typeof activeFleet.promptStatus === "function") {
           const taskId = latestPromptTaskId(events);
-          if (taskId) promptRun = await activeFleet.boat.promptStatus(b.id, taskId).catch(() => undefined);
+          if (taskId) promptRun = await activeFleet.promptStatus(b, taskId).catch(() => undefined);
         }
         glanceCache.set(b.name, { at: Date.now(), events, promptRun });
       })().catch(() => {});

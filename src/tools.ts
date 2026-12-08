@@ -74,16 +74,17 @@ export async function waitAny(
       return { name: g.name, status: g.status ?? "idle", ...(g.reason ? { reason: g.reason } : {}) };
     });
   if (!running.length) return { ended: [], still_working: [], not_running, note: "None of these boats has a turn running." };
-  const ids = new Map(boats.map((b) => [b.name, b.id]));
+  const byName = new Map(boats.map((b) => [b.name, b]));
   const deadline = Date.now() + opts.timeoutMs;
   for (;;) {
-    const runs = await Promise.all(running.map(async (g) => ({ g, run: await fleet.boat.promptStatus(ids.get(g.name)!, g.promptId!).catch(() => undefined) })));
+    const runs = await Promise.all(running.map(async (g) => ({ g, run: await fleet.promptStatus(byName.get(g.name)!, g.promptId!).catch(() => undefined) })));
     const done = runs.filter((r) => r.run?.done);
     if (done.length) {
       const ended = await Promise.all(
         done.map(async ({ g, run }) => {
-          const text = clip(await fleet.lastResponse(g.name, run!.conversationId).catch(() => ""), 3000);
-          const error = run!.status === "finished" ? undefined : await fleet.turnError(g.name, g.promptId!, run!.conversationId).catch(() => undefined);
+          const result = await fleet.taskResult(g.name, g.promptId!, run!.conversationId);
+          const text = clip(result.text, 3000);
+          const error = run!.status === "finished" ? undefined : result.error;
           opts.acknowledge?.(g.name, g.promptId!);
           return { name: g.name, status: run!.status, text, ...(error ? { error } : {}) };
         }),
@@ -301,7 +302,8 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
       run: async (fleet, a, ctx) => {
         await fleet.guard(a.name, ctx?.coordinator);
         const r = await fleet.tell(a.name, a.text);
-        return r.how === "steered" ? { delivered: "into the running turn" } : { delivered: "as a new turn", prompt_id: r.promptId, ...(r.reset ? { note: RESET_NOTE } : {}) };
+        return r.how === "steered" ? { delivered: "into the running turn" }
+          : { delivered: r.how === "queued" ? "queued as native input" : "as a new turn", prompt_id: r.promptId, ...(r.reset ? { note: RESET_NOTE } : {}) };
       },
     },
     {

@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { parseCatalog } from "../src/catalog.ts";
 import { Fleet, INSTALL_AGY, boatConfig, houseRules, toInfo } from "../src/fleet.ts";
 import { cloudHomeConfig } from "../src/cloud.ts";
+import { BoatAgentRuntime } from "../src/runtime.ts";
 import { fleetTools } from "../src/tools.ts";
 
 const CATALOG = parseCatalog(JSON.parse(readFileSync(new URL("./fixtures/provider-models.json", import.meta.url), "utf8")));
@@ -649,4 +650,30 @@ test("fleet_launch names its item, or makes one named after the boat, and the it
   assert.deepEqual([made.title, made.coordinator, made.state, made.boats], ["web", "c1", "left", ["web"]]);
   const [other] = f.work.add([{ title: "theirs", coordinator: "c2" }], "c2");
   await assert.rejects(tool.run(f, { name: "x", agent: "claude", item: other.id }, { coordinator: "c1" }), /another coordinator's work item/);
+});
+
+test("uncertain runtime startup preserves its sandbox when cleanup cannot be confirmed", async () => {
+  const { fake, fleet: base } = fleet();
+  const runtime = new BoatAgentRuntime(base.boat);
+  runtime.prompt = async () => { throw new Error("startup_outcome_unknown"); };
+  runtime.release = async () => { throw new Error("release_unconfirmed"); };
+  const f = new Fleet(base.config, base.boat, { ANTHROPIC_API_KEY: "sk-ant" }, async () => CATALOG, runtime);
+  let stopped = false;
+  f.hooks.onStop = async () => { stopped = true; };
+  await assert.rejects(f.launch({ name: "kept", agent: "claude", task: "initial task" }), /kept for recovery/);
+  assert.equal(fake.boxes.size, 1);
+  assert.equal(fake.calls.some((c) => c.method === "DELETE" && /^\/sandboxes\//u.test(c.path)), false);
+  assert.equal(stopped, false);
+});
+
+test("failed startup still deletes its sandbox after confirmed runtime cleanup", async () => {
+  const { fake, fleet: base } = fleet();
+  const runtime = new BoatAgentRuntime(base.boat);
+  runtime.prompt = async () => { throw new Error("startup_failed"); };
+  let released = false;
+  runtime.release = async () => { released = true; };
+  const f = new Fleet(base.config, base.boat, { ANTHROPIC_API_KEY: "sk-ant" }, async () => CATALOG, runtime);
+  await assert.rejects(f.launch({ name: "cleaned", agent: "claude", task: "initial task" }), /startup_failed/);
+  assert.equal(released, true);
+  assert.equal(fake.boxes.size, 0);
 });

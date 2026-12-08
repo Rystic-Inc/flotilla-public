@@ -13,6 +13,7 @@ import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
 import { normalizeRepo } from "./packs.ts";
 import { launchedSandboxIds, openAuditLog, quietly } from "./audit.ts";
 import { WorkStore, isItemId } from "./work.ts";
+import { BoatAgentRuntime, type AgentRuntime, type RuntimeTellResult } from "./runtime.ts";
 import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
 import {
   FLOTILLA_SIMS_LABEL,
@@ -847,6 +848,7 @@ type LaunchKit = {
 export class Fleet {
   readonly config: Config;
   readonly boat: BoatClient;
+  readonly runtime: AgentRuntime;
   private env: Record<string, string>;
   /** The Boat key, kept for boats that are to launch boats themselves. */
   boatKey: string | undefined;
@@ -879,9 +881,10 @@ export class Fleet {
     this.workStore = store;
   }
 
-  constructor(config: Config, boat: BoatClient, env: Record<string, string>, catalog: () => Promise<Catalog> = () => loadCatalog()) {
+  constructor(config: Config, boat: BoatClient, env: Record<string, string>, catalog: () => Promise<Catalog> = () => loadCatalog(), runtime?: AgentRuntime) {
     this.config = config;
     this.boat = boat;
+    this.runtime = runtime ?? new BoatAgentRuntime(boat);
     this.env = env;
     this.catalog = catalog;
   }
@@ -1447,6 +1450,7 @@ export class Fleet {
       }
       throw e;
     }
+    let runtimeMayHaveStarted = false;
     try {
       const ready = await this.boat.waitReady(created.id);
       // Everything below finishes before the first task, so the agent starts on a boat that is ready.
@@ -1492,9 +1496,16 @@ export class Fleet {
       }
       const info = { ...toInfo({ ...ready, labels: labelsOf(meta) }), ...(warnings.length ? { warnings } : {}) };
       if (!opts.task) return info;
+      runtimeMayHaveStarted = true;
       const turn = await this.prompt(opts.name, opts.task, { fresh: true });
       return { ...info, conversationId: turn.conversationId, turn };
     } catch (e) {
+      if (runtimeMayHaveStarted) {
+        try { await this.runtime.release(created.id); }
+        catch {
+          throw new Error(`Agent startup could not finish and runtime cleanup is unconfirmed. Sandbox ${opts.name} was kept for recovery.`, { cause: e });
+        }
+      }
       await this.boat.delete(created.id).catch(() => {});
       if (kit?.keyId) await this.boat.revokeApiKey(kit.keyId).catch(() => {});
       await this.hooks.onStop?.(opts.name).catch(() => {});
@@ -1665,8 +1676,8 @@ export class Fleet {
     const b = await this.find(name);
     const resume = opts.fresh ? undefined : b.conversationId;
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
-    const reset = Boolean(resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
-    const run = await this.boat.prompt(b.id, {
+    const reset = Boolean(this.runtime.supportsConversationReset && resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
+    const run = await this.runtime.prompt(b.id, {
       prompt: reset ? STUCK_NOTE + text : text,
       provider: b.harness,
       ...(b.model ? { model: b.model } : {}),
@@ -1679,10 +1690,16 @@ export class Fleet {
     return { promptId: run.promptId, conversationId: run.conversationId, ...(reset ? { reset: true as const } : {}) };
   }
 
+  /** Read a runtime task without assuming its identifier belongs to Boat. */
+  async promptStatus(worker: string | Pick<BoatInfo, "id" | "name">, promptId: string) {
+    const b = typeof worker === "string" ? await this.find(worker) : worker;
+    return this.runtime.promptStatus(b.id, promptId);
+  }
+
   /** Interrupts the boat's conversation when its last turn shows it is stuck; true when it was. */
   private async resetIfStuck(b: BoatInfo): Promise<boolean> {
-    if (!b.conversationId || !stuckTurn(newestPrompt(await this.boat.recentEvents(b.id, b.conversationId, 20)))) return false;
-    await this.boat.interrupt(b.id, b.conversationId);
+    if (!b.conversationId || !stuckTurn(newestPrompt(await this.runtime.recentEvents(b.id, b.conversationId, 20)))) return false;
+    await this.runtime.interrupt(b.id, b.conversationId);
     return true;
   }
 
@@ -1690,29 +1707,30 @@ export class Fleet {
   async turnState(name: string, limit = 100): Promise<TurnState> {
     const b = await this.find(name);
     if (!b.conversationId) return { running: false, stuck: false, events: [] };
-    const [conversations, events] = await Promise.all([this.boat.conversations(b.id), this.boat.recentEvents(b.id, b.conversationId, limit)]);
+    const [conversations, events] = await Promise.all([this.runtime.conversations(b.id), this.runtime.recentEvents(b.id, b.conversationId, limit)]);
     const running = conversations.find((c) => c.id === b.conversationId)?.running ?? false;
     if (running) return { running, stuck: false, events };
     // A long turn's prompt event can be further back than the newest events.
-    const last = newestPrompt(events) ?? (await this.boat.latestPrompt(b.id, b.conversationId).catch(() => undefined));
-    return { running, stuck: stuckTurn(last), events, ...(last?.status ? { ended: { status: last.status, ...(last.error ? { error: last.error } : {}) } } : {}) };
+    const last = newestPrompt(events) ?? (await this.runtime.latestPrompt(b.id, b.conversationId).catch(() => undefined));
+    return { running, stuck: this.runtime.supportsConversationReset && stuckTurn(last), events, ...(last?.status ? { ended: { status: last.status, ...(last.error ? { error: last.error } : {}) } } : {}) };
   }
 
   /** Adds a message to the turn that is running; fails when none is. */
   async steer(name: string, text: string): Promise<void> {
     const b = await this.find(name);
-    await this.boat.steer(b.id, text, b.conversationId);
+    await this.runtime.steer(b.id, text, b.conversationId);
   }
 
   /** Gets a message to the agent whatever it is doing: into a running turn, or as a new one. */
-  async tell(name: string, text: string, opts: { checked?: boolean } = {}): Promise<{ how: "steered" } | ({ how: "prompted" } & Turn)> {
+  async tell(name: string, text: string, opts: { checked?: boolean } = {}): Promise<RuntimeTellResult | ({ how: "prompted" } & Turn)> {
     const b = await this.find(name);
+    if (this.runtime.tell) return this.runtime.tell(b.id, text, b.conversationId);
     if (b.conversationId) {
       try {
-        await this.boat.steer(b.id, text, b.conversationId);
+        await this.runtime.steer(b.id, text, b.conversationId);
         return { how: "steered" };
       } catch (e) {
-        if (!(e instanceof BoatError) || e.status !== 409) throw e;
+        if (!this.runtime.isIdleError(e)) throw e;
       }
     }
     return { how: "prompted", ...(await this.prompt(name, text, { checked: opts.checked })) };
@@ -1720,7 +1738,7 @@ export class Fleet {
 
   async interrupt(name: string): Promise<void> {
     const b = await this.find(name);
-    await this.boat.interrupt(b.id, b.conversationId);
+    await this.runtime.interrupt(b.id, b.conversationId);
   }
 
   /**
@@ -1733,17 +1751,17 @@ export class Fleet {
     for (;;) {
       try {
         b ??= await this.find(name);
-        const run = await this.boat.promptStatus(b.id, promptId);
+        const run = await this.runtime.promptStatus(b.id, promptId);
         if (run.done) {
-          const text = await this.lastResponse(name, run.conversationId);
+          const { text, error } = await this.taskResult(name, promptId, run.conversationId);
           if (run.status === "finished") return { status: run.status, text };
-          return { status: run.status, text, error: await this.turnError(name, promptId, run.conversationId) };
+          return { status: run.status, text, error };
         }
         // The caller has something more pressing; the turn itself carries on.
-        if (signal?.aborted) return { status: "still running", text: await this.lastResponse(name, run.conversationId) };
-        if (Date.now() > deadline) return { status: "timeout", text: await this.lastResponse(name, run.conversationId) };
+        if (signal?.aborted) return { status: "still running", text: (await this.taskResult(name, promptId, run.conversationId)).text };
+        if (Date.now() > deadline) return { status: "timeout", text: (await this.taskResult(name, promptId, run.conversationId)).text };
       } catch (e) {
-        if (!isTransient(e) || Date.now() > deadline) throw e;
+        if ((!isTransient(e) && !this.runtime.isTransientError?.(e)) || Date.now() > deadline) throw e;
         if (signal?.aborted) return { status: "still running", text: "" };
       }
       await new Promise<void>((resolve) => {
@@ -1765,7 +1783,7 @@ export class Fleet {
    */
   async history(name: string, conversationId?: string, opts: { echoes?: boolean } = {}): Promise<AgentEvent[]> {
     const b = await this.find(name);
-    const events = await this.boat.events(b.id, conversationId ?? b.conversationId);
+    const events = await this.runtime.events(b.id, conversationId ?? b.conversationId);
     return opts.echoes ? events : dropSteerEchoes(events);
   }
 
@@ -1776,6 +1794,16 @@ export class Fleet {
       if (e.kind === "response" && e.text.trim()) return e.text;
     }
     return "";
+  }
+
+  /** Prefer a runtime's task-correlated result over the conversation's latest response. */
+  async taskResult(name: string, promptId: string, conversationId?: string): Promise<{ text: string; error?: string }> {
+    if (this.runtime.taskResult) return this.runtime.taskResult((await this.find(name)).id, promptId);
+    const events = await this.history(name, conversationId);
+    const response = events.findLast((e) => e.kind === "response" && e.text.trim());
+    const prompt = events.find((e) => e.kind === "prompt" && e.taskId === promptId && e.error);
+    return { text: response?.kind === "response" ? response.text : "",
+      ...(prompt?.kind === "prompt" && prompt.error ? { error: prompt.error.slice(0, 600) } : {}) };
   }
 
   /** Why a turn failed, as the harness reported it. */
@@ -1789,7 +1817,7 @@ export class Fleet {
   async *events(name: string, opts: { promptId?: string; signal?: AbortSignal } = {}): AsyncGenerator<AgentEvent> {
     const b = await this.find(name);
     const told = new Set<string>();
-    for await (const e of this.boat.stream(b.id, { promptId: opts.promptId, conversation: opts.promptId ? undefined : b.conversationId, signal: opts.signal })) {
+    for await (const e of this.runtime.stream(b.id, { promptId: opts.promptId, conversation: opts.promptId ? undefined : b.conversationId, signal: opts.signal })) {
       yield* dropSteerEchoes([e], told);
     }
   }
@@ -1836,6 +1864,7 @@ export class Fleet {
   async stop(name: string): Promise<void> {
     const b = await this.find(name);
     await this.hooks.beforeStop?.(b.name);
+    await this.runtime.release(b.id);
     await this.boat.delete(b.id);
     if (b.launchKeyId) await this.boat.revokeApiKey(b.launchKeyId).catch(() => {});
     await this.hooks.onStop?.(b.name);
