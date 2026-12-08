@@ -503,7 +503,7 @@ function drawPage(tree: Tree) {
   const [edgesG, nodesG] = svg.children;
   const cols = nodesG.children.filter((n) => n.tag === "text").map((n) => n.text);
   // The "Started by" cells are text, not boxes.
-  const byCells = nodesG.children.filter((n) => n.tag === "g" && n.attrs.class === "bycell").map((g) => ({ y: Number(g.children[0].attrs.y) - 0.5, text: g.children[0].text, title: g.children[1].text }));
+  const byCells = nodesG.children.filter((n) => n.tag === "g" && n.attrs.class === "bycell").map((g) => ({ y: Number(g.children[0].attrs.y) - 0.5, text: g.children[0].text, title: g.attrs["data-tip"] }));
   const boxes = nodesG.children
     .filter((n) => n.tag === "g" && n.attrs.class !== "bycell")
     .map((g) => {

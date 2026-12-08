@@ -323,7 +323,7 @@ test("the /tree page shows who started each coordinator under its box and each b
   const captions = nodes.filter((g) => g.tag === "g").flatMap((g) => g.children.filter((c) => c.attrs.class === "by").map((c) => [g.children.find((x) => x.tag === "text")!.text, c.text]));
   assert.deepEqual(captions, [["Jetty", "by zach@example.com"], ["Quay", "by unknown"]]);
   // Each boat row: who started its boat, whole in the hover.
-  const cells = nodes.filter((g) => g.attrs.class === "bycell").map((g) => [g.children[0].text, g.children[1].text]);
+  const cells = nodes.filter((g) => g.attrs.class === "bycell").map((g) => [g.children[0].text, g.attrs["data-tip"]]);
   assert.deepEqual(cells, [["zach@example.com", "Started by zach@example.com"], ["unknown", "Started by unknown"]]);
 
   // A tree saved before people were recorded draws as it did.

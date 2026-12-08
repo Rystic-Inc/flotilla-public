@@ -84,6 +84,8 @@ details.keybox .legend { margin-top: 10px; }
 .outline summary { cursor: pointer; color: var(--soft); }
 .outline pre { font-family: var(--mono); font-size: 12px; overflow-x: auto; margin: 8px 0 0; }
 .tree .fold { cursor: pointer; }
+#tip { position: fixed; z-index: 10; max-width: 420px; padding: 6px 8px; background: var(--paper); color: var(--ink); border: 1px solid var(--ink); font-family: var(--mono); font-size: 12px; line-height: 1.4; white-space: pre-wrap; pointer-events: none; }
+#tip[hidden] { display: none; }
 .tree text.by { font-size: 8.5px; fill: var(--soft); }
 .tree .bycell text { font-size: 9.5px; fill: var(--soft); }
 .tree .fold:hover rect { stroke-width: 2; }
@@ -112,6 +114,7 @@ details.keybox .legend { margin-top: 10px; }
   </details>
   </div>
   <div class="tree" id="tree"></div>
+  <div id="tip" hidden role="tooltip"></div>
   <!-- outline -->
 </main>
 
@@ -307,6 +310,7 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
       var t = document.createElementNS(NS, "text");
       t.setAttribute("x", X[col] + 6); t.setAttribute("y", y + 0.5);
       t.textContent = label;
+      t.setAttribute("data-max", W[col] - 10);
       if (k === "wait") {
         var ring = document.createElementNS(NS, "rect");
         ring.setAttribute("class", "ring");
@@ -322,7 +326,9 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
         s.setAttribute("x", X[col] + 2); s.setAttribute("y", y + boxH / 2 + 6);
         s.textContent = sub; g.appendChild(s);
       }
-      if (title) { var tt = document.createElementNS(NS, "title"); tt.textContent = title; g.appendChild(tt); }
+      // The full name shows at once in the hover label (#tip) on hover or tap; the box keeps it for screen readers.
+      var full = title || label;
+      g.setAttribute("data-tip", full); g.setAttribute("aria-label", full);
       nodes.appendChild(g);
     }
     // Who started a row's boats, as plain text in the last column; the hover holds it whole.
@@ -333,8 +339,8 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
       var t = document.createElementNS(NS, "text");
       t.setAttribute("x", X[7] + 2); t.setAttribute("y", y + 0.5);
       t.textContent = clip(by, 16);
-      var tt = document.createElementNS(NS, "title"); tt.textContent = "Started by " + by;
-      g.appendChild(t); g.appendChild(tt);
+      g.setAttribute("data-tip", "Started by " + by); g.setAttribute("aria-label", "Started by " + by);
+      g.appendChild(t);
       nodes.appendChild(g);
     }
     // The elbow turns just after the parent, so a line that skips a column runs clear of that column's boxes.
@@ -410,8 +416,45 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
     svg.setAttribute("aria-label", D.h1 + ": tree from person to goals, agents, states, branches, tickets and pull requests");
     svg.appendChild(edges); svg.appendChild(nodes);
     holder.appendChild(svg);
+    fit(svg);
     prev = seen;
   }
+
+  // Cut each label to the width its box is drawn at, ending in an ellipsis, so text never runs past the box
+  // whatever font the browser picks. The whole name stays in the hover label.
+  function fit(svg) {
+    if (!svg.querySelectorAll) return;
+    var ts = svg.querySelectorAll("text[data-max]");
+    for (var i = 0; i < ts.length; i++) {
+      var t = ts[i], max = Number(t.getAttribute("data-max")), full = t.textContent;
+      if (!t.getComputedTextLength || t.getComputedTextLength() <= max) continue;
+      var lo = 0, hi = full.length;
+      while (lo < hi) {
+        var mid = Math.ceil((lo + hi) / 2);
+        t.textContent = full.slice(0, mid).trimEnd() + "\u2026";
+        if (t.getComputedTextLength() <= max) lo = mid; else hi = mid - 1;
+      }
+      t.textContent = full.slice(0, lo).trimEnd() + "\u2026";
+    }
+  }
+
+  // ----- Hover label: the box's full name and details, shown at once on hover, or on tap on a touch screen.
+  (function () {
+    var tip = document.getElementById("tip"), holder = document.getElementById("tree"), shownFor = null;
+    if (!tip || !holder || !holder.addEventListener || typeof window === "undefined") return;
+    function at(g, x, y) {
+      tip.textContent = g.getAttribute("data-tip"); tip.hidden = false; shownFor = g;
+      var w = tip.offsetWidth, h = tip.offsetHeight;
+      tip.style.left = Math.max(4, Math.min(x + 12, window.innerWidth - w - 4)) + "px";
+      tip.style.top = (y + 16 + h > window.innerHeight ? y - h - 8 : y + 16) + "px";
+    }
+    function hide() { tip.hidden = true; shownFor = null; }
+    function find(e) { var n = e.target; return n && n.closest ? n.closest("g[data-tip]") : null; }
+    holder.addEventListener("pointermove", function (e) { if (e.pointerType !== "mouse") return; var g = find(e); if (g) at(g, e.clientX, e.clientY); else hide(); });
+    holder.addEventListener("pointerleave", function (e) { if (e.pointerType === "mouse") hide(); });
+    holder.addEventListener("click", function (e) { var g = find(e); if (g && g !== shownFor) at(g, e.clientX, e.clientY); else if (!g || e.pointerType !== "mouse") hide(); });
+    window.addEventListener("scroll", hide, { passive: true });
+  })();
 
   // ----- "Updated ... ago": counted from the last data update (live: the last change the server pushed;
   // a saved copy: when it was made), refreshed every 30 seconds.
