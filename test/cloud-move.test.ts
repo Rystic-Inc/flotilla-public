@@ -13,9 +13,10 @@ import { promisify } from "node:util";
 import { fileStore } from "../src/accounts.ts";
 import { openAuditLog } from "../src/audit.ts";
 import { BoatClient } from "../src/boat.ts";
-import { CLOUD_LABEL, CLOUD_NAME_LABEL, CLOUD_ROLE_LABEL, cloudCommand } from "../src/cloud.ts";
+import { CLOUD_LABEL, CLOUD_NAME_LABEL, CLOUD_ROLE_LABEL } from "../src/cloud.ts";
 import {
   cloudMove,
+  cloudMoveKitCommand,
   cloudMoveReport,
   cloudServiceRestoreScript,
   cloudServiceStartScript,
@@ -86,6 +87,14 @@ interface WorldOptions {
   refuseLabels?: string[];
   /** A box whose stop script stops the service and then fails (as when `systemctl disable` fails). */
   failStop?: string;
+  /** Box steps that fail as a command (exit 1), by verb. */
+  failVerbs?: string[];
+  /** The apply runs on the box, but its answer is lost on the way back (Boat answers 502). */
+  loseApplyAnswer?: boolean;
+  /** The apply is cut off on the box: it leaves its lock, and Boat answers 502. */
+  cutOffApply?: boolean;
+  /** Boat answers 500 to the status step. */
+  failStatus?: boolean;
   cloud?: (store: ReturnType<typeof fileStore>) => Config["cloud"];
 }
 
@@ -189,12 +198,21 @@ async function world(o: WorldOptions) {
       const verb = /^# flotilla cloud move: (\w+)\n/.exec(command)?.[1];
       if (!verb) return json({ error: `unexpected command ${command.slice(0, 80)}` }, 500);
       events.push(`${id}:${verb}`);
+      if (o.failVerbs?.includes(verb)) return json({ exitCode: 1, stdout: "", stderr: `flotilla cloud move: ${verb} could not go on` });
+      if (verb === "status" && o.failStatus) return json({ error: "internal" }, 500);
+      if (verb === "apply" && o.cutOffApply) {
+        writeTree(homes.get(id)!, { [`.flotilla/move-${STAMP}.lock`]: "4242\n" });
+        return json({ error: "bad gateway" }, 502);
+      }
+      let answer: Response;
       try {
         const r = await run("bash", ["-c", command], { env: { ...process.env, HOME: homes.get(id)! }, maxBuffer: 64 * 1024 * 1024 });
-        return json({ exitCode: 0, stdout: r.stdout, stderr: r.stderr });
+        answer = json({ exitCode: 0, stdout: r.stdout, stderr: r.stderr });
       } catch (e: any) {
-        return json({ exitCode: typeof e.code === "number" ? e.code : 1, stdout: String(e.stdout ?? ""), stderr: String(e.stderr ?? e.message) });
+        answer = json({ exitCode: typeof e.code === "number" ? e.code : 1, stdout: String(e.stdout ?? ""), stderr: String(e.stderr ?? e.message) });
       }
+      if (verb === "apply" && o.loseApplyAnswer) return json({ error: "bad gateway" }, 502);
+      return answer;
     }
     return json({ error: `unexpected ${method} ${path}` }, 500);
   };
@@ -223,6 +241,7 @@ async function world(o: WorldOptions) {
     fleet,
     logs,
     move,
+    opts: o,
     cleanup: () => {
       server.close();
       rmSync(root, { recursive: true, force: true });
@@ -245,7 +264,7 @@ function standard(): WorldOptions {
       [`${FL}/coordinators/abcd.json`]: coordFile("abcd", "Jetty", 1000, { account: "anthropic", goal: { text: "Checkout shipped", setAt: 1001 } }),
       [`${FL}/coordinators/abcd/images/0123.png`]: "PNG-BYTES",
       [`${FL}/coordinators/efgh.json`]: coordFile("efgh", "Quay", 2000),
-      [`${FL}/coordinators/wxyz.json`]: coordFile("wxyz", "Wake", 3000),
+      [`${FL}/coordinators/wxyz.json`]: coordFile("wxyz", "Wake", 3000, { cloud: { boat: "coord-wxyz", sandboxId: "bx_c" } }),
       [`${FL}/work.json`]: JSON.stringify({
         items: [
           { id: "w1111111", coordinator: "abcd", group: "Checkout", title: "Cart", state: "now", boats: ["rys-b1"], history: [{ at: 1, to: "now", by: "abcd" }], createdAt: 1100, updatedAt: 1100 },
@@ -261,7 +280,7 @@ function standard(): WorldOptions {
     to: {
       [`${FL}/config.json`]: JSON.stringify({ home: "hto1", accounts: { anthropic: { vendor: "anthropic", env: {} } } }),
       [`${FL}/coordinators/efgh.json`]: coordFile("efgh", "Jetty", 5000),
-      [`${FL}/coordinators/wxyz.json`]: coordFile("wxyz", "Wake", 3000),
+      [`${FL}/coordinators/wxyz.json`]: coordFile("wxyz", "Wake", 3000, { cloud: { boat: "coord-wxyz", sandboxId: "bx_c" } }),
       [`${FL}/work.json`]: JSON.stringify({
         items: [
           { id: "w2222222", coordinator: "efgh", group: "Zach", title: "Zach's own", state: "now", boats: ["zach-b5"], history: [], createdAt: 6000, updatedAt: 6000 },
@@ -278,12 +297,19 @@ function standard(): WorldOptions {
         labels: { "flotilla.home": "hfrom1", "flotilla.coordinator": "efgh", "flotilla.item": "w2222222", "flotilla.keyId": "key_b2", "flotilla.pack": "web" },
         files: { [`${FL}/config.json`]: JSON.stringify({ home: "hfrom1", boat: { namePrefix: "test-" } }, null, 2) },
       },
-      bx_b3: { name: "rys-b3", labels: { "flotilla.home": "hfrom1", "flotilla.parent": "rys-b2" } },
+      // Launched by rys-b2 in permissive mode: it launches boats too, with a config but no key label.
+      bx_b3: { name: "rys-b3", labels: { "flotilla.home": "hfrom1", "flotilla.parent": "rys-b2" }, files: { [`${FL}/config.json`]: JSON.stringify({ home: "hfrom1" }) } },
       bx_b4: { name: "rys-hand", labels: { "flotilla.home": "hfrom1" } },
       bx_b5: { name: "zach-b5", labels: { "flotilla.home": "hto1", "flotilla.coordinator": "efgh" } },
       bx_b6: { name: "other-b6", labels: { "flotilla.home": "hother", "flotilla.coordinator": "abcd" } },
       bx_b7: { name: "rys-old", state: "archived", labels: { "flotilla.home": "hfrom1", "flotilla.coordinator": "abcd" } },
       bx_b8: { name: "wake-b8", labels: { "flotilla.home": "hfrom1", "flotilla.coordinator": "wxyz" } },
+      // Wake runs in a boat of its own.
+      bx_c: {
+        name: "coord-wxyz",
+        labels: { "flotilla.home": "hfrom1", "flotilla.role": "coordinator", "flotilla.keyId": "key_c" },
+        files: { [`${FL}/config.json`]: JSON.stringify({ home: "hfrom1" }) },
+      },
     },
   };
 }
@@ -382,11 +408,31 @@ test("cloud move adds the old box's coordinators and items to the new one under 
     assert.equal(labels("bx_b4")["flotilla.home"], "hfrom1", "a boat of the old box that works for nothing that moved stays its");
     assert.deepEqual(labels("bx_b5"), before.b5);
     assert.deepEqual(labels("bx_b6"), before.b6, "another install's boat is never touched, whatever coordinator id it carries");
-    assert.deepEqual(r.boats.map((b) => b.name), ["rys-b1", "rys-b2", "rys-b3", "rys-old", "wake-b8"]);
+    assert.deepEqual(r.boats.map((b) => b.name), ["coord-wxyz", "rys-b1", "rys-b2", "rys-b3", "rys-old", "wake-b8"]);
+    assert.equal(labels("bx_c")["flotilla.home"], "hto1", "a cloud coordinator's own boat goes with it");
     assert.deepEqual(r.boatsLeft, [{ id: "bx_b4", name: "rys-hand" }]);
     assert.deepEqual(r.boatsFailed, []);
-    // rys-b2 launches boats: its own config now names zach-home's install, so the boats it launches are zach-home's.
-    assert.equal(readJson(join(t.home("bx_b2"), FL, "config.json")).home, "hto1");
+    // Boats that launch boats (rys-b2 with a launch key, rys-b3 without one, Wake's boat) have their own config:
+    // it names zach-home's install now, so the boats they launch are zach-home's.
+    for (const id of ["bx_b2", "bx_b3", "bx_c"]) assert.equal(readJson(join(t.home(id), FL, "config.json")).home, "hto1", id);
+    assert.deepEqual(readJson(join(t.home("bx_b2"), FL, "config.json")).boat, { namePrefix: "test-" }, "the rest of it is kept");
+    assert.ok(r.warnings.some((w) => /coord-wxyz runs a coordinator, whose flotilla tools read its config when they start/.test(w)));
+    // The move is recorded on zach-home, with the ids rystic-home's coordinators and items have there.
+    const journal = readJson(join(t.to, FL, "moved-in.json")).moves;
+    assert.equal(journal.length, 1);
+    assert.deepEqual(
+      { ...journal[0], at: "AT" },
+      {
+        stamp: STAMP,
+        at: "AT",
+        from: "rystic-home",
+        fromBox: "bx_from",
+        fromHome: "hfrom1",
+        coordinators: { abcd: "abcd", efgh: quay.to },
+        items: { w1111111: "w1111111", w2222222: guide.to },
+        result: { coordinators: 2, items: 2, conversations: { copied: 2, kept: 1 }, usage: "usage-rystic-home.json", homeSet: false },
+      },
+    );
 
     // rystic-home: flotilla stopped and disabled, its copy moved aside, its own ledger and conversations left.
     const aside = join(t.from, FL, "moved", `to-zach-home-${STAMP}`);
@@ -427,7 +473,7 @@ test("cloud move adds the old box's coordinators and items to the new one under 
     assert.ok(report.includes(`    Quay (${quay.to}): was (efgh); id efgh is another coordinator's on zach-home`));
     assert.ok(report.includes("  work items:    2, and 1 already on zach-home"));
     assert.ok(report.includes(`    w2222222 is ${guide.to} on zach-home (w2222222 is another item's there)`));
-    assert.ok(report.includes("  boats:         5 boats labelled zach-home's (flotilla.home hto1): rys-b1, rys-b2, rys-b3, rys-old, wake-b8"));
+    assert.ok(report.includes("  boats:         6 boats labelled zach-home's (flotilla.home hto1): coord-wxyz, rys-b1, rys-b2, rys-b3, rys-old, wake-b8"));
     assert.ok(report.includes("  left with rystic-home: rys-hand (they work for no coordinator or item that moves)"));
     assert.ok(report.includes("  conversations: 2 files copied, 1 already on zach-home"));
     assert.ok(report.includes("  usage ledger:  rystic-home's is kept on zach-home as ~/.config/flotilla/usage-rystic-home.json"));
@@ -451,7 +497,7 @@ test("cloud move --dry-run reports the move and changes nothing on either box or
     const before = { from: tree(t.from), to: tree(t.to), labels: structuredClone([...t.sandboxes.values()].map((s) => s.labels)) };
     const r = await t.move("rystic-home", "zach-home", { dryRun: true });
     assert.equal(r.action, "planned");
-    assert.deepEqual(r.boats.map((b) => b.name), ["rys-b1", "rys-b2", "rys-b3", "rys-old", "wake-b8"]);
+    assert.deepEqual(r.boats.map((b) => b.name), ["coord-wxyz", "rys-b1", "rys-b2", "rys-b3", "rys-old", "wake-b8"]);
     assert.equal(r.coordinators.filter((c) => !c.already).length, 2);
     assert.deepEqual(tree(t.from), before.from);
     assert.deepEqual(tree(t.to), before.to);
@@ -460,7 +506,7 @@ test("cloud move --dry-run reports the move and changes nothing on either box or
     assert.equal(t.calls.filter((c) => c.method === "PATCH" || c.path.endsWith("/upload-url")).length, 0);
     const report = cloudMoveReport(r);
     assert.equal(report[0], "would move home box rystic-home (bx_from) to zach-home (bx_to)");
-    assert.ok(report.some((l) => l.includes("5 boats to be labelled zach-home's")));
+    assert.ok(report.some((l) => l.includes("6 boats to be labelled zach-home's")));
     assert.ok(report.at(-1)!.includes("nothing was changed"));
   } finally {
     t.cleanup();
@@ -497,19 +543,18 @@ test("cloud move refuses two boxes with the same install id: one is a copy of th
 
 test("when the new box cannot take the state in, it is left as it was and both boxes' flotilla goes back to how it was", async () => {
   const o = standard();
-  // zach-home already has files where rystic-home's ledger would go, so adding it fails after the coordinators and conversations went in.
-  o.to[`${FL}/usage-rystic-home.json/keep`] = "a directory";
-  o.to[`${FL}/usage-rystic-home-${STAMP}.json/keep`] = "a directory";
+  // The journal of the move cannot be written on zach-home: the last step fails, after everything else went in.
+  o.to[`${FL}/moved-in.json.move-tmp/keep`] = "a directory";
   // rystic-home's flotilla was stopped by hand but still starts at boot; zach-home's runs.
   const t = await world({ ...o, fromService: { active: false, enabled: true } });
   try {
     const before = { from: tree(t.from), to: tree(t.to), labels: structuredClone([...t.sandboxes.values()].map((s) => s.labels)) };
     await assert.rejects(t.move("rystic-home", "zach-home"), (e: Error) => {
-      assert.match(e.message, /^adding them on zach-home failed: .*EEXIST/);
+      assert.match(e.message, /^adding them on zach-home failed: .*EISDIR/);
       assert.match(e.message, /Nothing was moved; rystic-home's flotilla is back as it was; zach-home's flotilla is back as it was$/);
       return true;
     });
-    assert.deepEqual(tree(t.to), before.to, "what went in is taken out again");
+    assert.deepEqual(tree(t.to), before.to, "what went in is taken out again, and work.json is as it was");
     assert.deepEqual(tree(t.from), before.from);
     assert.deepEqual([...t.sandboxes.values()].map((s) => s.labels), before.labels);
     assert.deepEqual(t.services.get("bx_from"), { active: false, enabled: true }, "enabled again, not started: it was not running");
@@ -553,7 +598,7 @@ test("a damaged upload is refused by its checksum, and nothing is moved", async 
 test("after a move by hand, cloud move gives the boats over, gives a box with no install id one, and checks the new box's page", async () => {
   const o = standard();
   // Everything of rystic-home's was copied to zach-home by hand; zach-home's config has no install id yet.
-  o.to = { ...o.from, [`${FL}/config.json`]: JSON.stringify({ accounts: { anthropic: { vendor: "anthropic", env: {} } }, boat: { maxBoats: 24 } }) };
+  o.to = { ...o.from, [`${FL}/config.json`]: JSON.stringify({ home: "", accounts: { anthropic: { vendor: "anthropic", env: {} } }, boat: { maxBoats: 24 } }) };
   delete o.to[`${CONVOS}/sess-efgh.jsonl`];
   const pages: string[] = [];
   const t = await world({
@@ -577,7 +622,8 @@ test("after a move by hand, cloud move gives the boats over, gives a box with no
     const config = readJson(join(t.to, FL, "config.json"));
     assert.equal(config.home, r.to.home);
     assert.deepEqual(config.boat, { maxBoats: 24 }, "the rest of its config is kept");
-    for (const id of ["bx_b1", "bx_b2", "bx_b3", "bx_b7", "bx_b8"]) assert.equal(t.sandboxes.get(id).labels["flotilla.home"], r.to.home);
+    assert.equal(Object.keys(config)[0], "home", "an empty install id is replaced, first in the file as flotilla writes it");
+    for (const id of ["bx_b1", "bx_b2", "bx_b3", "bx_b7", "bx_b8", "bx_c"]) assert.equal(t.sandboxes.get(id).labels["flotilla.home"], r.to.home);
     assert.equal(t.sandboxes.get("bx_b2").labels["flotilla.coordinator"], "efgh", "the same coordinator, so the same id");
     assert.equal(readJson(join(t.to, FL, "work.json")).items.length, 3);
     assert.deepEqual(pages, ["/api/setup Bearer auth-1"], "zach-home's page answered");
@@ -606,23 +652,138 @@ test("a boat Boat will not relabel is reported and stays the old box's; the move
   }
 });
 
-test("flotilla cloud move --dry-run prints the report", async () => {
-  const t = await world(standard());
-  const out: string[] = [];
-  const write = process.stdout.write;
-  process.stdout.write = ((s: string) => (out.push(String(s)), true)) as typeof process.stdout.write;
-  const errWrite = process.stderr.write;
-  process.stderr.write = (() => true) as typeof process.stderr.write;
+test("running the move again after it stopped short adds nothing twice, hands over the rest and finishes", async () => {
+  // The first run cannot move rystic-home's copy aside, and Boat will not relabel one boat.
+  const t = await world({ ...standard(), failVerbs: ["retire"], refuseLabels: ["bx_b3"] });
   try {
-    await cloudCommand(t.fleet, ["move", "rystic-home", "zach-home"], { "dry-run": true }, () => {});
+    const first = await t.move("rystic-home", "zach-home");
+    assert.equal(first.action, "moved");
+    assert.equal(first.retired, undefined);
+    assert.ok(first.warnings.some((w) => /could not be moved aside.*Run the move again to finish/.test(w)));
+    assert.ok(first.warnings.some((w) => /Boat would not relabel rys-b3.*Run the move again to hand it over/.test(w)));
+    const quay = first.coordinators.find((c) => c.id === "efgh")!.to;
+    const guide = first.items.find((i) => i.id === "w2222222")!.to;
+    const afterFirst = tree(t.to);
+
+    // rystic-home still holds everything; its flotilla is stopped and disabled, so it runs nowhere twice.
+    assert.deepEqual(t.services.get("bx_from"), { active: false, enabled: false });
+    assert.ok(existsSync(join(t.from, FL, "coordinators/efgh.json")));
+
+    // Boat relabels rys-b3 this time, and rystic-home's copy can be moved aside.
+    t.opts.failVerbs = [];
+    t.opts.refuseLabels = [];
+    const again = await t.move("rystic-home", "zach-home", { now: () => new Date("2026-12-08T11:00:00.000Z") });
+    assert.equal(again.action, "moved");
+    // Every coordinator and item is on zach-home already, renamed ones under the ids the first run gave them.
+    assert.ok(again.coordinators.every((c) => c.already));
+    assert.equal(again.coordinators.find((c) => c.id === "efgh")!.to, quay);
+    assert.ok(again.items.every((i) => i.already));
+    assert.equal(again.items.find((i) => i.id === "w2222222")!.to, guide);
+    const after = tree(t.to);
+    const added = Object.keys(after).filter((f) => !(f in afterFirst));
+    assert.deepEqual(added, [], "no file is added on the second run");
+    assert.equal(readJson(join(t.to, FL, "work.json")).items.length, 4);
+    assert.deepEqual(again.conversations, { copied: 0, kept: 3 });
+    assert.equal(again.usage, "~/.config/flotilla/usage-rystic-home.json", "the same ledger is kept once");
+    assert.equal(readJson(join(t.to, FL, "moved-in.json")).moves.length, 2);
+    assert.ok(again.retired);
+    assert.equal(existsSync(join(t.from, FL, "coordinators")), false);
+    // rys-b3, whose parent the first run handed over, goes now.
+    assert.equal(t.sandboxes.get("bx_b3").labels["flotilla.home"], "hto1");
+    assert.deepEqual(again.boatsFailed, []);
+    assert.equal(again.started, true);
   } finally {
-    process.stdout.write = write;
-    process.stderr.write = errWrite;
     t.cleanup();
   }
-  // The test runner writes to stdout too, so the report's lines are looked for among what was written.
-  assert.ok(out.includes("would move home box rystic-home (bx_from) to zach-home (bx_to)\n"));
-  assert.ok(out.some((l) => l.startsWith("  nothing was changed.")));
+});
+
+test("when the answer to the apply is lost but the new box took the state in, the move goes on instead of putting the old box back", async () => {
+  const t = await world({ ...standard(), loseApplyAnswer: true });
+  try {
+    const r = await t.move("rystic-home", "zach-home");
+    assert.equal(r.action, "moved");
+    assert.ok(t.events.includes("bx_to:status"), "the new box was asked");
+    assert.ok(t.logs.some((l) => /did take the state in, so the move goes on/.test(l)));
+    assert.deepEqual(r.conversations, { copied: 2, kept: 1 });
+    assert.deepEqual(t.services.get("bx_from"), { active: false, enabled: false }, "the old box is not started again");
+    assert.deepEqual(t.services.get("bx_to"), { active: true, enabled: true });
+    assert.equal(t.events.some((e) => e.endsWith(":restore")), false);
+    assert.equal(t.sandboxes.get("bx_b1").labels["flotilla.home"], "hto1");
+    assert.ok(r.retired);
+  } finally {
+    t.cleanup();
+  }
+});
+
+for (const [what, o] of [
+  ["was cut off on the new box", { cutOffApply: true }],
+  ["cannot be asked about", { loseApplyAnswer: true, failStatus: true }],
+] as const) {
+  test(`an apply that ${what} leaves flotilla stopped on both boxes and says how to finish or go back`, async () => {
+    const t = await world({ ...standard(), ...o });
+    try {
+      await assert.rejects(t.move("rystic-home", "zach-home"), (e: Error) => {
+        assert.match(e.message, /It is not known whether zach-home took the state in, so flotilla is left stopped on both boxes/);
+        assert.match(e.message, /Run the same `flotilla cloud move` again: it adds only what zach-home does not have yet/);
+        assert.match(e.message, /boat ssh bx_from 'sudo systemctl enable --now flotilla-cloud\.service'/);
+        return true;
+      });
+      assert.deepEqual(t.services.get("bx_from"), { active: false, enabled: false });
+      assert.deepEqual(t.services.get("bx_to"), { active: false, enabled: true });
+      assert.equal(t.events.some((e) => e.endsWith(":restore") || e.endsWith(":start")), false);
+      assert.equal(t.calls.some((c) => c.method === "PATCH"), false);
+    } finally {
+      t.cleanup();
+    }
+  });
+}
+
+test("without systemd, the service scripts stop and start the supervisor loop and do not stop themselves", async (t) => {
+  // Processes are found by anchored patterns, as the scripts find them, so nothing else on this machine matches.
+  const loops = async () => (await run("pgrep", ["-f", "^cloud-supervisor"]).catch(() => ({ stdout: "" }))).stdout.trim().split("\n").filter(Boolean);
+  if ((await loops()).length) return t.skip("a flotilla supervisor loop runs on this machine; it is left alone");
+  const dir = mkdtempSync(join(tmpdir(), "flotilla-cloud-move-loop-"));
+  // A systemctl that fails, so the scripts take their path for a box without systemd; the page is a stand-in that waits.
+  writeTree(dir, { "bin/systemctl": "#!/bin/sh\nexit 1\n", "home/.flotilla/cloud-run.sh": "exec -a flotilla-move-test-page sleep 30\n" });
+  await run("chmod", ["+x", join(dir, "bin/systemctl")]);
+  const env = { ...process.env, HOME: join(dir, "home"), PATH: `${join(dir, "bin")}:${process.env.PATH}` };
+  const sh = (script: string) => run("bash", ["-c", script], { env });
+  const settle = () => new Promise((r) => setTimeout(r, 300));
+  try {
+    assert.match((await sh(cloudServiceStartScript())).stdout, /started/);
+    await settle();
+    assert.equal((await loops()).length, 1, "the loop runs");
+    assert.equal((await sh(cloudServiceStopScript(true))).stdout.trim(), "active=active enabled=loop", "the stop script lives to say how it was");
+    await settle();
+    assert.deepEqual(await loops(), [], "the loop is stopped");
+    assert.match((await sh(cloudServiceRestoreScript({ active: true, enabled: true, loop: true }))).stdout, /restored/);
+    await settle();
+    assert.equal((await loops()).length, 1, "and runs again");
+    assert.equal((await sh(cloudServiceStopScript(false))).stdout.trim(), "active=active enabled=loop");
+  } finally {
+    await run("pkill", ["-f", "^cloud-supervisor"]).catch(() => {});
+    await run("pkill", ["-f", "^flotilla-move-test-page"]).catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the kit command points a launching boat's config at the new install, and leaves any other config alone", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "flotilla-cloud-move-kit-"));
+  const sh = async (files: Record<string, string>) => {
+    rmSync(dir, { recursive: true, force: true });
+    writeTree(dir, files);
+    return (await run("bash", ["-c", cloudMoveKitCommand("hold1", "hnew2")], { env: { ...process.env, HOME: dir } })).stdout.trim();
+  };
+  try {
+    assert.equal(await sh({}), "none");
+    assert.equal(await sh({ [`${FL}/config.json`]: JSON.stringify({ home: "hother" }) }), "unchanged");
+    assert.equal(readJson(join(dir, FL, "config.json")).home, "hother");
+    assert.equal(await sh({ [`${FL}/config.json`]: JSON.stringify({ home: "hold1", boat: { maxBoats: 3 } }) }), "updated");
+    assert.deepEqual(readJson(join(dir, FL, "config.json")), { home: "hnew2", boat: { maxBoats: 3 } });
+    assert.throws(() => cloudMoveKitCommand("h1'; rm -rf ~", "h2"), /bad install id/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ---- the plan, worked out from what each box holds ----

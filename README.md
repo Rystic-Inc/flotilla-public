@@ -81,7 +81,7 @@ To move to another home box, run `flotilla cloud move <from> <to>`, naming each 
 3. labels the moved coordinators' and items' boats with `<to>`'s install id (`flotilla.home`), keeping every other label, so `<to>` lists them and `<from>` no longer does. A boat that launches boats gets `<to>`'s id in its own config too.
 4. moves `<from>`'s copy aside to `~/.config/flotilla/moved/` on that box, so the coordinators run in one place only, and starts flotilla on `<to>`.
 
-The command refuses when either box is unknown or both are the same box. If anything fails before `<to>` has taken the state in, `<to>` is left as it was and both services go back to how they were. The report lists what moved, and the boats of `<from>` that work for nothing that moved, which stay with `<from>`.
+The command refuses when either box is unknown or both are the same box. If anything fails before `<to>` has taken the state in, `<to>` is left as it was and both services go back to how they were. If it is not known whether `<to>` took the state in (the connection broke at that moment), flotilla stays stopped on both boxes and the command says so: run the same move again. Running it again is safe at any point, because `<to>` keeps a record of what it took in (`~/.config/flotilla/moved-in.json`) and adds nothing twice; a second run also relabels boats Boat refused the first time and finishes moving `<from>`'s copy aside. The report lists what moved, and the boats of `<from>` that work for nothing that moved, which stay with `<from>`.
 
 ## Accounts and models
 
