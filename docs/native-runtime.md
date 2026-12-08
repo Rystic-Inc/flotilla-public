@@ -73,6 +73,9 @@ The lifecycle client does not itself implement `AgentRuntime`. The separate
 the proposed `NativeExecutionPort`, tested with fakes. It keeps its own durable
 task ids and requires provider input/turn correlation; a spawn id or message id
 is never relabeled as a provider turn. There is no production port producer yet.
+Follow-ups require the proposed binding-checked enqueue operation; the existing
+name-based messaging method is insufficient for a service caller. Unsupported
+harnesses or ended caller control are refused without changing task outcomes.
 See [execution and bootstrap proposal](native-execution-contract.md).
 
 ## Remaining integration work

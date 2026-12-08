@@ -43,9 +43,20 @@ export const nativeTaskPageSchema = z.object({
 });
 export type NativeTaskPage = z.infer<typeof nativeTaskPageSchema>;
 
+/** Capability loss ends control, without asserting any task outcome. */
+export const nativeExecutionRefusalSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("unsupported"), reason: z.enum(["harness", "native_input", "turn_evidence"]) }).strict(),
+  z.object({ state: z.literal("control_ended"), reason: z.enum(["takeover", "native_input_disabled", "exit", "release", "revocation", "ledger_missing"]) }).strict(),
+]);
+
 export const nativeInterruptReceiptSchema = z.object({
   binding: nativeBindingSchema, inputId: id, turnId: id, idempotencyKey: id,
-  state: z.enum(["accepted", "not_active", "unknown"]),
+  state: z.enum(["accepted", "stale_turn", "unsupported_harness", "unknown"]),
+}).strict();
+
+export const nativeInputReceiptSchema = z.object({
+  binding: nativeBindingSchema, inputId: id, idempotencyKey: id,
+  state: z.literal("queued"),
 }).strict();
 
 export interface NativeExecutionPort {
@@ -53,12 +64,15 @@ export interface NativeExecutionPort {
   readonly contract: "flotilla-native-execution-proposal-v1";
   /** Authenticated negotiation binds this producer to the lifecycle connection. */
   authorityId(): string | undefined;
+  /** Every operation may return nativeExecutionRefusalSchema; never infer task failure from it. */
   verifyTarget(target: NativeTarget): Promise<unknown>;
   /** Resolve immutable worker/session and initial-input ids from the launch ledger. */
   attach(target: NativeTarget, receipt: RelayLaunchReceipt): Promise<unknown>;
+  /** Ownership-checked native enqueue; a name-based messaging method is insufficient. */
+  send(binding: NativeBinding, text: string, idempotencyKey: string): Promise<unknown>;
   /** A per-input snapshot plus a resumable, input-scoped event page. */
   read(binding: NativeBinding, inputId: string, after: string | null, signal?: AbortSignal): Promise<unknown>;
-  /** Native expected-turn guard required; never interrupt whatever turn happens to be active. */
+  /** Core must compare and interrupt atomically under its input delivery lock. */
   interrupt(binding: NativeBinding, inputId: string, turnId: string, idempotencyKey: string): Promise<unknown>;
 }
 

@@ -46,6 +46,11 @@ function fixture(harness: "claude" | "codex" = "claude") {
     authorityId: () => "session-1",
     verifyTarget: async () => structuredClone(observedTarget),
     attach: async () => structuredClone(binding),
+    // Fixture-only transport reuse; the production caller needs a new binding-required enqueue method.
+    send: async (bound, text, key) => {
+      const sent = await client.send(store.read(target.sandboxId)!.launchKey, text, key);
+      return { binding: structuredClone(bound), inputId: sent.messageId, idempotencyKey: key, state: "queued" };
+    },
     read: async (_binding, inputId, after) => {
       if (readUnavailable) throw new Error("private_observer_error");
       const observed = inputs.get(inputId) ?? { state: "queued" as const, turnId: null, events: [] };
@@ -168,6 +173,20 @@ test("a different task cannot replace an unknown submission", async () => {
   assert.equal(f.store.read(TARGET.sandboxId)!.tasks.length, 1);
 });
 
+test("native enqueue requires an exact bound receipt and a unique actual input id", async () => {
+  for (const mutation of ["missing_id", "wrong_binding", "wrong_key", "reused_input"]) {
+    const f = fixture(); await start(f);
+    f.port.send = async (binding, _text, key) => ({
+      binding: mutation === "wrong_binding" ? { ...binding, sessionId: "foreign" } : binding,
+      ...(mutation === "missing_id" ? {} : { inputId: mutation === "reused_input" ? "initial-1" : "next-1" }),
+      idempotencyKey: mutation === "wrong_key" ? "foreign" : key, state: "queued",
+    });
+    await assert.rejects(f.runtime.tell(TARGET.sandboxId, "follow-up"), /native_input_receipt_mismatch/);
+    const pending = f.store.read(TARGET.sandboxId)!.tasks[1];
+    assert.equal(pending.state, "submitting"); assert.equal(pending.inputId, undefined);
+  }
+});
+
 test("profile, identity, input and cursor mismatches leave the saved task unchanged", async () => {
   const mutations: ((p: NativeTaskPage) => unknown)[] = [
     (p) => ({ ...p, binding: { ...p.binding, agentId: "different-agent" } }),
@@ -272,6 +291,65 @@ test("an interrupt receipt for another turn cannot settle the pending intent", a
   f.port.interrupt = async (_binding, inputId, _turn, key) => ({ binding: f.binding, inputId, turnId: "other-turn", idempotencyKey: key, state: "accepted" });
   await assert.rejects(f.runtime.interrupt(TARGET.sandboxId), /native_interrupt_receipt_mismatch/);
   assert.equal(f.store.read(TARGET.sandboxId)!.tasks[0].interrupt!.accepted, false);
+});
+
+test("unsupported native harness capabilities refuse binding before launch", async () => {
+  for (const reason of ["harness", "native_input", "turn_evidence"]) {
+    const f = fixture();
+    f.port.verifyTarget = async () => ({ state: "unsupported", reason });
+    await assert.rejects(f.runtime.bindWorker(f.target), new RegExp(`native_unsupported_${reason}`));
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.store.read(TARGET.sandboxId), undefined);
+  }
+});
+
+test("ended caller control refuses new input without asserting task completion", async () => {
+  for (const reason of ["takeover", "native_input_disabled", "exit", "release", "revocation", "ledger_missing"]) {
+    const f = fixture(); await start(f);
+    f.port.verifyTarget = async () => ({ state: "control_ended", reason });
+    await assert.rejects(f.runtime.tell(TARGET.sandboxId, "new task"), new RegExp(`native_control_ended_${reason}`));
+    assert.equal(f.sent.size, 0);
+    assert.equal(f.store.read(TARGET.sandboxId)!.tasks.length, 1);
+    assert.equal(f.store.read(TARGET.sandboxId)!.tasks[0].state, "queued");
+  }
+});
+
+test("control loss during attach, enqueue, observation or interrupt preserves unresolved task outcome", async () => {
+  for (const method of ["attach", "send", "read", "interrupt"] as const) {
+    const f = fixture();
+    if (method === "attach") {
+      await f.runtime.bindWorker(f.target);
+      f.port.attach = async () => ({ state: "control_ended", reason: "takeover" });
+      await assert.rejects(f.runtime.prompt(TARGET.sandboxId, { prompt: "task" }), /native_control_ended_takeover/);
+    } else {
+      const run = await start(f);
+      f.setInput("initial-1", "running");
+      await f.runtime.promptStatus(TARGET.sandboxId, run.promptId);
+      if (method === "send") {
+        f.port.send = async () => ({ state: "control_ended", reason: "native_input_disabled" });
+        await assert.rejects(f.runtime.tell(TARGET.sandboxId, "follow-up"), /native_control_ended_native_input_disabled/);
+        assert.equal(f.sent.size, 0);
+      } else if (method === "read") {
+        f.port.read = async () => ({ state: "control_ended", reason: "native_input_disabled" });
+        await assert.rejects(f.runtime.promptStatus(TARGET.sandboxId, run.promptId), /native_control_ended_native_input_disabled/);
+      } else {
+        f.port.interrupt = async () => ({ state: "control_ended", reason: "takeover" });
+        await assert.rejects(f.runtime.interrupt(TARGET.sandboxId), /native_control_ended_takeover/);
+      }
+    }
+    assert.equal(["submitting", "queued", "running"].includes(f.store.read(TARGET.sandboxId)!.tasks[0].state), true);
+  }
+});
+
+test("atomic interrupt refusal cannot become acceptance or terminal evidence", async () => {
+  for (const state of ["stale_turn", "unsupported_harness"] as const) {
+    const f = fixture(), run = await start(f); f.setInput("initial-1", "running");
+    f.port.interrupt = async (_binding, inputId, turnId, key) => ({ binding: f.binding, inputId, turnId, idempotencyKey: key, state });
+    await assert.rejects(f.runtime.interrupt(TARGET.sandboxId), (error: unknown) =>
+      error instanceof NativeExecutionError && !error.retryable && error.code === `native_interrupt_${state}`);
+    assert.equal(f.store.read(TARGET.sandboxId)!.tasks[0].interrupt!.accepted, false);
+    assert.equal((await f.runtime.promptStatus(TARGET.sandboxId, run.promptId)).done, false);
+  }
 });
 
 test("pending release and a released worker cannot fabricate task completion", async () => {

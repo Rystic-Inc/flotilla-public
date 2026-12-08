@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { AgentEvent, PromptRequest, PromptRun } from "../boat.ts";
 import type { AgentRuntime } from "../runtime.ts";
 import { RelayNativeClient } from "./native.ts";
-import { nativeBindingSchema, nativeEventSchema, nativeInterruptReceiptSchema, nativeTargetSchema, nativeTaskPageSchema,
+import { nativeBindingSchema, nativeEventSchema, nativeExecutionRefusalSchema, nativeInputReceiptSchema, nativeInterruptReceiptSchema, nativeTargetSchema, nativeTaskPageSchema,
   type NativeBinding, type NativeExecutionPort, type NativeTarget } from "./execution-contract.ts";
 
 export const MAX_NATIVE_JOURNAL_BYTES = 16 * 1024 * 1024;
@@ -109,12 +109,17 @@ export class RelayAgentRuntime implements AgentRuntime {
     if (this.client.currentAuthority() !== expected || this.port.authorityId() !== expected) throw new NativeExecutionError("native_execution_authority_mismatch");
   }
   private save(state: NativeWorkerState) { state.revision = this.store.write(state.target.sandboxId, state); }
+  private checkRefusal(raw: unknown) {
+    const refusal = nativeExecutionRefusalSchema.safeParse(raw);
+    if (refusal.success) throw new NativeExecutionError(`native_${refusal.data.state}_${refusal.data.reason}`);
+  }
   private async verify(target: NativeTarget) {
     this.checkAuthority();
     let raw: unknown;
     try { raw = await this.port.verifyTarget(target); }
     catch { throw new NativeExecutionError("native_target_verification_unavailable", true); }
     this.checkAuthority();
+    this.checkRefusal(raw);
     const observed = nativeTargetSchema.safeParse(raw);
     if (!observed.success || !same(observed.data, target)) throw new NativeExecutionError("native_target_or_profile_changed");
   }
@@ -161,6 +166,7 @@ export class RelayAgentRuntime implements AgentRuntime {
       try { raw = await this.port.attach(state.target, receipt); }
       catch { throw new NativeExecutionError("native_spawn_binding_unavailable", true); }
       this.checkAuthority(state.authority);
+      this.checkRefusal(raw);
       const parsed = nativeBindingSchema.safeParse(raw);
       if (!parsed.success || !same(parsed.data.target, state.target) || parsed.data.spawnId !== receipt.spawn_id) {
         throw new NativeExecutionError("native_spawn_binding_mismatch");
@@ -170,8 +176,15 @@ export class RelayAgentRuntime implements AgentRuntime {
       this.save(state);
     }
     if (task !== first && !task.inputId) {
-      const sent = await this.client.send(state.launchKey, task.text, task.id);
-      task.inputId = sent.messageId; task.state = "queued"; this.save(state);
+      let raw: unknown;
+      try { raw = await this.port.send(state.binding!, task.text, task.id); }
+      catch { throw new NativeExecutionError("native_input_outcome_unknown_retry_original_task", true); }
+      this.checkAuthority(state.authority);
+      this.checkRefusal(raw);
+      const parsed = nativeInputReceiptSchema.safeParse(raw);
+      if (!parsed.success || !same(parsed.data.binding, state.binding) || parsed.data.idempotencyKey !== task.id
+        || state.tasks.some((other) => other !== task && other.inputId === parsed.data.inputId)) throw new NativeExecutionError("native_input_receipt_mismatch");
+      task.inputId = parsed.data.inputId; task.state = "queued"; this.save(state);
     }
   }
   private async refresh(state: NativeWorkerState, task: Task, signal?: AbortSignal) {
@@ -189,6 +202,7 @@ export class RelayAgentRuntime implements AgentRuntime {
       try { bytes = Buffer.byteLength(JSON.stringify(raw) ?? ""); }
       catch { throw new NativeExecutionError("native_invalid_task_evidence"); }
       if (bytes > MAX_NATIVE_PAGE_BYTES) throw new NativeExecutionError("native_observation_page_too_large");
+      this.checkRefusal(raw);
       const parsed = nativeTaskPageSchema.safeParse(raw);
       if (!parsed.success) throw new NativeExecutionError("native_invalid_task_evidence");
       const p = parsed.data;
@@ -298,9 +312,11 @@ export class RelayAgentRuntime implements AgentRuntime {
       try { raw = await this.port.interrupt(state.binding, intent.inputId, intent.turnId, intent.key); }
       catch { throw new NativeExecutionError("native_interrupt_outcome_unknown_retry_same_intent", true); }
       this.checkAuthority(state.authority);
+      this.checkRefusal(raw);
       const parsed = nativeInterruptReceiptSchema.safeParse(raw);
       if (!parsed.success || !same(parsed.data.binding, state.binding) || parsed.data.turnId !== intent.turnId
         || parsed.data.inputId !== intent.inputId || parsed.data.idempotencyKey !== intent.key) throw new NativeExecutionError("native_interrupt_receipt_mismatch");
+      if (parsed.data.state === "stale_turn" || parsed.data.state === "unsupported_harness") throw new NativeExecutionError(`native_interrupt_${parsed.data.state}`);
       if (parsed.data.state !== "accepted") throw new NativeExecutionError("native_interrupt_unconfirmed", true);
       intent.accepted = true; this.save(state);
     });
