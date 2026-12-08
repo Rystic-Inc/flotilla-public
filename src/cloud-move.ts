@@ -688,7 +688,7 @@ export function cloudMoveReport(r: CloudMoveResult): string[] {
   lines.push(`  boats:         ${plural(r.boats.length, "boat")} ${r.action === "planned" ? "to be " : ""}labelled ${to}'s (flotilla.home ${r.to.home}${r.to.homeSet ? `, a new install id for ${to}` : ""})${r.boats.length ? `: ${names(r.boats)}` : ""}`);
   if (r.boatsFailed.length) lines.push(`  not relabelled: ${r.boatsFailed.map((b) => `${b.name} (${b.id})`).join(", ")}; they are still ${from}'s`);
   if (r.boatsLeft.length) lines.push(`  left with ${from}: ${names(r.boatsLeft)} (they work for no coordinator or item that moves)`);
-  if (r.conversations) lines.push(`  conversations: ${r.conversations.copied} files copied${r.conversations.kept ? `, ${r.conversations.kept} already on ${to}` : ""}`);
+  if (r.conversations) lines.push(`  conversations: ${plural(r.conversations.copied, "file")} copied${r.conversations.kept ? `, ${r.conversations.kept} already on ${to}` : ""}`);
   if (r.usage) lines.push(`  usage ledger:  ${from}'s is kept on ${to} as ${r.usage}`);
   if (r.action === "planned") {
     lines.push(`  nothing was changed. Without --dry-run, flotilla on ${from} and ${to} stops (in-flight coordinator turns end), and starts again on ${to} only`);
