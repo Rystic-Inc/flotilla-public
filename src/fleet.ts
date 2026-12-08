@@ -55,6 +55,9 @@ const L = {
   home: "flotilla.home",
 } as const;
 
+/** The Boat labels flotilla keeps on a boat, by what each says. */
+export const BOAT_LABELS = L;
+
 export const MAX_BOATS = 16;
 
 let gitEmailRead: { value: string | undefined } | undefined;

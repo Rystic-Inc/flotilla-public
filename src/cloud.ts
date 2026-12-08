@@ -45,7 +45,8 @@ export const CLOUD_SLACK_WEBHOOK_FILE = "~/.config/flotilla/secrets/slack.SLACK_
 export const CLOUD_RYSTIC_TOKEN_FILE = "~/.config/flotilla/secrets/rystic.RYSTIC_TOKEN";
 export const CLOUD_SECRETS_DIR = "~/.config/flotilla/secrets";
 
-const LIVE_STATES = new Set(["ready", "idle", "running"]);
+/** States a boat answers commands in. */
+export const LIVE_STATES = new Set(["ready", "idle", "running"]);
 const ARCHIVED_STATES = new Set(["archived", "stopped"]);
 const HOME_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const CLOUD_TYPES: readonly string[] = ["small", "default", "large", "xlarge"];
@@ -342,6 +343,10 @@ export function cloudSystemdUnit(): string {
   ].join("\n");
 }
 
+/** Where a home boat has no systemd, its supervisor: a shell loop that starts `flotilla ui` again whenever it ends. */
+export const CLOUD_SUPERVISOR_LOOP =
+  "nohup bash -c 'exec -a cloud-supervisor bash -c \"while true; do bash ~/.flotilla/cloud-run.sh >> ~/.flotilla/cloud.log 2>&1; sleep 2; done\"' >/dev/null 2>&1 &";
+
 export const CLOUD_BUNDLE_FILE = FLOTILLA_BUNDLE_FILE;
 export { bundleLocalFlotilla };
 
@@ -406,7 +411,7 @@ export function cloudInstallSupervisorScript(opts: {
     `  sudo systemctl restart ${CLOUD_SERVICE_NAME}`,
     "else",
     "  pkill -f 'cloud-supervisor' 2>/dev/null || true",
-    "  nohup bash -c 'exec -a cloud-supervisor bash -c \"while true; do bash ~/.flotilla/cloud-run.sh >> ~/.flotilla/cloud.log 2>&1; sleep 2; done\"' >/dev/null 2>&1 &",
+    `  ${CLOUD_SUPERVISOR_LOOP}`,
     "fi",
   ].join("\n");
 }
@@ -451,7 +456,8 @@ async function findExistingHomeBoat(fleet: Fleet, name: string): Promise<Sandbox
   return undefined;
 }
 
-async function waitForRemoteHealth(
+/** Waits until the home boat's page answers with its auth token, or throws when it has not within the timeout. */
+export async function waitForRemoteHealth(
   origin: string,
   authToken: string,
   hostToken: string | undefined,
@@ -1159,7 +1165,7 @@ export function resolveCloudOpen(config: Pick<Config, "cloud" | "envFiles">, pat
   };
 }
 
-/** CLI handler for `flotilla cloud <up|status|down|open|use>`. */
+/** CLI handler for `flotilla cloud <up|status|down|open|use|move>`. */
 export async function cloudCommand(
   fleet: Fleet,
   args: string[],
@@ -1250,6 +1256,15 @@ export async function cloudCommand(
       if (!values["no-open"]) openBrowser(resolved.openUrl);
       return;
     }
+    case "move": {
+      const { cloudMove, cloudMoveReport } = await import("./cloud-move.ts");
+      const r = await cloudMove(fleet, rest[0], rest[1], { dryRun: Boolean(values["dry-run"]), log: err });
+      for (const w of r.warnings) err(`warning: ${w}`);
+      if (values.json) out(JSON.stringify(r, null, 2));
+      else for (const line of cloudMoveReport(r)) out(line);
+      if (r.started === false) throw new Error(`flotilla did not start again on ${r.to.name}; its coordinators and work items are there, and ${r.from.name}'s flotilla stays stopped`);
+      return;
+    }
     case "use": {
       const target = rest[0]?.toLowerCase();
       if (target !== "remote" && target !== "local") {
@@ -1264,6 +1279,6 @@ export async function cloudCommand(
       return;
     }
     default:
-      throw new Error("usage: flotilla cloud <up|status|down|open|use>");
+      throw new Error("usage: flotilla cloud <up|status|down|open|use|move>");
   }
 }

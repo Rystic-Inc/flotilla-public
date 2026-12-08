@@ -619,20 +619,30 @@ export class BoatClient {
    * grant, so the Boat key is not sent with the bytes.
    */
   async uploadFile(id: string, path: string, content: string): Promise<void> {
-    const d = await this.call("POST", `/sandboxes/${id}/files/upload-url`, { path }, `get an upload URL for ${path} on boat ${id}`);
-    const url = typeof d.url === "string" ? d.url : typeof d.uploadUrl === "string" ? d.uploadUrl : "";
-    if (!url) throw new Error(`upload ${path} to boat ${id}: Boat's answer to files/upload-url has no url (keys: ${Object.keys(d).join(", ") || "none"})`);
+    const grant = await this.uploadUrl(id, path);
     let res: Response;
     try {
-      res = await this.fetchImpl(new URL(url, this.apiUrl + "/").toString(), {
-        method: typeof d.method === "string" ? d.method : "PUT",
-        headers: d.headers && typeof d.headers === "object" ? d.headers : {},
-        body: new TextEncoder().encode(content),
-      });
+      res = await this.fetchImpl(grant.url, { method: grant.method, headers: grant.headers, body: new TextEncoder().encode(content) });
     } catch (e) {
       throw new Error(`upload ${path} to boat ${id}: ${(e as Error).message}`);
     }
     if (!res.ok) throw new BoatError(res.status, await res.text().catch(() => ""), `upload ${path} to boat ${id}`);
+  }
+
+  /**
+   * Where to send a file for a path on a boat (`POST /sandboxes/{id}/files/upload-url`): an absolute URL
+   * carrying its own grant, and the method and headers to send the bytes with. Whoever holds it can put
+   * that one file there without the Boat key, so it is a secret until it is used.
+   */
+  async uploadUrl(id: string, path: string): Promise<{ url: string; method: string; headers: Record<string, string> }> {
+    const d = await this.call("POST", `/sandboxes/${id}/files/upload-url`, { path }, `get an upload URL for ${path} on boat ${id}`);
+    const url = typeof d.url === "string" ? d.url : typeof d.uploadUrl === "string" ? d.uploadUrl : "";
+    if (!url) throw new Error(`upload ${path} to boat ${id}: Boat's answer to files/upload-url has no url (keys: ${Object.keys(d).join(", ") || "none"})`);
+    return {
+      url: new URL(url, this.apiUrl + "/").toString(),
+      method: typeof d.method === "string" ? d.method : "PUT",
+      headers: d.headers && typeof d.headers === "object" ? d.headers : {},
+    };
   }
 
   async desktopUrl(id: string): Promise<string> {
