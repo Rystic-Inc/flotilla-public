@@ -358,7 +358,7 @@ test("a boat whose turn continued a steer and ended reads as done, not as workin
   assert.equal(glanceOf("lead", dropSteerEchoes(raw)).working, true);
   const fleet = {
     history: async (_n: string, _c?: string, opts: { echoes?: boolean } = {}) => (opts.echoes ? raw : dropSteerEchoes(raw)),
-    boat: { promptStatus: async () => ({ promptId: "t1", conversationId: "c1", status: "finished", done: true }) },
+    promptStatus: async () => ({ promptId: "t1", conversationId: "c1", status: "finished", done: true }),
   } as unknown as Fleet;
   const [g] = await glanceFleet(fleet, [{ id: "bx_1", name: "lead", state: "idle", harness: "claude", accounts: [] }]);
   assert.equal(g.working, false);

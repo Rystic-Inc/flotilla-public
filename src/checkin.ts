@@ -245,10 +245,10 @@ export async function glanceFleet(fleet: Fleet, boats?: BoatInfo[]): Promise<Gla
       const ev = await fleet.history(b.name, undefined, { echoes: true }).catch(() => undefined);
       if (!ev) return undefined;
       const initial = glanceOf(b.name, ev, { state: b.state });
-      if (initial.working && b.id && typeof fleet.boat?.promptStatus === "function") {
+      if (initial.working && b.id && typeof fleet.promptStatus === "function") {
         const taskId = latestPromptTaskId(ev);
         if (taskId) {
-          const promptRun = await fleet.boat.promptStatus(b.id, taskId).catch(() => undefined);
+          const promptRun = await fleet.promptStatus(b, taskId).catch(() => undefined);
           if (promptRun) return glanceOf(b.name, ev, { state: b.state, promptRun });
         }
       }

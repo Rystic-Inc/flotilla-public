@@ -320,11 +320,9 @@ function turnFleet(turns: Record<string, { done: boolean; status?: string; text?
       { kind: "response", id: "e2", at: 1, text: text(name), tools: [] },
       ...(turns[name].done ? [{ kind: "done" as const, status: turns[name].status ?? "finished" }] : []),
     ],
-    boat: {
-      promptStatus: async (id: string, promptId: string) => {
-        const t = turns[id.slice(3)];
-        return { promptId, conversationId: "c", status: t.done ? (t.status ?? "finished") : "running", done: t.done };
-      },
+    promptStatus: async (worker: BoatInfo, promptId: string) => {
+      const t = turns[worker.name];
+      return { promptId, conversationId: "c", status: t.done ? (t.status ?? "finished") : "running", done: t.done };
     },
     lastResponse: async (name: string) => text(name),
     turnError: async () => undefined,
@@ -441,12 +439,10 @@ test("turn-end events across claude, codex, pi, and antigravity mark finished bo
             normalizeEvent({ id: "e1", type: "prompt", taskId: "p_busy", timestamp: 1, data: { prompt: "Keep going", status: "running" } }),
             normalizeEvent({ id: "e2", type: "response", timestamp: 2, data: { content: "Running tests..." } }),
           ],
-    boat: {
-      promptStatus: async (_id: string, promptId: string) =>
-        promptId === "p_done"
-          ? { promptId, conversationId: "c1", status: "finished", done: true }
-          : { promptId, conversationId: "c2", status: "running", done: false },
-    },
+    promptStatus: async (_name: string, promptId: string) =>
+      promptId === "p_done"
+        ? { promptId, conversationId: "c1", status: "finished", done: true }
+        : { promptId, conversationId: "c2", status: "running", done: false },
   } as unknown as Fleet;
   const glances = await glanceFleet(fleet);
   const finished = glances.find((x) => x.name === "p106-byok-code")!;
