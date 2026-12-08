@@ -109,6 +109,8 @@ export class RelayNativeClient {
       throw new RelayNativeError("relay_session_changed_reconcile_existing_launch");
     }
   }
+  /** Opaque initialized-connection identity, not a caller-selected agent name. */
+  currentAuthority(): string { this.checkAuthority(); return this.authority; }
   private async serial<T>(key: string, work: () => Promise<T>): Promise<T> {
     const previous = this.pending.get(key) ?? Promise.resolve();
     const current = previous.catch(() => {}).then(work);

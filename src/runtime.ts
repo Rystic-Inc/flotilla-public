@@ -3,9 +3,14 @@
 // completion from a launch receipt or successful message enqueue.
 import { BoatClient, BoatError, type AgentEvent, type ConversationInfo, type PromptRequest, type PromptRun } from "./boat.ts";
 
+export type RuntimeTellResult = { how: "steered" } | ({ how: "prompted" | "queued"; reset?: true } & PromptRun);
+
 export interface AgentRuntime {
   readonly kind: string;
   readonly supportsConversationReset: boolean;
+  tell?(worker: string, message: string, conversation?: string): Promise<RuntimeTellResult>;
+  taskResult?(worker: string, prompt: string): Promise<{ text: string; error?: string }>;
+  isTransientError?(error: unknown): boolean;
   prompt(worker: string, request: PromptRequest): Promise<PromptRun>;
   promptStatus(worker: string, prompt: string): Promise<PromptRun>;
   steer(worker: string, message: string, conversation?: string): Promise<unknown>;

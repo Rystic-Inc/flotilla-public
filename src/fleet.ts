@@ -13,7 +13,7 @@ import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
 import { normalizeRepo } from "./packs.ts";
 import { openAuditLog, quietly } from "./audit.ts";
 import { WorkStore, isItemId } from "./work.ts";
-import { BoatAgentRuntime, type AgentRuntime } from "./runtime.ts";
+import { BoatAgentRuntime, type AgentRuntime, type RuntimeTellResult } from "./runtime.ts";
 import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
 import {
   FLOTILLA_SIMS_LABEL,
@@ -1380,6 +1380,7 @@ export class Fleet {
       }
       throw e;
     }
+    let runtimeMayHaveStarted = false;
     try {
       const ready = await this.boat.waitReady(created.id);
       // Everything below finishes before the first task, so the agent starts on a boat that is ready.
@@ -1425,9 +1426,16 @@ export class Fleet {
       }
       const info = { ...toInfo({ ...ready, labels: labelsOf(meta) }), ...(warnings.length ? { warnings } : {}) };
       if (!opts.task) return info;
+      runtimeMayHaveStarted = true;
       const turn = await this.prompt(opts.name, opts.task, { fresh: true });
       return { ...info, conversationId: turn.conversationId, turn };
     } catch (e) {
+      if (runtimeMayHaveStarted) {
+        try { await this.runtime.release(created.id); }
+        catch {
+          throw new Error(`Agent startup could not finish and runtime cleanup is unconfirmed. Sandbox ${opts.name} was kept for recovery.`, { cause: e });
+        }
+      }
       await this.boat.delete(created.id).catch(() => {});
       if (kit?.keyId) await this.boat.revokeApiKey(kit.keyId).catch(() => {});
       await this.hooks.onStop?.(opts.name).catch(() => {});
@@ -1578,8 +1586,9 @@ export class Fleet {
   }
 
   /** Gets a message to the agent whatever it is doing: into a running turn, or as a new one. */
-  async tell(name: string, text: string, opts: { checked?: boolean } = {}): Promise<{ how: "steered" } | ({ how: "prompted" } & Turn)> {
+  async tell(name: string, text: string, opts: { checked?: boolean } = {}): Promise<RuntimeTellResult | ({ how: "prompted" } & Turn)> {
     const b = await this.find(name);
+    if (this.runtime.tell) return this.runtime.tell(b.id, text, b.conversationId);
     if (b.conversationId) {
       try {
         await this.runtime.steer(b.id, text, b.conversationId);
@@ -1608,15 +1617,15 @@ export class Fleet {
         b ??= await this.find(name);
         const run = await this.runtime.promptStatus(b.id, promptId);
         if (run.done) {
-          const text = await this.lastResponse(name, run.conversationId);
+          const { text, error } = await this.taskResult(name, promptId, run.conversationId);
           if (run.status === "finished") return { status: run.status, text };
-          return { status: run.status, text, error: await this.turnError(name, promptId, run.conversationId) };
+          return { status: run.status, text, error };
         }
         // The caller has something more pressing; the turn itself carries on.
-        if (signal?.aborted) return { status: "still running", text: await this.lastResponse(name, run.conversationId) };
-        if (Date.now() > deadline) return { status: "timeout", text: await this.lastResponse(name, run.conversationId) };
+        if (signal?.aborted) return { status: "still running", text: (await this.taskResult(name, promptId, run.conversationId)).text };
+        if (Date.now() > deadline) return { status: "timeout", text: (await this.taskResult(name, promptId, run.conversationId)).text };
       } catch (e) {
-        if (!isTransient(e) || Date.now() > deadline) throw e;
+        if ((!isTransient(e) && !this.runtime.isTransientError?.(e)) || Date.now() > deadline) throw e;
         if (signal?.aborted) return { status: "still running", text: "" };
       }
       await new Promise<void>((resolve) => {
@@ -1649,6 +1658,16 @@ export class Fleet {
       if (e.kind === "response" && e.text.trim()) return e.text;
     }
     return "";
+  }
+
+  /** Prefer a runtime's task-correlated result over the conversation's latest response. */
+  async taskResult(name: string, promptId: string, conversationId?: string): Promise<{ text: string; error?: string }> {
+    if (this.runtime.taskResult) return this.runtime.taskResult((await this.find(name)).id, promptId);
+    const events = await this.history(name, conversationId);
+    const response = events.findLast((e) => e.kind === "response" && e.text.trim());
+    const prompt = events.find((e) => e.kind === "prompt" && e.taskId === promptId && e.error);
+    return { text: response?.kind === "response" ? response.text : "",
+      ...(prompt?.kind === "prompt" && prompt.error ? { error: prompt.error.slice(0, 600) } : {}) };
   }
 
   /** Why a turn failed, as the harness reported it. */

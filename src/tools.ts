@@ -82,8 +82,9 @@ export async function waitAny(
     if (done.length) {
       const ended = await Promise.all(
         done.map(async ({ g, run }) => {
-          const text = clip(await fleet.lastResponse(g.name, run!.conversationId).catch(() => ""), 3000);
-          const error = run!.status === "finished" ? undefined : await fleet.turnError(g.name, g.promptId!, run!.conversationId).catch(() => undefined);
+          const result = await fleet.taskResult(g.name, g.promptId!, run!.conversationId);
+          const text = clip(result.text, 3000);
+          const error = run!.status === "finished" ? undefined : result.error;
           opts.acknowledge?.(g.name, g.promptId!);
           return { name: g.name, status: run!.status, text, ...(error ? { error } : {}) };
         }),
@@ -301,7 +302,8 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
       run: async (fleet, a, ctx) => {
         await fleet.guard(a.name, ctx?.coordinator);
         const r = await fleet.tell(a.name, a.text);
-        return r.how === "steered" ? { delivered: "into the running turn" } : { delivered: "as a new turn", prompt_id: r.promptId, ...(r.reset ? { note: RESET_NOTE } : {}) };
+        return r.how === "steered" ? { delivered: "into the running turn" }
+          : { delivered: r.how === "queued" ? "queued as native input" : "as a new turn", prompt_id: r.promptId, ...(r.reset ? { note: RESET_NOTE } : {}) };
       },
     },
     {

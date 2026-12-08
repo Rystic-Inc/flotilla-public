@@ -106,3 +106,26 @@ test("pollers can reuse a known worker without adding sandbox-list requests", as
   assert.equal(f.calls.length, 0);
   assert.deepEqual(f.agentCalls, [{ method: "status", worker: "bx-1", value: "task-1" }]);
 });
+
+test("Fleet wait returns the requested task result even after a later response exists", async () => {
+  const f = fixture();
+  f.history.push({ kind: "response", id: "later", at: 10, text: "a different task result", tools: [] });
+  f.runtime.taskResult = async (_worker, task) => ({ text: `${task} result` });
+  assert.deepEqual(await f.fleet.wait("worker", "task-1", 100), { status: "finished", text: "task-1 result" });
+});
+
+test("ending a wait preserves the requested task's partial result", async () => {
+  const f = fixture();
+  f.run.done = false; f.run.status = "running";
+  f.runtime.taskResult = async () => ({ text: "this task's partial result" });
+  const abort = new AbortController(); abort.abort();
+  assert.deepEqual(await f.fleet.wait("worker", "task-1", 100, abort.signal), { status: "still running", text: "this task's partial result" });
+});
+
+test("queued native input bypasses steering and keeps its enqueue semantics", async () => {
+  const f = fixture();
+  f.runtime.tell = async () => ({ how: "queued", ...f.run, status: "queued", done: false });
+  const told = await f.fleet.tell("worker", "follow-up");
+  assert.equal(told.how, "queued");
+  assert.equal(f.agentCalls.some((call) => call.method === "steer"), false);
+});

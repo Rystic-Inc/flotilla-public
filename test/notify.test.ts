@@ -325,6 +325,7 @@ function turnFleet(turns: Record<string, { done: boolean; status?: string; text?
       return { promptId, conversationId: "c", status: t.done ? (t.status ?? "finished") : "running", done: t.done };
     },
     lastResponse: async (name: string) => text(name),
+    taskResult: async (name: string) => ({ text: text(name) }),
     turnError: async () => undefined,
   } as unknown as Fleet;
 }

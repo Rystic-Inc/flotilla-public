@@ -390,7 +390,7 @@ export function relayTools(relay: Relay): FleetTool[] {
           await fleet.guard(a.to, ctx?.coordinator);
           const r = await fleet.tell(a.to, coordinatorDelivery(a.text, true));
           relay.recordSent?.(a.to, a.text);
-          return { sent_to: a.to, delivered: r.how === "steered" ? "into the running turn" : "as a new turn" };
+          return { sent_to: a.to, delivered: r.how === "steered" ? "into the running turn" : r.how === "queued" ? "queued as native input" : "as a new turn" };
         }
         if (relay.cast && relay.state) {
           await relay.cast.send(relay.state.coordinatorToken, a.to, a.text);

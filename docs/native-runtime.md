@@ -68,9 +68,12 @@ Relay authentication credential.
   are refused rather than silently dropped. Only Claude and Codex are in this
   initial integration scope.
 
-The native client intentionally does not implement `AgentRuntime` yet. A
-server-side spawn id or message id must not be relabeled as a task id to make
-the existing UI appear to work.
+The lifecycle client does not itself implement `AgentRuntime`. The separate
+`RelayAgentRuntime` in `src/relay/execution.ts` implements that interface against
+the proposed `NativeExecutionPort`, tested with fakes. It keeps its own durable
+task ids and requires provider input/turn correlation; a spawn id or message id
+is never relabeled as a provider turn. There is no production port producer yet.
+See [execution and bootstrap proposal](native-execution-contract.md).
 
 ## Remaining integration work
 
@@ -80,8 +83,11 @@ the existing UI appear to work.
    fresh-VM native-core setup is not available through this client.
 2. Verified per-worker model/effort configuration; the native spawn contract
    currently has no per-invocation fields for those selectors.
-3. Task-correlated transcript, completion and interrupt integration, plus a
-   persisted binding between the Boat sandbox and the native worker identity.
+3. A supported authenticated producer for the task-correlated execution port.
+   The offline adapter now persists sandbox/spawn/session/task bindings,
+   observation cursors, input ids and exact-turn interrupt intents. It refuses
+   uncorrelated completion and keeps queued-input semantics distinct from
+   steering. This remains unavailable as a production runtime setting.
 4. Linux validation using Boat's provider proxy, including placeholder rotation
    after stop/resume and daemon recovery. Only then expose runtime selection.
 
