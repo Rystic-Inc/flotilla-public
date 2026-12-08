@@ -78,6 +78,10 @@ Cloud
   flotilla cloud status [--json]                        home boat status, service health, and persistence
   flotilla cloud open [--tree] [--forward] [--port <n>] [--no-open]   open the authenticated cloud page (--tree: the work tree)
   flotilla cloud down [--snapshot <name>] [--delete]    stop the home boat (keeps Boat disk snapshot) or --delete
+  flotilla cloud move <from> <to> [--dry-run] [--json]  move the coordinators and work items of one home boat to another
+      Home boats are named as cloud up named them. Stops flotilla on both (in-flight coordinator turns end), adds <from>'s
+      coordinators, work items, conversations and usage ledger to <to> under ids free there, labels their boats as <to>'s,
+      moves <from>'s copy aside and leaves its flotilla stopped, then starts flotilla on <to>. --dry-run only reports.
   flotilla cloud use <remote|local>                     choose whether CLI commands target cloud by default
       Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, sims, options, usage, tree.
       With a home boat configured, up, ui and launch start nothing on this machine unless --local is passed;
@@ -190,6 +194,7 @@ async function main(argv: string[]): Promise<void> {
       remote: { type: "boolean" },
       local: { type: "boolean" },
       delete: { type: "boolean" },
+      "dry-run": { type: "boolean" },
       snapshot: { type: "string" },
       forward: { type: "boolean" },
       tree: { type: "boolean" },

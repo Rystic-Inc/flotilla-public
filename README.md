@@ -74,6 +74,15 @@ As tools for an agent you already use (this is what the page's coordinator calls
 
 Keep the coordinator, web page, mailbox bridge, usage ledger, and Slack check-ins running even when your laptop is asleep: `flotilla cloud up` launches (or resumes) a long-lived Boat "home" sandbox under a systemd supervisor, protected by a scoped Boat key, Boat's AI proxy, and a random auth token kept in your local secret store. Run `flotilla cloud open` for your browser URL (or `--forward` for an SSH tunnel), `flotilla cloud status` to check health, and `flotilla cloud down` to stop it while preserving state on its Boat disk snapshot (`--delete` removes it permanently). Pass `--remote` on CLI commands (`flotilla --remote ls`, `launch`, `tell`, `prompt`) or run `flotilla cloud use remote` to target the cloud instance by default. While a home boat is configured, `flotilla up`, `flotilla ui` and `flotilla launch` refuse to start a second page, coordinator or boat on your machine and say how to reach the home boat instead (`flotilla up --remote` opens its page); pass `--local` to start locally anyway.
 
+To move to another home box, run `flotilla cloud move <from> <to>`, naming each box as `flotilla cloud up` named it (or by its sandbox id). Add `--dry-run` first to see the plan without changing anything. Both boxes must be running. The move:
+
+1. stops flotilla on `<from>` and keeps it from starting at boot, then stops it on `<to>` while the state goes in. In-flight coordinator turns end, as on any restart.
+2. sends `<from>`'s coordinators, work items, coordinator conversations and usage ledger straight to `<to>` (the ledger is kept there as `usage-<from>.json`). A coordinator or work item whose id `<to>` already uses gets a new id, and one whose name `<to>` already uses becomes "<name> 2". One that `<to>` already holds (the same id, created at the same time, for example after a move by hand) is left as `<to>` has it.
+3. labels the moved coordinators' and items' boats with `<to>`'s install id (`flotilla.home`), keeping every other label, so `<to>` lists them and `<from>` no longer does. A boat that launches boats gets `<to>`'s id in its own config too.
+4. moves `<from>`'s copy aside to `~/.config/flotilla/moved/` on that box, so the coordinators run in one place only, and starts flotilla on `<to>`.
+
+The command refuses when either box is unknown or both are the same box. If anything fails before `<to>` has taken the state in, `<to>` is left as it was and both services go back to how they were. The report lists what moved, and the boats of `<from>` that work for nothing that moved, which stay with `<from>`.
+
 ## Accounts and models
 
 An **account** is one key or one subscription. A boat is created with none of
@@ -301,6 +310,8 @@ claim them: the boat works for a coordinator this install keeps, it is that
 coordinator's cloud boat, its sandbox id is a launch in this install's audit log,
 or it was launched by such a boat. No other boat is labelled, and an unlabelled
 boat no install claims is listed nowhere. It runs until its TTL ends.
+`flotilla cloud move <from> <to>` hands one home box's coordinators, work items
+and their boats to another (see "Run it in the cloud").
 
 Every boat and coordinator also records who started it: the config's `person`
 (for example your email), or `git config user.email` when that is unset. A boat
