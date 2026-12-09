@@ -419,7 +419,7 @@ function scriptedFleet(
   errors: Record<string, string> = {},
   now?: () => number,
   recent: AgentEvent[] = [],
-  more: { promptFails?: Error[]; running?: boolean } = {},
+  more: { promptFails?: Error[]; running?: boolean; ended?: { status: string; error?: string } } = {},
 ) {
   const sent = { prompts: [] as string[], checked: [] as boolean[], steers: [] as string[], interrupts: 0, pauses: [] as number[] };
   const fleet = {
@@ -443,13 +443,58 @@ function scriptedFleet(
       return errors[promptId];
     },
     async turnState() {
-      return { running: Boolean(more.running), stuck: false, events: recent };
+      return { running: Boolean(more.running), stuck: false, events: recent, ...(more.ended ? { ended: more.ended } : {}) };
     },
   };
   const coordinator = new CloudCoordinator(fleet as unknown as Fleet, "ab12", { boat: "coord-ab12", harness: "claude" }, undefined, now, async (ms) => void sent.pauses.push(ms));
   coordinator.restore({ conversationId: "c1" });
   return { coordinator, sent };
 }
+
+test("a cloud coordinator follows a turn that ran on while the page's server restarted, to its end, with no new prompt", async () => {
+  const recent: AgentEvent[] = [
+    { kind: "prompt", id: "e1", at: 1, taskId: "p7", conversationId: "c1", text: "launch the docs boat" },
+    { kind: "response", id: "r1", at: 1, text: "Launching.", tools: [{ name: "mcp__flotilla__fleet_launch", input: { name: "docs" } }] },
+  ];
+  const replay = async function* (): AsyncGenerator<AgentEvent> {
+    yield { kind: "response", id: "r1", at: 1, text: "Launching.", tools: [{ name: "mcp__flotilla__fleet_launch", input: { name: "docs" } }] };
+    yield { kind: "response", id: "r2", at: 2, text: "Docs boat is up.", tools: [] };
+    yield { kind: "done", status: "finished" };
+  };
+  const followed: string[] = [];
+  const { coordinator, sent } = scriptedFleet([replay], {}, undefined, recent, { running: true });
+  const events: CoordinatorEvent[] = [];
+  const fleet = (coordinator as unknown as { fleet: { events: (b: string, o: { promptId?: string }) => AsyncGenerator<AgentEvent> } }).fleet;
+  const inner = fleet.events.bind(fleet);
+  fleet.events = (b, o) => (followed.push(o.promptId!), inner(b, { promptId: "p1" }));
+  for await (const e of coordinator.follow()) events.push(e);
+  assert.deepEqual(followed, ["p7"], "the running turn's own prompt is watched");
+  assert.deepEqual(sent.prompts, []);
+  assert.deepEqual(events.map((e) => (e.kind === "text" ? `text:${e.text}` : e.kind === "tool" ? `tool:${e.name}` : e.kind)), ["text:Launching.", "tool:fleet_launch", "text:Docs boat is up.", "done"]);
+});
+
+test("a cloud coordinator's turn that ended while the page's server was down is shown as it ended", async () => {
+  const recent: AgentEvent[] = [
+    { kind: "prompt", id: "e1", at: 1, taskId: "p7", text: "launch the docs boat" },
+    { kind: "response", id: "r1", at: 1, text: "Launching.", tools: [{ name: "mcp__flotilla__fleet_launch", input: { name: "docs" } }] },
+    { kind: "response", id: "r2", at: 2, text: "Docs boat is up.", tools: [] },
+  ];
+  const ended = scriptedFleet([fineTurn], {}, undefined, recent, { ended: { status: "finished" } });
+  const events: CoordinatorEvent[] = [];
+  for await (const e of ended.coordinator.follow()) events.push(e);
+  assert.deepEqual(events, [{ kind: "tool", name: "fleet_launch", input: { name: "docs" } }, { kind: "text", text: "Docs boat is up." }, { kind: "done" }]);
+  assert.deepEqual(ended.sent.prompts, []);
+
+  const failed = scriptedFleet([fineTurn], {}, undefined, recent.slice(0, 2), { ended: { status: "failed", error: "Operation aborted" } });
+  const said: CoordinatorEvent[] = [];
+  for await (const e of failed.coordinator.follow()) said.push(e);
+  assert.deepEqual(said.map((e) => e.kind), ["tool", "text", "error", "done"]);
+
+  const none = scriptedFleet([fineTurn]);
+  const nothing: CoordinatorEvent[] = [];
+  for await (const e of none.coordinator.follow()) nothing.push(e);
+  assert.deepEqual(nothing, [{ kind: "note", text: "The coordinator's boat shows no turn to follow." }, { kind: "done" }]);
+});
 
 const droppedTurn = async function* (): AsyncGenerator<AgentEvent> {
   yield { kind: "done", status: "failed" };

@@ -92,6 +92,11 @@ Cloud
       Home boats are named as cloud up named them. Stops flotilla on both (in-flight coordinator turns end), adds <from>'s
       coordinators, work items, conversations and usage ledger to <to> under ids free there, labels their boats as <to>'s,
       moves <from>'s copy aside and leaves its flotilla stopped, then starts flotilla on <to>. --dry-run only reports.
+  flotilla cloud update [name] [--ref <branch|tag|commit>] [--source <git url>] [--dry-run] [--force] [--json]
+      Put the merged flotilla on a home boat and restart its service on it. It is installed beside the running copy
+      first (from --source, else boat.source, else this checkout's origin; at --ref, else the default branch), so a
+      failed install changes nothing; a page that does not come back on the new commit is put back on the old one.
+      Coordinator turns the restart cuts short carry on once the page is back.
   flotilla cloud use <remote|local|name>                choose whether CLI commands target cloud by default, or which home boat
       this machine points at (one \`cloud up <name>\` brought up; each home boat's tokens are kept under its own name).
       Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, sims, options, usage, tree, work.
@@ -213,6 +218,7 @@ async function main(argv: string[]): Promise<void> {
       tree: { type: "boolean" },
       default: { type: "boolean" },
       source: { type: "string" },
+      ref: { type: "string" },
       "public-url": { type: "string" },
       "auth-token-file": { type: "string" },
     },
@@ -414,6 +420,18 @@ async function main(argv: string[]): Promise<void> {
       relay?.startBridge((line) => process.stderr.write(line + "\n"));
       if (open) openBrowser(ui.url);
       process.stderr.write("Leave this running; Ctrl-C stops the page. Boats keep going until they are stopped or expire.\n");
+      // Stopped (Ctrl-C, or the service restarting for an update): each coordinator's chat is kept as it stands, so a
+      // turn running now is carried on when the page starts again. A second signal stops it at once.
+      let stopping = false;
+      const stop = (signal: NodeJS.Signals) => {
+        if (stopping) process.exit(1);
+        stopping = true;
+        process.stderr.write(`flotilla ui: ${signal}; keeping each coordinator's chat and stopping\n`);
+        relay?.stop();
+        void Promise.race([ui.close(), new Promise((r) => setTimeout(r, 5000).unref())]).finally(() => process.exit(0));
+      };
+      process.on("SIGTERM", stop);
+      process.on("SIGINT", stop);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EADDRINUSE") throw e;
       // Most likely this same page, started earlier.

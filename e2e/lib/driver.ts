@@ -188,6 +188,18 @@ export function judgeUnpushed(r: { code: number; out: string; commit: string }, 
   return { ok: true, detail: `refused with exit ${r.code}: ${said}` };
 }
 
+/** Sets a commit status on a pull request's head, as a CI system would: a failing one is what flotilla must tell its coordinator. */
+export async function ghStatus(token: string, repo: string, sha: string, state: "failure" | "success", context: string, description: string): Promise<{ ok: boolean; out: string }> {
+  const r = await gh(token, "POST", `/repos/${repo}/statuses/${sha}`, { state, context, description: description.slice(0, 140) });
+  return { ok: r.status < 300, out: r.status < 300 ? `${context}: ${state} on ${sha.slice(0, 12)}` : scrub(`${r.status} ${JSON.stringify(r.json).slice(0, 200)}`) };
+}
+
+/** Leaves a review (a comment, which a pull request's own author may leave too) on a pull request, as a person would. */
+export async function ghReview(token: string, repo: string, n: number, body: string): Promise<{ ok: boolean; out: string }> {
+  const r = await gh(token, "POST", `/repos/${repo}/pulls/${n}/reviews`, { event: "COMMENT", body });
+  return { ok: r.status < 300, out: r.status < 300 ? `review ${r.json?.id ?? ""} left on #${n}` : scrub(`${r.status} ${JSON.stringify(r.json).slice(0, 200)}`) };
+}
+
 // ---------- flotilla's config and server ----------
 
 export interface ConfigOpts {

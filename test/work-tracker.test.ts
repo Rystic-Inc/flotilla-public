@@ -6,7 +6,7 @@ import { test } from "node:test";
 import type { Glance } from "../src/checkin.ts";
 import type { BoatInfo, Fleet } from "../src/fleet.ts";
 import { WorkStore, type PullRequest } from "../src/work.ts";
-import { DEFAULT_MAX_LIFETIME_SECONDS, KEEP_ALIVE_BY_MS, WorkTracker, boatBranches, keepAlivePlan, readBoatGit, checksOf, deriveState, mergesItself, githubReader, parseBoatBranches, parsePrUrl, repoOfRemote } from "../src/work-tracker.ts";
+import { DEFAULT_MAX_LIFETIME_SECONDS, KEEP_ALIVE_BY_MS, WorkTracker, boatBranches, keepAlivePlan, readBoatGit, checksOf, deriveState, failingChecks, mergesItself, githubReader, newestReview, parseBoatBranches, parsePrUrl, repoOfRemote, type PrNews } from "../src/work-tracker.ts";
 
 const boat = (name: string, item?: string, extra: Partial<BoatInfo> = {}): BoatInfo => ({ id: `bx_${name}`, name, state: "ready", harness: "claude", accounts: [], ...(item ? { item } : {}), ...extra });
 const glance = (name: string, g: Partial<Glance>): Glance => ({ name, events: 3, working: false, failed: false, ...g });
@@ -97,7 +97,7 @@ const flush = () => new Promise((r) => setTimeout(r, 10));
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
 
 /** A fleet of boats in memory, whose boats answer the branch listing, and a GitHub of pull requests. */
-function world(opts: { onPrFinished?: (item: import("../src/work.ts").WorkItem, pr: PullRequest) => void } = {}) {
+function world(opts: { onPrFinished?: (item: import("../src/work.ts").WorkItem, pr: PullRequest) => void; onPrNews?: (item: import("../src/work.ts").WorkItem, news: PrNews) => void } = {}) {
   const boats: BoatInfo[] = [];
   const glances = new Map<string, Partial<Glance>>();
   const branches = new Map<string, string>();
@@ -563,7 +563,7 @@ test("a pull request merged or closed is told once, by item and number: found on
   assert.deepEqual(again, []);
 });
 
-test("the page sends an item's coordinator a check-in when its pull request merges, and not another coordinator", async () => {
+test("the page wakes an item's coordinator when its pull request merges, with a turn that may staff the next items, and not another coordinator", async () => {
   const { serveUi } = await import("../src/ui/server.ts");
   const { defaultConfig } = await import("../src/config.ts");
   const w = world();
@@ -598,9 +598,10 @@ test("the page sends an item's coordinator a check-in when its pull request merg
     w.pulls.set(47, pr(47, "merged", { createdAt: ago(-1000) }));
     for (let i = 0; i < 200 && !prompts.some((p) => p.includes("#47")); i++) await new Promise((r) => setTimeout(r, 20));
     const news = prompts.filter((p) => p.includes("#47"));
-    assert.equal(news.length, 1, "one check-in, to B only");
-    assert.match(news[0], new RegExp(`^\\[check-in\\] News from your work items\\. This is the page, not the person\\.\\n- Words shipped \\(${item.id}\\): pull request #47 merged \\(https://github\\.com/o/r/pull/47\\)`));
-    assert.match(news[0], /If your goal "Words shipped" is now met, call goal_set with met: true\. Do not launch or stop boats\./);
+    assert.equal(news.length, 1, "one wake, to B only");
+    assert.match(news[0], new RegExp(`^\\[pull request\\] News of your work items' pull requests\\. This is the page, not the person\\.\\n- Words shipped \\(${item.id}\\): pull request #47 merged \\(https://github\\.com/o/r/pull/47\\)`));
+    assert.match(news[0], /launch the boats for the items of your plan it lets start\. If your goal "Words shipped" is now met, call goal_set with met: true\./);
+    assert.doesNotMatch(news[0], /Do not launch/, "a merge is the moment to staff what it unblocks");
   } finally {
     await ui.close();
   }
@@ -695,4 +696,96 @@ test("the page keeps a boat on while its item is in progress, says so once, and 
   await tracker.sync();
   assert.equal(w.work.get(other.id)?.state, "you");
   assert.ok(!extended.some((e) => e.id === "bx_idle"));
+});
+
+test("a failing check and a new review on an item's open pull request wake its coordinator once each; failing checks wait while a boat of the item works", async () => {
+  const told: string[] = [];
+  const say = (n: PrNews) =>
+    `${n.what} #${n.pr.number}${n.what === "failing" ? ` ${n.checks.join("+")}` : n.what === "review" ? ` ${n.review.by} ${n.review.state}` : ""} [${(n.boats ?? []).map((b) => `${b.name}${b.working ? "*" : ""}`).join(",")}]`;
+  const w = world({ onPrNews: (_i, n) => told.push(say(n)) });
+  const [item] = w.work.add([{ title: "Slugify", coordinator: "c1" }], "c1");
+  w.boats.push(boat("fx", item.id));
+  w.glances.set("fx", { working: true, promptId: "p1" });
+  w.pulls.set(9, pr(9, "open", { branch: "slug", head: "h1", checks: "pending", createdAt: ago(-1000) }));
+  w.work.update(item.id, { prs: [w.pulls.get(9)!], pr: w.pulls.get(9)! });
+  await w.tracker.sync();
+  assert.deepEqual(told, [], "an open pull request with checks running is no news");
+
+  // The check fails while the boat is still mid-turn: it may be fixing it, so nothing is told yet.
+  w.pulls.set(9, { ...w.pulls.get(9)!, checks: "failing", failing: ["test (22)"] });
+  await w.tracker.sync();
+  assert.deepEqual(told, []);
+  // The boat's turn ends with the check still failing: now the coordinator hears of it, once.
+  w.glances.set("fx", { working: false, status: "done", promptId: "p1" });
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.deepEqual(told, ["failing #9 test (22) [fx]"]);
+
+  // A new commit that fails again is news again; a pass, then the same commit failing again on a re-run, is too.
+  w.pulls.set(9, { ...w.pulls.get(9)!, head: "h2", failing: ["lint"] });
+  await w.tracker.sync();
+  w.pulls.set(9, { ...w.pulls.get(9)!, checks: "green", failing: undefined });
+  await w.tracker.sync();
+  w.pulls.set(9, { ...w.pulls.get(9)!, checks: "failing", failing: ["lint"] });
+  await w.tracker.sync();
+  assert.deepEqual(told.slice(1), ["failing #9 lint [fx]", "failing #9 lint [fx]"]);
+
+  // A review is told once, with the item's boat idle on it; a newer one is told again.
+  told.length = 0;
+  w.pulls.set(9, { ...w.pulls.get(9)!, review: { id: 101, by: "alice", state: "changes_requested", url: "https://github.com/o/r/pull/9#pullrequestreview-101" } });
+  await w.tracker.sync();
+  await w.tracker.sync();
+  w.pulls.set(9, { ...w.pulls.get(9)!, review: { id: 102, by: "chatgpt-codex-connector[bot]", state: "commented" } });
+  await w.tracker.sync();
+  assert.deepEqual(told, ["review #9 alice changes_requested [fx]", "review #9 chatgpt-codex-connector[bot] commented [fx]"]);
+
+  // The page restarts: a check already failing on the same commit, and a review already seen, are not told again.
+  const again: string[] = [];
+  const fresh = new WorkTracker(w.fleet as unknown as Fleet, { github: { pull: async (_r, n) => w.pulls.get(n), pullForBranch: async () => undefined }, glance: async (bs) => bs.map((x) => glance(x.name, {})), onPrNews: (_i, n) => again.push(say(n)) });
+  await fresh.sync();
+  assert.deepEqual(again, []);
+  // But one that failed while it was down is.
+  w.pulls.set(9, { ...w.pulls.get(9)!, head: "h3", failing: ["e2e"] });
+  await fresh.sync();
+  assert.deepEqual(again, ["failing #9 e2e [fx]"]);
+});
+
+test("the GitHub reader names an open pull request's failing checks, its author and its newest review, passing over the author's replies", async () => {
+  assert.deepEqual(
+    failingChecks({ check_runs: [{ status: "completed", conclusion: "failure", name: "test (22)" }, { status: "completed", conclusion: "success", name: "lint" }] }, { state: "failure", statuses: [{ context: "ci/e2e", state: "error" }, { context: "x\ny", state: "success" }] }),
+    ["test (22)", "ci/e2e"],
+  );
+  const replies = new Map<number, { in_reply_to_id?: number | null }[]>([[3, [{ in_reply_to_id: 7 }]], [4, [{ in_reply_to_id: null }]]]);
+  const comments = async (id: number) => replies.get(id);
+  const alice = { id: 1, user: { login: "alice" }, state: "CHANGES_REQUESTED", body: "rename it", submitted_at: "2026-12-08T10:00:00Z", html_url: "https://github.com/o/r/pull/3#pullrequestreview-1" };
+  const reply = { id: 3, user: { login: "zk" }, state: "COMMENTED", body: "" };
+  assert.deepEqual(await newestReview([alice, reply], "zk", comments), { id: 1, by: "alice", state: "changes_requested", at: "2026-12-08T10:00:00Z", url: alice.html_url }, "a reply to a review comment is not a review");
+  assert.equal((await newestReview([alice, reply, { id: 4, user: { login: "zk" }, state: "COMMENTED", body: "" }], "zk", comments))?.id, 4, "the person's own line comment on a boat's pull request is");
+  assert.equal((await newestReview([alice, { id: 5, user: { login: "zk" }, state: "COMMENTED", body: "please also add docs" }], "zk", comments))?.id, 5);
+  assert.equal(await newestReview([{ id: 6, user: { login: "bob" }, state: "PENDING" }, { id: 8, user: { login: "bob" }, state: "DISMISSED" }], "zk", comments), undefined);
+
+  const fetchImpl = (async (url: string) => {
+    const u = new URL(String(url));
+    const json = (d: unknown) => new Response(JSON.stringify(d), { status: 200 });
+    if (u.pathname === "/repos/o/r/pulls/3") return json({ html_url: "https://github.com/o/r/pull/3", number: 3, state: "open", merged_at: null, closed_at: null, head: { ref: "feat", sha: "abc" }, user: { login: "zk" } });
+    if (u.pathname === "/repos/o/r/commits/abc/check-runs") return json({ check_runs: [{ status: "completed", conclusion: "failure", name: "test" }] });
+    if (u.pathname === "/repos/o/r/commits/abc/status") return json({ state: "pending", statuses: [] });
+    if (u.pathname === "/repos/o/r/pulls/3/reviews") return json([alice, reply]);
+    if (u.pathname === "/repos/o/r/pulls/3/reviews/3/comments") return json([{ in_reply_to_id: 7 }]);
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  const got = await githubReader(async () => "t", fetchImpl).pull("o/r", 3);
+  assert.deepEqual({ ...got, checkedAt: 0 }, {
+    url: "https://github.com/o/r/pull/3",
+    repo: "o/r",
+    number: 3,
+    state: "open",
+    branch: "feat",
+    head: "abc",
+    author: "zk",
+    checks: "failing",
+    failing: ["test"],
+    review: { id: 1, by: "alice", state: "changes_requested", at: "2026-12-08T10:00:00Z", url: alice.html_url },
+    checkedAt: 0,
+  });
 });

@@ -111,6 +111,14 @@ With the state goes what the moved coordinators' boats need from `<from>`'s conf
 
 The command refuses when either box is unknown or both are the same box. If anything fails before `<to>` has taken the state in, `<to>` is left as it was and both services go back to how they were. If it is not known whether `<to>` took the state in (the connection broke at that moment), flotilla stays stopped on both boxes and the command says so: run the same move again. Running it again is safe at any point, because `<to>` keeps a record of what it took in (`~/.config/flotilla/moved-in.json`) and adds nothing twice; a second run also relabels boats Boat refused the first time and finishes moving `<from>`'s copy aside. The report lists what moved, and the boats of `<from>` that work for nothing that moved, which stay with `<from>`.
 
+To put merged flotilla code on a home box, run `flotilla cloud update [name]` (the configured box when no name is given). Add `--dry-run` first to see which commit it runs and which it would get. The box must be running. The update:
+
+1. clones flotilla's git address (`--source`, else `boat.source` in the config, else this checkout's `origin`) at `--ref` (a branch, tag or commit; the default branch when unset) into `~/.flotilla/next` on the box. It installs the dependencies there and checks that the CLI runs. The running copy is not touched, so a failure here leaves the box as it was. When the box already runs that commit, nothing more happens (`--force` installs it again).
+2. moves the running copy to `~/.flotilla/previous`, puts the new one in its place (`~/.flotilla/src`, where `flotilla` on the box points), and restarts the service.
+3. waits up to two minutes for the page on the box to answer on the new commit (`GET /api/version`). If it does not, the previous copy goes back, the service restarts on it, and the command fails saying so. The new copy is kept in `~/.flotilla/failed` to look at.
+
+No turn is lost. On the way down, the page keeps every chat as it stands. When it is back, a coordinator whose turn the restart cut short carries on by itself (see [Coordinators](#coordinators)). The report names the coordinators that were working at the restart.
+
 ## Accounts and models
 
 An **account** is one key or one subscription. A boat is created with none of
@@ -451,6 +459,16 @@ machine) or a **Cloud coordinator** (runs in its own Boat sandbox); it takes its
 name from your first message to it (double-click its tab to rename it), and
 **×** closes it.
 
+A restart of the page (`flotilla cloud update`, a crash, a stop and start) does
+not lose a turn that was running. On the way down, the page keeps each chat as it
+stands. When it is back, the coordinator carries on by itself, and the chat says
+so. A local coordinator resumes its saved conversation with a `[resume]` message.
+That turn is of the same kind as the one that was cut: a check-in carried on still
+does not launch. If the conversation could not be carried over, the message is
+given again. A cloud coordinator's turn ran on in its sandbox, so the page follows
+it to its end and shows only what the chat had not shown. A turn cut short by two
+restarts in a row is left for you.
+
 ### Cloud coordinators
 
 Click **+ New ▾ → Cloud coordinator** to run an individual coordinator inside a
@@ -645,9 +663,17 @@ seconds from what Boat and GitHub show. GitHub is read with `GH_TOKEN`,
 several and leave the earlier ones; a pull request counts only when its head
 commit was made in the boat, so a branch name another boat or run also used
 does not cross over), are read from the boat before `flotilla stop` deletes it, when a turn ends, and every five
-minutes, and they stay on the item after the boat is gone. When an item's pull request is merged or closed, the page tells the
-item's coordinator in a `[check-in]` naming the item and the pull request, so
-a coordinator whose turn has ended hears it and can record what it finishes.
+minutes, and they stay on the item after the boat is gone.
+
+The page wakes an item's coordinator, with no one asking, when something happens on one of the item's pull requests:
+
+- it merged, or was closed without merging;
+- its checks fail. This is told once per head commit, and it waits while a boat of the item has a turn running, since that boat may be fixing them;
+- it has a new review. A reply its author made to a review comment does not count.
+
+The news arrives as a `[pull request]` message naming the item, the pull request and the boats on it. It goes into the turn the coordinator is running, or starts a turn of its own when the coordinator is free. Unlike a check-in, that turn may launch boats: a merge is the moment to start what it unblocks, and a failing check or review on an item whose boat is gone needs a new one. News that has not reached the coordinator when the page stops is kept and delivered after the restart.
+
+A boat launched on an item that has an open pull request is put on that pull request. Its rules and its first prompt tell it to check out the pull request's branch, read its comments and checks, push to the same branch, answer the review comments it dealt with, and open no other pull request. `pull_request` in `fleet_launch` names one (by URL or number). A pull request named by URL that the item does not have yet joins the item. `pull_request: "new"` starts the item over on a new branch. A merged or closed pull request is refused. `fleet_launch_many` launches up to 8 boats in one call, side by side. Each entry takes what `fleet_launch` takes, and one that fails does not stop the rest.
 
 A coordinator changes only its own items (`work_update`). You can change any
 item: on the page through `/api/work`, or from a terminal. A state you set

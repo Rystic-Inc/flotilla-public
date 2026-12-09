@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -347,6 +347,48 @@ test("each coordinator runs on its own account, and a new one starts on the last
     assert.equal(c.account, "plan");
     assert.equal(a.account, "anthropic");
   } finally {
+    await p.ui.close();
+  }
+});
+
+test("a restart of the page carries on the turn it cut short, and news of pull requests that had not reached the coordinator still does", async () => {
+  const p = await page();
+  let again: Awaited<ReturnType<typeof serveUi>> | undefined;
+  try {
+    const [first] = await p.list();
+    await p.post(`/api/coordinators/${first.id}/ask`, { text: "ship the docs site" });
+    await settle();
+    assert.deepEqual(p.q.prompts, ["ship the docs site"]);
+    await p.ui.close();
+    const file = join(p.dir, `${first.id}.json`);
+    const kept = JSON.parse(readFileSync(file, "utf8"));
+    assert.deepEqual(kept.log.filter((e: any) => e.kind === "busy").map((e: any) => [e.busy, e.turn]), [[true, "user"]], "the chat is kept with its turn still open");
+    // News that had not reached it yet is kept with its chat.
+    writeFileSync(file, JSON.stringify({ ...kept, pending: ["- Docs (wd0c5aa): pull request #9 has failing checks: test (https://github.com/o/r/pull/9); no boat is on it"] }));
+
+    const q = holdingQuery();
+    again = await serveUi(p.fleet, { port: 0, saveConfig: () => {}, coordinators: p.dir, runCoordinator: q.run, trackWork: { github: { pull: async () => undefined, pullForBranch: async () => undefined } }, workSyncMs: 20 });
+    await settle();
+    assert.equal(q.prompts.length, 1);
+    assert.match(q.prompts[0], /^\[resume\] The page's server restarted while you were working/);
+    assert.match(q.prompts[0], /This conversation has everything up to the cut\./);
+    // The news waits for the carried-on turn, which takes it as it arrives.
+    for (let i = 0; i < 50 && !q.steered.length; i++) await settle();
+    assert.match(q.steered[0] ?? "", /^\[pull request\] News of your work items' pull requests[\s\S]*#9 has failing checks: test/);
+    q.release();
+    await settle();
+    const after = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(after.pending, undefined, "delivered news is not kept");
+    const busy = after.log.filter((e: any) => e.kind === "busy" && e.busy).map((e: any) => [e.turn, e.resumed]);
+    assert.deepEqual(busy, [["user", undefined], ["user", 1]]);
+    const version = (await (await fetch(`${again.url}/api/version`)).json()) as any;
+    assert.ok(Date.parse(version.startedAt) > 0);
+    // The commit it runs, which `flotilla cloud update` reads to know the new code is up.
+    if (version.commit !== undefined) assert.match(version.commit, /^[0-9a-f]{40}$/);
+    assert.deepEqual(version.busy, []);
+  } finally {
+    p.q.release();
+    await again?.close();
     await p.ui.close();
   }
 });

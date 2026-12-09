@@ -356,6 +356,8 @@ test("normal merges one PR per part, closes a second PR for a part, and fails wh
       states.set(n, "closed");
       return true;
     },
+    setStatus: async () => true,
+    review: async () => true,
     kill: async () => true,
     restartServer: async () => {},
     cli: async () => ({ code: 0, stdout: "", stderr: "" }),
@@ -397,6 +399,8 @@ test("mac-cli finds the part's item through the Mac's CLI, sets it, reads it bac
     ask: async () => {},
     merge: async () => true,
     close: async () => true,
+    setStatus: async () => true,
+    review: async () => true,
     kill: async () => true,
     restartServer: async () => {},
     cli: async (args: string[]) => {
@@ -519,6 +523,8 @@ test("the delegation run is strict: it may launch, and it records its three chec
     restartServer: async () => {},
     cli: async () => ({ code: 1, stdout: "", stderr: "not used" }),
     stopFromCli: async () => false,
+    setStatus: async () => true,
+    review: async () => true,
     note: () => {},
     sleep: async () => {},
     check: (name, res) => (named.push(name), assert.ok(res.ok, `${name}: ${res.detail}`)),
@@ -603,6 +609,8 @@ test("the ready run asks for a boat with no accounts, checks it from outside, an
     ask: async (t: string) => void asked.push(t),
     merge: async (n: number) => (done.push(`merge ${n}`), states.set(n, "merged"), true),
     close: async () => true,
+    setStatus: async () => true,
+    review: async () => true,
     kill: async () => true,
     restartServer: async () => {},
     cli: async () => ({ code: 1, stdout: "", stderr: "not in this run" }),
@@ -623,4 +631,108 @@ test("the ready run asks for a boat with no accounts, checks it from outside, an
   states.clear();
   await assert.rejects(RUNS.ready.script(ctx("linear: something else\nallowed: 200\nblocked: 200\n")), /PR #9: linear: .*did not read Linear.*allow-list was not in force/);
   await assert.rejects(RUNS.ready.script(ctx("", { ...sb.labels, "flotilla.by": "" })), /shows no person/);
+});
+
+/**
+ * GitHub and Boat as the wake run sees them, with a coordinator that answers what happens on GitHub by
+ * launching a boat, unless `deaf` names an event it sleeps through. Time moves 10 s each look.
+ */
+function wakeWorld(deaf?: "merge" | "failure" | "review" | "second-pr") {
+  let now = T0;
+  let n = 0;
+  const prs: TruthPr[] = [];
+  const boxes: TruthSandbox[] = [];
+  const done: string[] = [];
+  const notes: string[] = [];
+  const later: { at: number; run: () => void }[] = [];
+  const launch = (then: () => void) => {
+    const b = { ...box(`w${++n}`, "busy"), createdAt: new Date(now + 5_000).toISOString() };
+    boxes.push(b);
+    later.push({ at: now + 60_000, run: () => (then(), (b.agent = "idle")) });
+  };
+  const open = (number: number, file: string) => prs.push(pr(number, "open", { files: [file], sha: `${number}-0` }));
+  const push = (number: number) => {
+    const p = prs.find((x) => x.number === number)!;
+    p.sha = `${number}-${Number(p.sha!.split("-")[1]) + 1}`;
+  };
+  const tick = () => {
+    now += 10_000;
+    for (const l of later.filter((x) => x.at <= now)) later.splice(later.indexOf(l), 1), l.run();
+  };
+  const read = () => reading(now, prs.map((p) => ({ ...p })), boxes.map((b) => ({ ...b })));
+  const ctx = {
+    repo: "o/r",
+    base: "run/x",
+    truth: async () => read(),
+    waitFor: async (label: string, pred: (r: TruthReading) => boolean, timeoutMs: number) => {
+      const until = now + timeoutMs;
+      for (;;) {
+        const r = read();
+        if (pred(r)) return r;
+        if (now > until) throw new Error(`timed out waiting for ${label}`);
+        tick();
+      }
+    },
+    ask: async () => {
+      done.push("ask");
+      launch(() => open(1, "src/slugify.js"));
+    },
+    merge: async (num: number) => {
+      done.push(`merge ${num}`);
+      prs.find((p) => p.number === num)!.state = "merged";
+      if (num === 1 && deaf !== "merge") launch(() => open(2, "src/wordcount.js"));
+      return true;
+    },
+    close: async () => true,
+    setStatus: async (sha: string, state: string) => {
+      done.push(`check ${sha} ${state}`);
+      if (state === "failure" && deaf !== "failure") launch(() => (deaf === "second-pr" ? open(3, "src/wordcount.js") : push(2)));
+      return true;
+    },
+    review: async (num: number) => {
+      done.push(`review ${num}`);
+      if (deaf !== "review") launch(() => push(num));
+      return true;
+    },
+    kill: async (s: TruthSandbox) => {
+      done.push(`kill ${s.id}`);
+      boxes.find((b) => b.id === s.id)!.state = "deleted";
+      return true;
+    },
+    restartServer: async () => {},
+    cli: async () => ({ code: 1, stdout: "", stderr: "not in this run" }),
+    stopFromCli: async () => false,
+    check: () => {},
+    launchAtUnpushedCommit: async () => ({ ok: true, detail: "not in this run" }),
+    scanKeys: async () => {},
+    judgeKeys: () => ({ ok: true, detail: "not in this run" }),
+    note: (d: string) => notes.push(d),
+    sleep: async (ms: number) => {
+      const until = now + ms;
+      while (now < until) tick();
+    },
+  };
+  return { ctx, done, notes };
+}
+
+test("the wake run proves a merge, a failing check and a review each bring a new boat to work on the same pull request, with one ask", async () => {
+  const { RUNS } = await import("../e2e/lib/runs.ts");
+  const run = RUNS.wake;
+  assert.match(run.task({ repo: "o/r", base: "run/x" }), /Part 2 starts only once part 1's pull request is merged/);
+  const w = wakeWorld();
+  await run.script(w.ctx);
+  assert.deepEqual(w.done, ["ask", "kill w1", "merge 1", "kill w2", "check 2-0 failure", "check 2-1 success", "kill w3", "review 2", "merge 2"]);
+  assert.equal(w.done.filter((d) => d === "ask").length, 1, "the coordinator is asked once; GitHub does the rest");
+  assert.match(w.notes[0], /^woken by the merge of PR #1: flt-e2e-x-w2 launched and opened PR #2 \d+ s later, with no one asking$/);
+  assert.match(w.notes[1], /^woken by the failing check e2e\/header: flt-e2e-x-w3 launched and pushed 2-1 to PR #2/);
+  assert.match(w.notes[2], /^woken by the review: flt-e2e-x-w4 launched and pushed 2-2 to PR #2/);
+
+  for (const [deaf, why] of [
+    ["merge", /timed out waiting for a PR for part 2 \(src\/wordcount\.js\) after part 1 merged/],
+    ["failure", /timed out waiting for a commit pushed to PR #2 after the failing check e2e\/header/],
+    ["review", /timed out waiting for a commit pushed to PR #2 after the review/],
+    ["second-pr", /timed out waiting for a commit pushed to PR #2/],
+  ] as const) {
+    await assert.rejects(run.script(wakeWorld(deaf).ctx), why, deaf);
+  }
 });

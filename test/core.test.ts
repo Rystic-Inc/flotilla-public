@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { parseCatalog } from "../src/catalog.ts";
 import { Fleet, INSTALL_AGY, boatConfig, houseRules, toInfo } from "../src/fleet.ts";
 import { cloudHomeConfig } from "../src/cloud.ts";
-import { fleetTools } from "../src/tools.ts";
+import { LAUNCH_MANY_MAX, fleetTools, launchMany, ontoPr } from "../src/tools.ts";
 
 const CATALOG = parseCatalog(JSON.parse(readFileSync(new URL("./fixtures/provider-models.json", import.meta.url), "utf8")));
 
@@ -678,4 +678,71 @@ test("a boat a home box lets launch gets no networkWrite: its launch-scoped key 
   assert.equal(kit.boat.scopedKey, true);
   // A home box whose key cannot set networks says nothing it cannot do.
   assert.equal(cloudHomeConfig(f.config, { proxiedEnvs: {} }).boat.networkWrite, undefined);
+});
+
+test("a boat launched on an item with an open pull request is put on it, to push to its branch; \"new\" starts over, and a closed one is refused", async () => {
+  const { fake, fleet: f } = fleet();
+  const tool = fleetTools.find((t) => t.name === "fleet_launch")!;
+  const [item] = f.work.add([{ title: "Slugify", coordinator: "c1" }], "c1");
+  const open = { url: "https://github.com/o/r/pull/9", repo: "o/r", number: 9, state: "open" as const, branch: "slugify" };
+  const closed = { url: "https://github.com/o/r/pull/4", repo: "o/r", number: 4, state: "closed" as const };
+  f.work.update(item.id, { prs: [closed, open] }, "flotilla");
+
+  const r = (await tool.run(f, { name: "fix", agent: "claude", item: item.id, task: "Answer the review." }, { coordinator: "c1" })) as any;
+  assert.equal(r.pull_request, open.url);
+  const create = fake.calls.filter((c) => c.method === "POST" && c.path === "/sandboxes").at(-1)!.body;
+  const rules = create.files.find((x: any) => x.path === "CLAUDE.md").content as string;
+  assert.match(rules, /continues an existing pull request instead of opening a new one: https:\/\/github\.com\/o\/r\/pull\/9 \(#9 in o\/r, branch `slugify`\)/);
+  assert.match(rules, /gh pr checkout 9/);
+  assert.match(rules, /git push origin HEAD:slugify/);
+  assert.match(rules, /Do not open another pull request/);
+  const prompt = fake.calls.filter((c) => c.path.endsWith("/prompt")).at(-1)!.body.prompt as string;
+  assert.match(prompt, /^This boat continues an existing pull request[\s\S]*\n\nYour task:\nAnswer the review\.$/);
+  assert.deepEqual(f.work.get(item.id)!.boats, ["fix"]);
+
+  const fresh = (await tool.run(f, { name: "redo", agent: "claude", item: item.id, pull_request: "new", task: "Start over." }, { coordinator: "c1" })) as any;
+  assert.equal(fresh.pull_request, undefined);
+  assert.equal(fake.calls.filter((c) => c.path.endsWith("/prompt")).at(-1)!.body.prompt, "Start over.");
+
+  await assert.rejects(tool.run(f, { name: "late", agent: "claude", item: item.id, pull_request: "4" }, { coordinator: "c1" }), /pull request #4 is closed: a boat can be put only on an open one/);
+  await assert.rejects(tool.run(f, { name: "lost", agent: "claude", item: item.id, pull_request: "#12" }, { coordinator: "c1" }), /has no pull request #12; its pull requests are #4 \(closed\), #9 \(open\)/);
+  assert.deepEqual(f.work.get(item.id)!.boats, ["fix", "redo"], "a refused launch adds no boat to the item");
+  // With no item, a pull request is named by its URL; a number alone means nothing.
+  const loose = (await tool.run(f, { name: "any", agent: "claude", pull_request: "https://github.com/o/other/pull/3" }, { coordinator: "c1" })) as any;
+  assert.equal(loose.pull_request, "https://github.com/o/other/pull/3");
+  assert.deepEqual(f.work.get(loose.item)!.prs, [{ url: "https://github.com/o/other/pull/3", repo: "o/other", number: 3, state: "open" }], "the item follows the pull request from now on");
+  await assert.rejects(
+    tool.run(f, { name: "dup", agent: "claude", pull_request: "https://github.com/o/r/pull/9" }, { coordinator: "c1" }),
+    new RegExp(`pull request #9 is on work item ${item.id} \\("Slugify"\\): launch the boat with item: "${item.id}" instead`),
+  );
+  const before = f.work.list().length;
+  await assert.rejects(tool.run(f, { name: "num", agent: "claude", pull_request: "3" }, { coordinator: "c1" }), /pull request #3 needs its work item in `item`, or its URL/);
+  assert.equal(f.work.list().length, before, "the item made for a refused launch is removed");
+});
+
+test("ontoPr picks the item's open pull request, or the one named, and none for an item with none open", () => {
+  const open = { url: "https://github.com/o/r/pull/9", repo: "o/r", number: 9, state: "open" as const, branch: "a b; rm -rf /" };
+  const merged = { url: "https://github.com/o/r/pull/8", repo: "o/r", number: 8, state: "merged" as const };
+  assert.deepEqual(ontoPr({ id: "w1", prs: [merged, open] }, undefined), { url: open.url, repo: "o/r", number: 9 }, "an unsafe branch name is left out");
+  assert.equal(ontoPr({ id: "w1", prs: [merged] }, ""), undefined);
+  assert.equal(ontoPr({ id: "w1", prs: [open] }, "NEW"), undefined);
+  assert.deepEqual(ontoPr({ id: "w1", prs: [open] }, "https://github.com/o/r/pull/9"), { url: open.url, repo: "o/r", number: 9 });
+  assert.throws(() => ontoPr({ id: "w1", prs: [merged] }, 8), /#8 is merged/);
+  assert.throws(() => ontoPr({ id: "w1" }, "main"), /URL or number/);
+});
+
+test("fleet_launch_many launches each boat side by side, reports each one that fails, and refuses a name given twice", async () => {
+  const { fleet: f } = fleet();
+  const tool = fleetTools.find((t) => t.name === "fleet_launch_many")!;
+  const r = (await tool.run(f, { boats: [{ name: "a1", agent: "claude", task: "go" }, { name: "b2", agent: "claude" }, { name: "Bad Name", agent: "claude" }] }, { coordinator: "c1" })) as any;
+  assert.deepEqual(r.launched.map((x: any) => x.boat).sort(), ["a1", "b2"]);
+  assert.equal(r.failed.length, 1);
+  assert.equal(r.failed[0].name, "Bad Name");
+  assert.ok(r.failed[0].error);
+  assert.deepEqual((await f.list()).map((b) => b.name).sort(), ["a1", "b2"]);
+  assert.equal(f.work.list().filter((i) => i.title === "Bad Name").length, 0, "no item is left for the one that failed");
+  await assert.rejects(tool.run(f, { boats: [{ name: "c3", agent: "claude" }, { name: "c3", agent: "claude" }] }, {}), /each boat needs its own name: c3 is given twice/);
+  await assert.rejects(launchMany([], async () => 1), /at least one/);
+  await assert.rejects(launchMany(Array.from({ length: LAUNCH_MANY_MAX + 1 }, (_, i) => ({ name: `n${i}` })), async () => 1), /at most 8/);
+  assert.equal((await f.list()).length, 2);
 });

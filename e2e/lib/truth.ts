@@ -43,6 +43,7 @@ export async function readGitHub(o: GitHubOpts): Promise<TruthPr[]> {
         title: p.title,
         state: prState(p),
         head: p.head?.ref ?? "",
+        ...(p.head?.sha ? { sha: String(p.head.sha) } : {}),
         base: p.base?.ref ?? "",
         createdAt: p.created_at,
         mergedAt: p.merged_at ?? null,
