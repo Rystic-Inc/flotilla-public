@@ -24,6 +24,12 @@ export interface PullRequest {
   branch?: string;
   /** Opened as a draft. */
   draft?: boolean;
+  /**
+   * It merges itself once its checks pass, with no one to approve it: GitHub
+   * auto-merge is on, or it carries an automerge label (such as
+   * `codex-automerge`) and no label asking for a person (such as `needs-human`).
+   */
+  automerge?: boolean;
   /** Its head commit's checks, while it is open: any failing, any still running, or all passed. */
   checks?: "pending" | "green" | "failing";
   mergedAt?: string;

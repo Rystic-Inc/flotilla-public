@@ -109,7 +109,28 @@ export function parseBoatBranches(stdout: string): BoatBranch | undefined {
   return boatBranches(stdout)[0];
 }
 
-type GhPull = { html_url: string; number: number; state: string; draft?: boolean; created_at?: string; merged_at: string | null; closed_at: string | null; head?: { ref?: string; sha?: string } };
+type GhPull = {
+  html_url: string;
+  number: number;
+  state: string;
+  draft?: boolean;
+  created_at?: string;
+  merged_at: string | null;
+  closed_at: string | null;
+  head?: { ref?: string; sha?: string };
+  auto_merge?: unknown;
+  labels?: { name?: string }[];
+};
+
+const AUTOMERGE_LABEL_RE = /(^|[-_ ])auto-?merge$/i;
+const OPT_OUT_LABEL_RE = /^no[-_ ]?auto-?merge$|^needs[-_ ](human|person|you|review)$|^blocked$/i;
+
+/** GitHub merges it on its own once its checks pass: auto-merge is on, or an automerge label is set and no label asks for a person. */
+export function mergesItself(p: Pick<GhPull, "auto_merge" | "labels">): boolean {
+  const names = (p.labels ?? []).map((l) => l.name ?? "");
+  if (names.some((n) => OPT_OUT_LABEL_RE.test(n))) return false;
+  return Boolean(p.auto_merge) || names.some((n) => AUTOMERGE_LABEL_RE.test(n));
+}
 type GhCheckRuns = { check_runs?: { status: string; conclusion: string | null }[] };
 type GhStatus = { state?: string; statuses?: unknown[] };
 
@@ -133,6 +154,7 @@ function toPull(repo: string, p: GhPull, now: number): PullRequest {
     ...(p.head?.ref ? { branch: p.head.ref } : {}),
     ...(p.head?.sha ? { head: p.head.sha } : {}),
     ...(p.draft ? { draft: true } : {}),
+    ...(!p.merged_at && p.state !== "closed" && !p.draft && mergesItself(p) ? { automerge: true } : {}),
     ...(p.created_at ? { createdAt: p.created_at } : {}),
     ...(p.merged_at ? { mergedAt: p.merged_at } : {}),
     ...(p.closed_at ? { closedAt: p.closed_at } : {}),
@@ -286,7 +308,8 @@ export function decidingPr(prs: PullRequest[]): PullRequest | undefined {
  * turn is `now` (as Boat has it: a conversation mid-turn). A boat that needs
  * the person, an open pull request no boat is working on, pull requests all
  * closed without merging, and boats that ended without a pull request are
- * `you`. An item no boat has run on is
+ * `you`, except an open pull request that merges itself with no check failing,
+ * which is `now`: GitHub, not the person, finishes it. An item no boat has run on is
  * `left`. A boat still being set up, or one that could not be read, says
  * nothing yet: the item holds its state (undefined). `firm` evidence (a pull
  * request's state, a turn running) overrides a state a person or coordinator
@@ -303,6 +326,9 @@ export function deriveState(item: Pick<WorkItem, "boats">, e: ItemEvidence): Der
   if (needs) return { state: "you", why: `${needs.boat.name} needs you${needs.glance?.reason ? `: ${needs.glance.reason}` : ""}`, firm: false };
   const young = (b: BoatInfo) => !b.createdAt || (e.now ?? Date.now()) - Date.parse(b.createdAt) < QUIET_BOAT_MS;
   if (e.live.some((l) => l.boat.state === "launching" || !l.glance || (!l.glance.events && l.glance.status !== "failed" && young(l.boat)))) return undefined;
+  if (pr?.state === "open" && pr.automerge && pr.checks !== "failing") {
+    return { state: "now", why: `pull request #${pr.number} merges itself once its checks pass`, firm: true };
+  }
   if (pr?.state === "open") return { state: "you", why: `pull request #${pr.number} is open for review`, firm: true };
   // Closed without merging is not finished: the person redoes it or drops it, and a `done` they set then stays.
   if (pr?.state === "closed") return { state: "you", why: `pull request #${pr.number} closed without merging`, firm: true, unlessDone: true };
