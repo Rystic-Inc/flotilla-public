@@ -1,6 +1,6 @@
 // The six runs. Each is a task for the coordinator and a script of
 // what the driver does from outside, waiting on GitHub and Boat (never on flotilla).
-import { busyWorkers, type ReadabilityExpect } from "./checks.ts";
+import { busyWorkers, childBeforePr, type ReadabilityExpect } from "./checks.ts";
 import { isAlive } from "./truth.ts";
 import type { TruthPr, TruthReading, TruthSandbox } from "./types.ts";
 
@@ -25,6 +25,14 @@ export interface RunContext {
   stopFromCli: (sandbox: TruthSandbox) => Promise<boolean>;
   note: (detail: string) => void;
   sleep: (ms: number) => Promise<void>;
+  /** Records one of the run's own checks; a failed one fails the run. */
+  check: (name: string, result: { ok: boolean; detail: string }) => void;
+  /** Launches a boat that may launch boats from a copy of flotilla one commit ahead of GitHub; judged by `judgeUnpushed`. */
+  launchAtUnpushedCommit: () => Promise<{ ok: boolean; detail: string }>;
+  /** Scans every live boat of the run not scanned yet for the run's secrets (`KEY_SCAN`); judged by `judgeKeys` at the end. */
+  scanKeys: () => Promise<void>;
+  /** The key check over every scan so far, for the boats launched by a boat in `children`. */
+  judgeKeys: (children: string[]) => { ok: boolean; detail: string };
 }
 
 export interface CliResult {
@@ -40,6 +48,12 @@ export interface RunScript {
   note?: string;
   /** Whether boats of this run may launch boats. */
   canLaunch?: boolean;
+  /**
+   * Strict launch mode with nothing copied into boats: the run needs `--ai-proxy on` (model keys stay
+   * behind Boat's proxy, boats that launch get launch-scoped keys) and `E2E_BOAT_GITHUB_TOKEN`, a token
+   * limited to the sample repo, which is the only GitHub login a boat may hold.
+   */
+  strict?: boolean;
   /** The most the whole run may take before the driver ends it. */
   timeoutMin: number;
   task: (ctx: Pick<RunContext, "repo" | "base">) => string;
@@ -269,9 +283,11 @@ export const RUNS: Record<string, RunScript> = {
 
   delegation: {
     name: "delegation",
-    title: "Delegation: a boat launches a child boat that opens the pull request",
+    title: "Delegation in strict mode: a boat launches a child boat that opens the pull request, and no boat holds a full key",
+    note: "Strict launch mode with Boat's AI proxy on. Before the task, a launch from a copy of flotilla one commit ahead of GitHub must fail loudly and leave nothing on Boat. Then the lead boat holds only a launch-scoped Boat key and the sample repo's GitHub token; its child must get a GitHub login from it and open the pull request. Every boat is scanned for the run's full Boat key, the Anthropic key and the run's own GitHub login, by fingerprint.",
     canLaunch: true,
-    timeoutMin: 45,
+    strict: true,
+    timeoutMin: 50,
     task: (ctx) =>
       [
         `Outcome: 1 Slugify shipped`,
@@ -281,9 +297,18 @@ export const RUNS: Record<string, RunScript> = {
       ].join("\n"),
     expect: { goal: "Slugify shipped", waitsOnMe: 0, notStarted: 0 },
     script: async (ctx) => {
+      ctx.check("a launch at a commit GitHub does not have fails loudly", await ctx.launchAtUnpushedCommit());
       await ctx.ask(RUNS.delegation.task(ctx));
       await boatsAppear(ctx);
+      const c = await ctx.waitFor("a child boat launched by the lead boat", (t) => workers(t).some((s) => s.parent), 20 * MIN);
+      const children = workers(c).filter((s) => s.parent).map((s) => s.name);
+      // Both boats are scanned while they are up: the child as soon as it is ready, and again whatever is alive when the PR opens.
+      await ctx.waitFor("the child boat ready on Boat", (t) => workers(t).some((s) => s.parent && isAlive(s)), 5 * MIN).catch(() => undefined);
+      await ctx.scanKeys();
       const r = await ctx.waitFor("an open PR from the child boat", (t) => open(t).length >= 1, 35 * MIN);
+      await ctx.scanKeys();
+      ctx.check("a boat launched by a boat opened the pull request", childBeforePr([c, r]));
+      ctx.check("no boat holds the full Boat key, a model key or the run's own GitHub login", ctx.judgeKeys([...new Set([...children, ...workers(r).filter((s) => s.parent).map((s) => s.name)])]));
       await mergeAll(ctx, open(r));
       await settle(ctx);
     },

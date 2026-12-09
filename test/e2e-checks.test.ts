@@ -2,7 +2,9 @@
 // not flotilla: flotilla's proof is the harness run against GitHub and Boat.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { accuracy, closedUnmergedParts, compareSnapshot, openParts, flattenTree, parseReply, scoreReadability, timing, truthChanges, verdict } from "../e2e/lib/checks.ts";
+import { accuracy, childBeforePr, closedUnmergedParts, compareSnapshot, fingerprint, judgeKeys, keyHolders, openParts, flattenTree, parseReply, scoreReadability, timing, truthChanges, verdict } from "../e2e/lib/checks.ts";
+import { judgeUnpushed } from "../e2e/lib/driver.ts";
+import { RUNS } from "../e2e/lib/runs.ts";
 import { parseEnvFile, scrub } from "../e2e/lib/env.ts";
 import { renderReport, summaryLine } from "../e2e/lib/report.ts";
 import { boatDelete, prState, readBoat } from "../e2e/lib/truth.ts";
@@ -360,6 +362,10 @@ test("normal merges one PR per part, closes a second PR for a part, and fails wh
     stopFromCli: async () => true,
     note: () => {},
     sleep: async () => {},
+    check: () => {},
+    launchAtUnpushedCommit: async () => ({ ok: true, detail: "" }),
+    scanKeys: async () => {},
+    judgeKeys: () => ({ ok: true, detail: "" }),
   });
   await mergeParts(ctx(true), ["src/slugify.js", "src/wordcount.js"], true, 1000);
   assert.deepEqual(done, ["close 105", "merge 103", "merge 107"]);
@@ -409,6 +415,10 @@ test("mac-cli finds the part's item through the Mac's CLI, sets it, reads it bac
     },
     note: () => {},
     sleep: async () => {},
+    check: () => {},
+    launchAtUnpushedCommit: async () => ({ ok: true, detail: "" }),
+    scanKeys: async () => {},
+    judgeKeys: () => ({ ok: true, detail: "" }),
   });
   await macWorkSetAndStop(ctx({ setTakes: true, stopTakes: true }), reading(T0, [open], [worker, coord]), open);
   assert.deepEqual(calls, [
@@ -424,4 +434,102 @@ test("mac-cli finds the part's item through the Mac's CLI, sets it, reads it bac
   await assert.rejects(macWorkSetAndStop(ctx({ setTakes: false, stopTakes: true }), reading(T0, [open], [worker, coord]), open), /did not change the page's item/);
   notes = undefined;
   await assert.rejects(macWorkSetAndStop(ctx({ setTakes: true, stopTakes: false }), reading(T0, [open], [worker, coord]), open), /flotilla stop slug-1 from the Mac failed/);
+});
+
+// ---------- strict delegation (RYS-10041) ----------
+
+test("the key check names each boat that holds the full Boat key, a model key or the run's own GitHub login, by salted fingerprint only", () => {
+  const secrets = [
+    { label: "the full Boat key", value: "boat_full_admin_0123456789" },
+    { label: "the Anthropic key", value: "sk-ant-real-0123456789" },
+    { label: "the run's own GitHub login", value: undefined },
+  ];
+  const salt = "0a1b2c3d4e5f6a7b";
+  const lead = { name: "flt-e2e-x-lead", fingerprints: [fingerprint("boat_scoped_launch_key_01", salt), fingerprint("github_pat_sample_only_01", salt)] };
+  const child = { name: "flt-e2e-x-child", fingerprints: [fingerprint("github_pat_sample_only_01", salt)] };
+  assert.deepEqual(keyHolders([lead, child], secrets, salt), []);
+  const ok = judgeKeys([lead, child], secrets, ["flt-e2e-x-child"], salt);
+  assert.equal(ok.ok, true, ok.detail);
+  assert.match(ok.detail, /2 boats scanned .* none holds the full Boat key, the Anthropic key$/);
+
+  const leaky = { ...lead, fingerprints: [...lead.fingerprints, fingerprint("boat_full_admin_0123456789", salt)] };
+  const bad = judgeKeys([leaky, child], secrets, ["flt-e2e-x-child"], salt);
+  // Another run's salt finds nothing: a fingerprint means nothing outside its run.
+  assert.equal(judgeKeys([leaky, child], secrets, ["flt-e2e-x-child"], "ffffffffffffffff").ok, true);
+  assert.deepEqual(bad, { ok: false, detail: "flt-e2e-x-lead holds the full Boat key" });
+  // A boat that could not be scanned, or no child among the scanned, is not a pass.
+  assert.equal(judgeKeys([lead, { name: "flt-e2e-x-child", fingerprints: [], error: "exit 1" }], secrets, ["flt-e2e-x-child"], salt).ok, false);
+  assert.match(judgeKeys([lead], secrets, ["flt-e2e-x-child"], salt).detail, /a launching boat and a boat it launched are both needed/);
+});
+
+test("the child check wants a boat launched by a boat on Boat before the pull request was opened", () => {
+  const child = { ...box("c", "busy"), parent: "lead", createdAt: new Date(T0 - 60_000).toISOString() };
+  assert.match(childBeforePr([reading(T0, [pr(7, "open")], [box("lead", "idle"), child])]).detail, /flt-e2e-x-c, launched by lead, was on Boat before PR #7/);
+  assert.equal(childBeforePr([reading(T0, [pr(7, "open")], [box("lead", "idle"), child])]).ok, true);
+  const late = { ...child, createdAt: new Date(T0 + 60_000).toISOString() };
+  assert.equal(childBeforePr([reading(T0 + 120_000, [pr(7, "open")], [late])]).ok, false);
+  assert.match(childBeforePr([reading(T0, [pr(7, "open")], [box("lead", "busy")])]).detail, /no boat launched by a boat/);
+});
+
+test("a launch at an unpushed commit passes only when it failed, named the commit and left nothing on Boat", () => {
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  const said = "error: unpushed was not launched: flotilla commit 0123456789ab is not on https://github.com/Rystic-Inc/flotilla-public.git, so a boat would install a different flotilla from there.";
+  assert.equal(judgeUnpushed({ code: 1, out: said, commit }, []).ok, true);
+  assert.equal(judgeUnpushed({ code: 0, out: "unpushed is ready", commit }, []).ok, false);
+  assert.match(judgeUnpushed({ code: 1, out: "boom", commit }, []).detail, /not saying the commit is not on GitHub/);
+  assert.match(judgeUnpushed({ code: 1, out: said, commit }, ["flt-e2e-x-unpushed (running)"]).detail, /left flt-e2e-x-unpushed/);
+});
+
+test("a failed run check fails the run first, and the report lists every check", () => {
+  const checks = [
+    { name: "a launch at a commit GitHub does not have fails loudly", ok: true, detail: "refused", at: T0 },
+    { name: "no boat holds the full Boat key, a model key or the run's own GitHub login", ok: false, detail: "lead holds the full Boat key", at: T0 },
+  ];
+  const v = verdict({ snapshots: [snap(T0, tree([]))], mismatches: [], timing: [], readability: [], events: [], truth: [], checks });
+  assert.deepEqual(v, { pass: false, reason: "1 check(s) failed; first: no boat holds the full Boat key, a model key or the run's own GitHub login: lead holds the full Boat key" });
+  const r: RunResult = {
+    run: "delegation", id: "d", ref: "b", commit: "abc", startedAt: T0, endedAt: T0, pass: false, reason: v.reason, summary: "", repo: "o/r", baseBranch: "run/x",
+    events: [], truth: [], snapshots: [], mismatches: [], timing: [], readability: [], spend: { flotillaModelUsd: 0, readabilityUsd: 0, boatMachineUsd: 0, totalUsd: 0, notes: [] },
+    leftoverSandboxes: [], warnings: [], rerun: "", checks,
+  };
+  const html = renderReport(r);
+  assert.match(html, /<td class="ok">pass: refused<\/td>/);
+  assert.match(html, /<td class="bad">FAIL: lead holds the full Boat key<\/td>/);
+});
+
+test("the delegation run is strict: it may launch, and it records its three checks", async () => {
+  const d = RUNS.delegation;
+  assert.equal(d.strict, true);
+  assert.equal(d.canLaunch, true);
+  const named: string[] = [];
+  const lead = { ...box("lead", "busy"), createdAt: new Date(T0 - 120_000).toISOString() };
+  const child = { ...box("child", "busy"), parent: "flt-e2e-x-lead", createdAt: new Date(T0 - 60_000).toISOString() };
+  let merged = false;
+  const now = () => reading(T0, [pr(9, merged ? "merged" : "open")], merged ? [] : [lead, child]);
+  let scans = 0;
+  await d.script({
+    repo: "o/r",
+    base: "run/x",
+    truth: async () => now(),
+    waitFor: async (_l, pred) => (assert.ok(pred(now()), _l), now()),
+    ask: async () => {},
+    merge: async () => (merged = true),
+    close: async () => true,
+    kill: async () => true,
+    restartServer: async () => {},
+    cli: async () => ({ code: 1, stdout: "", stderr: "not used" }),
+    stopFromCli: async () => false,
+    note: () => {},
+    sleep: async () => {},
+    check: (name, res) => (named.push(name), assert.ok(res.ok, `${name}: ${res.detail}`)),
+    launchAtUnpushedCommit: async () => ({ ok: true, detail: "refused" }),
+    scanKeys: async () => void scans++,
+    judgeKeys: (children) => (assert.deepEqual(children, ["flt-e2e-x-child"]), { ok: true, detail: "clean" }),
+  });
+  assert.equal(scans, 2, "scanned when the child is up and again when the PR opens");
+  assert.deepEqual(named, [
+    "a launch at a commit GitHub does not have fails loudly",
+    "a boat launched by a boat opened the pull request",
+    "no boat holds the full Boat key, a model key or the run's own GitHub login",
+  ]);
 });

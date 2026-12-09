@@ -196,7 +196,8 @@ the host it needs via `--allow-host api.example.com`, `packs.<name>.networkAllow
 `boat.networkAllow`, or top-level `networkAllow` (up to 100 entries total).
 Strict `boat.launchMode` remains the default, so service keys are never copied
 into a `canLaunch` boat to forward onward, and pack `envFiles` remain off by
-default.
+default. The one exception is a GitHub token GitHub itself says is limited to
+the pack's repositories (see `canLaunch` below).
 
 ## What a boat starts with
 
@@ -302,6 +303,18 @@ another and `--pack none` launches a blank machine. In `~/.config/flotilla/confi
   (default 16 in the fleet at once). A boat that stops a boat it launched keeps
   that boat's last usage reading to itself; your machine has what it read
   before.
+
+  Its children need GitHub to clone and open pull requests. When the pack
+  names a GitHub account whose token GitHub says reaches nothing beyond the
+  pack's `repos` (a fine-grained token with only those repositories selected,
+  or a GitHub App installation token), the launching boat holds that token for
+  its children, and each child signs in with it. A classic token or a `gh`
+  login reaches every repository you can, so it stays on your machine and the
+  launch warns that the children get no GitHub login. The launching boat
+  installs flotilla from its git address (`boat.source`, else this checkout's
+  origin) at the commit you run. If the address does not have that commit (you
+  have not pushed it), the launch fails and says so, before any key or boat is
+  made, rather than letting the boat run a different flotilla.
 
 `flotilla pack build work` makes the pack's **image**: a builder boat clones
 the repositories, runs `prepare`, and is saved as a Boat snapshot that new
@@ -712,10 +725,17 @@ today's figure.
   boat receives an expiring Boat key scoped to creating, reading, updating,
   prompting, exec'ing, and deleting only sandboxes it created (never admin,
   billing, or network policy changes), revoked when the boat stops, and zero
-  account secrets. Its child boats also get their model keys through Boat's AI
-  proxy environments. When the AI proxy is off, or your Boat key cannot create
-  launch keys (an organization key cannot), a `canLaunch` boat starts as a plain
-  boat with a warning instead, so no real key is copied into it to pass on.
+  account secrets, apart from a GitHub token limited to its pack's repositories
+  (see `canLaunch` above). Its child boats also get their model keys through
+  Boat's AI proxy environments. Flotilla turns the proxy on for the account
+  that owns the credential profile it uses, which need not be the account
+  your key acts for (a personal key in an organization), and fails saying
+  which account when it cannot. When the AI proxy is off, or your Boat key
+  cannot create launch keys (an organization key cannot), a `canLaunch` boat
+  starts as a plain boat with a warning instead, so no real key is copied into
+  it to pass on. Every Boat refusal flotilla reports names the permission it
+  needed (such as `account.admin` or `sandbox.update`) and the kind of key that
+  has it.
   This strict behaviour is the default. Setting `"launchMode": "permissive"`
   under `"boat"` makes Flotilla copy your Boat key and model keys into such a
   boat instead, whenever the strict way is out of reach, so anyone who can read

@@ -67,6 +67,7 @@ export interface DriverEvent {
     | "note"
     | "error"
     | "teardown"
+    | "check"
     | "run-end";
   detail: string;
   /** The pull request number or sandbox id the event acts on. */
@@ -129,6 +130,14 @@ export interface Spend {
   notes: string[];
 }
 
+/** One of a run's own checks beyond the tree (a strict delegation run has three), as the driver judged it. */
+export interface RunCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+  at: number;
+}
+
 export interface RunResult {
   run: string;
   /** The run's title and, when it has one, the note on how it is meant to go. */
@@ -156,6 +165,8 @@ export interface RunResult {
   leftoverSandboxes: string[];
   /** Launch-scoped Boat keys flotilla minted for boats of the run, and how many teardown revoked. */
   launchKeys?: { seen: number; revoked: number };
+  /** The run script's own checks (see RunCheck); any that failed fails the run. */
+  checks?: RunCheck[];
   warnings: string[];
   recording?: { file: string; dataUri?: string; note?: string };
   rerun: string;

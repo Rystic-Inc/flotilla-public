@@ -1,8 +1,9 @@
 // The fleet: boats that flotilla launched, found again by their Boat labels,
 // so no local state file has to stay in step with the account.
-import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isTransient, type AgentEvent, type CreateSandbox, type NetworkPolicy, type Sandbox } from "./boat.ts";
+import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isTransient, type AgentEvent, type CreateSandbox, type CredentialProfile, type NetworkPolicy, type Sandbox } from "./boat.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +12,7 @@ import { CREDENTIALS, hostsOfAccounts, isServiceAccount, kindsOf, loadCatalog, p
 import { cleanPerson, gitEmail, personOf, type Account, type Config, type Pack } from "./config.ts";
 import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
 import { normalizeRepo } from "./packs.ts";
+import { githubTokenReach, reachWithin, type GitHubReach } from "./github-reach.ts";
 import { launchedSandboxIds, openAuditLog, quietly } from "./audit.ts";
 import { WorkStore, isItemId } from "./work.ts";
 import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
@@ -59,6 +61,8 @@ const L = {
 export const BOAT_LABELS = L;
 
 export const MAX_BOATS = 16;
+
+const execFileAsync = promisify(execFile);
 
 let gitEmailRead: { value: string | undefined } | undefined;
 /** `git config user.email`, read once per process. */
@@ -543,10 +547,13 @@ export function boatConfig(
   scopedKey = false,
   forwarded: Record<string, ForwardedPack> = {},
   whose: { person?: string; home?: string } = {},
+  carried: string[] = [],
 ): Config {
+  // `carried` accounts (a GitHub token limited to the pack's repositories) are held like copies, but are no model key: the proxy stays on.
+  const held = (name: string) => copied.includes(name) || carried.includes(name);
   const kept = accounts.filter((name) => {
     const a = config.accounts[name];
-    return Boolean(a && (proxiedEnvs[name] || a.boatEnvironment || a.boatProfile || copied.includes(name)));
+    return Boolean(a && (proxiedEnvs[name] || a.boatEnvironment || a.boatProfile || held(name)));
   });
   // The boats it launches are started by the same person and belong to the same install: the person is
   // written out, since the boat has no git email of theirs to fall back on.
@@ -566,7 +573,7 @@ export function boatConfig(
           name,
           {
             ...a,
-            env: Object.fromEntries(Object.keys(a.env).map((v) => [v, { fromEnv: copied.includes(name) ? kitVar(name, v) : BOAT_PROXY_SENTINEL }])),
+            env: Object.fromEntries(Object.keys(a.env).map((v) => [v, { fromEnv: held(name) ? kitVar(name, v) : BOAT_PROXY_SENTINEL }])),
             ...(envInfo?.environment ? { boatEnvironment: envInfo.environment } : {}),
             ...(envInfo?.profile ? { boatProfile: envInfo.profile } : {}),
             ...(claudeConfigDir ? { plan: true } : {}),
@@ -727,7 +734,19 @@ export function isSafeGitSource(source: string | undefined): source is string {
   return /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/\S+$/.test(source) || /^git@[A-Za-z0-9.-]+:[A-Za-z0-9._~\/-]+$/.test(source);
 }
 
-/** Puts flotilla on a boat from a git address, at the commit the launcher runs when the address has it. */
+/** The exit code of `installFlotilla` when the commit asked for is not at the git address: the launch fails on it. */
+export const COMMIT_MISSING_EXIT = 86;
+
+/** Why a boat cannot get the flotilla the launcher runs: the commit is not at the git address it installs from. */
+export function commitMissing(source: string, commit: string): string {
+  return `flotilla commit ${commit.slice(0, 12)} is not on ${source}, so a boat would install a different flotilla from there. Push the commit (git push), or set boat.source to a git address that has it, then launch again`;
+}
+
+/**
+ * Puts flotilla on a boat from a git address, at the commit the launcher runs. A commit the address
+ * does not have fails the script (exit COMMIT_MISSING_EXIT) rather than leaving the boat on the
+ * address's default branch, so a boat never runs a flotilla other than the one asked for.
+ */
 export function installFlotilla(source: string, commit?: string): string {
   if (!isSafeGitSource(source)) throw new Error(`flotilla's git address ${JSON.stringify(source)} must be an https:// or git@host:path address`);
   const safeCommit = commit ? commit.replace(/[^0-9a-f]/g, "") : "";
@@ -736,13 +755,58 @@ export function installFlotilla(source: string, commit?: string): string {
     "if ! command -v flotilla >/dev/null || [ ! -d ~/.flotilla/src/.git ]; then",
     `  rm -rf ~/.flotilla/src && git clone --quiet -- ${shellQuote(source)} ~/.flotilla/src`,
     "  cd ~/.flotilla/src",
-    ...(safeCommit ? [`  git checkout --quiet ${safeCommit} 2>/dev/null || (git fetch --quiet origin ${safeCommit} 2>/dev/null && git checkout --quiet FETCH_HEAD) || true`] : []),
+    ...(safeCommit
+      ? [
+          `  if ! git checkout --quiet ${safeCommit} 2>/dev/null && ! { git fetch --quiet origin ${safeCommit} 2>/dev/null && git checkout --quiet FETCH_HEAD; }; then`,
+          `    echo ${shellQuote(commitMissing(source, safeCommit))} >&2`,
+          // Nothing half-installed is left for the next launch to take as installed.
+          "    cd ~ && rm -rf ~/.flotilla/src",
+          `    exit ${COMMIT_MISSING_EXIT}`,
+          "  fi",
+        ]
+      : []),
     "  npm install --no-audit --no-fund --silent",
     // Where every shell on the boat looks, the agent's own included.
     "  sudo ln -sf ~/.flotilla/src/bin/flotilla.mjs /usr/local/bin/flotilla",
     "fi",
     "flotilla ls >/dev/null || flotilla --help >/dev/null",
   ].join("\n");
+}
+
+/**
+ * Whether `commit` is at the git address `source`, told by `git ls-remote` and this checkout: "yes" when a
+ * ref there is the commit or holds it, "no" when every ref there is known here and none holds it, and
+ * "unknown" when the address cannot be reached or has commits this checkout has not fetched.
+ */
+export async function commitOnRemote(source: string, commit: string, root = fileURLToPath(new URL("..", import.meta.url))): Promise<"yes" | "no" | "unknown"> {
+  if (!isSafeGitSource(source) || !/^[0-9a-f]{7,64}$/.test(commit)) return "unknown";
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes" };
+  let listed: string;
+  try {
+    // Branches and tags only: GitHub's pull request refs hold commits a checkout seldom has, which would make every answer "unknown".
+    listed = (await execFileAsync("git", ["-C", root, "ls-remote", "--heads", "--tags", source], { encoding: "utf8", timeout: 20_000, env })).stdout;
+  } catch {
+    return "unknown";
+  }
+  const rows = listed
+    .split("\n")
+    .map((l) => l.trim().split(/\s+/))
+    .filter(([sha, ref]) => /^[0-9a-f]{40,64}$/.test(sha ?? "") && ref);
+  // An annotated tag is listed twice, as the tag and as the commit it points at (`^{}`): the commit is the one that counts.
+  const peeled = new Set(rows.filter(([, ref]) => ref.endsWith("^{}")).map(([, ref]) => ref.slice(0, -3)));
+  const shas = [...new Set(rows.filter(([, ref]) => !peeled.has(ref)).map(([sha]) => sha))];
+  if (shas.some((x) => x.startsWith(commit))) return "yes";
+  let unknown = false;
+  for (const sha of shas) {
+    // merge-base exits 0 when the commit is in the ref's history, 1 when it is not, and more when the ref is not known here.
+    const code = await execFileAsync("git", ["-C", root, "merge-base", "--is-ancestor", commit, sha], { timeout: 20_000, env }).then(
+      () => 0,
+      (e: { code?: number }) => (typeof e.code === "number" ? e.code : 128),
+    );
+    if (code === 0) return "yes";
+    if (code !== 1) unknown = true;
+  }
+  return unknown || !shas.length ? "unknown" : "no";
 }
 
 /** This checkout's git origin and commit, for putting the same flotilla on a boat. */
@@ -824,6 +888,23 @@ export function houseRules(name: string, pack?: Pack, extra?: string, github = f
     .join("\n") + "\n";
 }
 
+/**
+ * The two questions a launch asks outside Boat: whether a commit is at a git address, and which
+ * repositories a GitHub token reaches. `test/setup.ts` answers them without a network, so the suite
+ * never reaches a remote; a test that needs an answer sets the Fleet's own.
+ */
+export const fleetDefaults: {
+  commitCheck: (source: string, commit: string) => Promise<"yes" | "no" | "unknown">;
+  githubReach: (token: string) => Promise<GitHubReach>;
+} = { commitCheck: (source, commit) => commitOnRemote(source, commit), githubReach: (token) => githubTokenReach(token) };
+
+type ProfileOwner = NonNullable<CredentialProfile["owner"]>;
+
+/** Whether a credential profile belongs to an organization (Boat's own word for one may be "org", "organization" or "team"). */
+function isOrgOwner(owner: ProfileOwner): boolean {
+  return /org|team/i.test(owner.kind ?? "");
+}
+
 /** Boat refused a step for lack of rights; `boatMessage` is what Boat said. */
 export class BoatPermissionError extends Error {
   readonly boatMessage: string;
@@ -842,7 +923,19 @@ type LaunchKit = {
   /** Accounts whose secrets were copied into the boat (permissive), and the variables holding them. */
   copiedAccounts: string[];
   vars: Record<string, string>;
+  /** GitHub accounts whose token the boat holds for its boats, because GitHub says it reaches only these repositories. */
+  github: { account: string; repos: string[] }[];
+  /** GitHub accounts its boats go without, and why. */
+  githubLeftOut: { account: string; why: string }[];
 };
+
+/** A GitHub account the boats of a launching boat would use, and the repositories they work on. */
+export type ChildGitHub = { account: string; repos: string[]; pack?: string };
+
+/** Whether an account is a GitHub login (it sets GH_TOKEN or GITHUB_TOKEN for the GitHub kind). */
+export function isGitHubAccount(account: Account | undefined): boolean {
+  return Boolean(account && kindsOf(account).some((k) => k.id === "github-token"));
+}
 
 export class Fleet {
   readonly config: Config;
@@ -866,6 +959,10 @@ export class Fleet {
    * that made it. Read from FORMER_BOAT_KEYS_DIR; a test gives its own.
    */
   formerKeys: () => string[] = readFormerKeys;
+  /** Whether a commit is at a git address (`commitOnRemote`); a test gives its own. */
+  commitCheck: (source: string, commit: string) => Promise<"yes" | "no" | "unknown"> = (source, commit) => fleetDefaults.commitCheck(source, commit);
+  /** Which repositories a GitHub token reaches, asked of GitHub; a test gives its own. */
+  githubReach: (token: string) => Promise<GitHubReach> = (token) => fleetDefaults.githubReach(token);
 
   /** Who starts this fleet's boats: the config's `person`, else `git config user.email`; unset when neither says. */
   get person(): string | undefined {
@@ -1029,10 +1126,54 @@ export class Fleet {
     return { plan, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, item, by, home, mayLaunch: Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth };
   }
 
-  /** Ensures Boat's account-wide AI credentials proxy is on (needs `account.admin`). */
-  private async ensureAiProxy(): Promise<void> {
-    const state = await this.boat.getAiProxy();
-    if (!state.enabled) await this.boat.setAiProxy(true);
+  /**
+   * Who owns a Boat credential profile, as Boat lists it (from `listed` when it holds the profile); undefined
+   * when Boat does not say.
+   */
+  private async profileOwner(profile: string, listed?: CredentialProfile[]): Promise<ProfileOwner | undefined> {
+    const find = (ps: CredentialProfile[]) => ps.find((p) => p.name === profile || p.id === profile);
+    return (find(listed ?? []) ?? find(await this.boat.listCredentialProfiles()))?.owner ?? undefined;
+  }
+
+  /**
+   * Turns Boat's AI credentials proxy on for the account that owns credential profile `profile` (needs
+   * `account.admin` there). Boat swaps a profile's keys for placeholders only when its owner's proxy is on,
+   * and that owner need not be the account `/ai-proxy` answers for: a personal key in an organization
+   * acts for one at `/ai-proxy` and makes profiles that belong to the other. Returns the owner as Boat
+   * last listed it; when Boat names no owner, the key's own account's proxy is turned on, as before.
+   */
+  private async ensureAiProxy(profile: string, listed?: CredentialProfile[]): Promise<ProfileOwner | undefined> {
+    const owner = await this.profileOwner(profile, listed);
+    if (owner?.aiProxyEnabled) return owner;
+    if (!owner) {
+      const state = await this.boat.getAiProxy();
+      if (!state.enabled) await this.boat.setAiProxy(true);
+      return undefined;
+    }
+    // The owner's own scope first. A person's profile may also be the key's own account's, so that is tried next.
+    const scopes: (string | undefined)[] = isOrgOwner(owner) ? [owner.id] : [owner.id, undefined];
+    let refused: BoatError | undefined;
+    for (const scope of scopes) {
+      try {
+        await this.boat.setAiProxy(true, scope);
+      } catch (e) {
+        if (!(e instanceof BoatError) || e.status >= 500 || /api_key_org_forbidden/i.test(e.body)) throw e;
+        refused ??= e;
+        continue;
+      }
+      const after = await this.profileOwner(profile);
+      if (!after || after.aiProxyEnabled) return after ?? owner;
+    }
+    const whose = `${isOrgOwner(owner) ? "organization" : "account"} ${owner.name || owner.id}`;
+    const why = refused?.permission
+      ? `this Boat key could not turn it on there: that needs ${refused.permission.action} in ${whose}, which ${refused.permission.key} has`
+      : refused
+        ? `Boat refused to turn it on there (${refused.message})`
+        : "Boat still shows it off after flotilla turned it on";
+    throw new BoatPermissionError(
+      `Boat's AI proxy is off for ${whose}, which owns credential profile ${profile}, and ${why}. Turn it on with \`boat ai proxy on${isOrgOwner(owner) ? ` --org ${owner.id}` : ""}\` (signed in as an admin of ${whose}), or turn off "AI proxy" in Setup to pass model keys directly.`,
+      refused?.message ?? "ai_proxy_off",
+    );
   }
 
   /**
@@ -1061,22 +1202,15 @@ export class Fleet {
 
     let orgKey = false;
     try {
-      try {
-        await this.ensureAiProxy();
-      } catch (e) {
-        if (!isOrgForbidden(e)) throw e;
-        // Boat organization keys cannot read or change the personal /ai-proxy account setting.
-        // Fall through and verify proxying via the credential profile or per-environment proxyAiCredentials flag.
-        orgKey = true;
-      }
       const singleProfile = accounts.length === 1 ? accounts[0][1].boatProfile : undefined;
       const profileName = singleProfile ?? boatResourceName(accountNames);
-      let profileProxyEnabled = false;
+      let listed: CredentialProfile[] | undefined;
       if (!singleProfile) {
-        const profiles = await this.boat.listCredentialProfiles();
-        profileProxyEnabled = profiles.some((p) => p.owner?.aiProxyEnabled);
-        if (!profiles.some((p) => p.name === profileName || p.id === profileName)) {
-          await this.boat.createCredentialProfile(profileName);
+        listed = await this.boat.listCredentialProfiles();
+        if (!listed.some((p) => p.name === profileName || p.id === profileName)) {
+          const made = await this.boat.createCredentialProfile(profileName);
+          // Its owner, when Boat's answer says; otherwise it is listed again below.
+          listed = made?.owner ? [...listed, made] : undefined;
         }
         for (const [name, account] of accounts) {
           if (account.boatProfile) continue;
@@ -1087,6 +1221,18 @@ export class Fleet {
           }
         }
       }
+      // The proxy is turned on for whoever owns the profile, which need not be the account the key acts for.
+      let owner: ProfileOwner | undefined;
+      try {
+        owner = await this.ensureAiProxy(profileName, listed);
+      } catch (e) {
+        if (!isOrgForbidden(e)) throw e;
+        // Boat organization keys cannot read or change the /ai-proxy account setting.
+        // Fall through and verify proxying via the profile's owner or the per-environment proxyAiCredentials flag.
+        orgKey = true;
+        owner = await this.profileOwner(profileName, listed).catch(() => undefined);
+      }
+      const profileProxyEnabled = Boolean(owner?.aiProxyEnabled);
       const envName = customEnvName ?? boatResourceName(accountNames);
       const envs = await this.boat.listEnvironments();
       let envObj = envs.find((e) => e.name === envName);
@@ -1107,7 +1253,7 @@ export class Fleet {
       }
       if (orgKey && !envObj.proxyAiCredentials && !profileProxyEnabled) {
         throw new BoatPermissionError(
-          `Your Boat organization key could not confirm that Boat's AI proxy is on for environment ${envName}; use a personal Boat admin key or turn off "AI proxy" in Setup to pass model keys directly.`,
+          `Your Boat organization key could not confirm that Boat's AI proxy is on for environment ${envName}: reading or turning on the proxy needs account.admin, which only a personal Boat admin key has. Use one, or turn off "AI proxy" in Setup to pass model keys directly.`,
           "api_key_org_forbidden",
         );
       }
@@ -1116,18 +1262,39 @@ export class Fleet {
       if (e instanceof BoatPermissionError) throw e;
       if (isOrgForbidden(e)) {
         throw new BoatPermissionError(
-          `Your Boat organization key cannot configure Boat's AI proxy; use a personal Boat admin key or turn off "AI proxy" in Setup to pass model keys directly.`,
+          `Your Boat organization key cannot configure Boat's AI proxy: that needs ${e.permission?.action ?? "account.admin"}, which only a personal Boat admin key has. Use one, or turn off "AI proxy" in Setup to pass model keys directly.`,
           e.message,
         );
       }
       if (e instanceof BoatError && e.status === 403) {
+        const lacks = e.permission ? ` (this key lacks ${e.permission.action})` : "";
         throw new BoatPermissionError(
-          `Boat's AI credentials proxy could not be configured (${e.message}). Use a Boat admin key (with account.admin and environment.write) so real model keys stay out of boats, or set "aiProxy": false under "boat" in your config to pass keys directly.`,
+          `Boat's AI credentials proxy could not be configured (${e.message.split(". It needs")[0]}). Setting it up needs account.admin and environment.write${lacks}, which a personal Boat admin key (\`boat api-key create --preset admin\`) has. Use one so real model keys stay out of boats, or set "aiProxy": false under "boat" in your config to pass keys directly.`,
           e.message,
         );
       }
       throw e;
     }
+  }
+
+  /**
+   * The GitHub logins the boats of a launching boat would use, with the repositories each must stay
+   * inside: the boat's own GitHub accounts and its pack's repositories, or for a coordinator's boat
+   * (which launches boats of every pack) each GitHub account a pack names and the repositories of
+   * those packs.
+   */
+  private childGitHub(isCoordBoat: boolean, accounts: string[], pack: Pack | undefined, packName: string | undefined): ChildGitHub[] {
+    const isGitHub = (name: string) => isGitHubAccount(this.config.accounts[name]);
+    if (!isCoordBoat) return accounts.filter(isGitHub).map((account) => ({ account, repos: (pack?.repos ?? []).map(packRepo), pack: packName }));
+    const byAccount = new Map<string, Set<string>>();
+    for (const p of Object.values(this.config.packs)) {
+      for (const account of (p.accounts ?? []).filter(isGitHub)) {
+        const repos = byAccount.get(account) ?? new Set<string>();
+        for (const r of p.repos ?? []) repos.add(packRepo(r));
+        byAccount.set(account, repos);
+      }
+    }
+    return [...byAccount].map(([account, repos]) => ({ account, repos: [...repos] }));
   }
 
   /**
@@ -1142,6 +1309,7 @@ export class Fleet {
     launchMode?: "strict" | "permissive",
     forwarded: Record<string, ForwardedPack> = {},
     whose: { person?: string; home?: string } = {},
+    childGitHub: ChildGitHub[] = [],
   ): Promise<LaunchKit> {
     const permissive = (launchMode ?? this.config.boat.launchMode) === "permissive";
     const proxiedEnvs: Record<string, { environment: string; profile?: string }> = {};
@@ -1166,6 +1334,25 @@ export class Fleet {
       for (const [v, value] of Object.entries(this.accountEnv([name]))) vars[kitVar(name, v)] = value;
       copiedAccounts.push(name);
     }
+    // Strict: its boats get a GitHub login only from a token GitHub says reaches nothing beyond the pack's repositories.
+    const github: LaunchKit["github"] = [];
+    const githubLeftOut: LaunchKit["githubLeftOut"] = [];
+    for (const want of permissive ? [] : childGitHub) {
+      if (copiedAccounts.includes(want.account) || this.accountProblem(want.account) !== undefined) continue;
+      if (!want.repos.length) {
+        githubLeftOut.push({ account: want.account, why: `cannot be limited to ${want.pack ? `pack ${want.pack}'s` : "its pack's"} repositories, because the pack names none` });
+        continue;
+      }
+      const secrets = this.accountEnv([want.account]);
+      const token = secrets.GH_TOKEN ?? secrets.GITHUB_TOKEN;
+      const within = token ? reachWithin(await this.githubReach(token), want.repos) : { ok: false as const, why: "holds no token" };
+      if (!within.ok) {
+        githubLeftOut.push({ account: want.account, why: within.why });
+        continue;
+      }
+      for (const [v, value] of Object.entries(secrets)) vars[kitVar(want.account, v)] = value;
+      github.push({ account: want.account, repos: want.repos });
+    }
     const ttlHours = Math.max(1, Math.ceil((ttlSeconds + 300) / 3600));
     let boatKey: string;
     let keyId = "";
@@ -1186,13 +1373,17 @@ export class Fleet {
       boatKey = this.boatKey;
     }
     const proxiedAccounts = Object.keys(proxiedEnvs);
+    const carried = github.map((g) => g.account);
     return {
       boatKey,
       keyId,
-      config: JSON.stringify(boatConfig(this.config, [...proxiedAccounts, ...copiedAccounts], proxiedEnvs, copiedAccounts, Boolean(keyId), forwarded, whose), null, 2) + "\n",
+      config:
+        JSON.stringify(boatConfig(this.config, [...proxiedAccounts, ...copiedAccounts, ...carried], proxiedEnvs, copiedAccounts, Boolean(keyId), forwarded, whose, carried), null, 2) + "\n",
       proxiedAccounts,
       copiedAccounts,
       vars,
+      github,
+      githubLeftOut,
     };
   }
 
@@ -1300,11 +1491,20 @@ export class Fleet {
     let kit: LaunchKit | undefined;
     // A coordinator's boat passes a pack's env files on to the boats it launches, when the pack opts in.
     const forward = isCoordBoat && mayLaunch ? forwardedEnvFiles(this.config.packs) : undefined;
+    // Where a launching boat gets flotilla: the commit this one runs, from its git address (a coordinator's boat with no boat.source gets the files themselves).
+    const source = mayLaunch ? { ...ownSource(), ...(this.config.boat.source ? { source: this.config.boat.source } : {}) } : undefined;
+    const fromBundle = isCoordBoat && !this.config.boat.source;
     if (mayLaunch && !permissive && this.config.boat.aiProxy === false && !Object.values(this.config.accounts).some((a) => a.boatEnvironment || a.boatProfile)) {
       warnings.push(`${opts.name} cannot launch boats: Boat's AI proxy is off, so its boats would need your real model keys copied into it. Turn the proxy on in Setup to let boats launch boats.`);
     } else if (mayLaunch) {
+      // A boat would install another flotilla than this one: refuse before any key or sandbox is made.
+      if (!fromBundle && source?.source && source.commit && isSafeGitSource(source.source) && (await this.commitCheck(source.source, source.commit)) === "no") {
+        await this.hooks.onStop?.(opts.name).catch(() => {});
+        throw new Error(`${opts.name} was not launched: ${commitMissing(source.source, source.commit)}.`);
+      }
       try {
-        kit = await this.launchKit(opts.name, ttlSeconds, childNetwork.mode !== "open" ? childNetwork : undefined, opts.launchMode, forward?.packs, { person: by, home });
+        const childGitHub = this.childGitHub(isCoordBoat, accounts, pack, packName);
+        kit = await this.launchKit(opts.name, ttlSeconds, childNetwork.mode !== "open" ? childNetwork : undefined, opts.launchMode, forward?.packs, { person: by, home }, childGitHub);
       } catch (e) {
         if (!(e instanceof BoatPermissionError)) throw e;
         warnings.push(`${opts.name} cannot launch boats, so it starts as a plain boat: your Boat key cannot set that up (${e.boatMessage}). A Boat account admin key lets boats launch boats.`);
@@ -1321,12 +1521,20 @@ export class Fleet {
     }
     for (const p of forward?.unread ?? []) warnings.push(`pack ${p}'s envFiles could not be read, so ${opts.name} cannot pass them on`);
     if (kit?.copiedAccounts.length) warnings.push(`${opts.name} holds copies of your keys for ${kit.copiedAccounts.join(", ")} so the boats it launches can use them (permissive launchMode)`);
+    for (const g of kit?.github ?? []) {
+      warnings.push(`${opts.name} holds account ${g.account}'s GitHub token, which GitHub says reaches only ${g.repos.join(", ")}, so the boats it launches can clone and open pull requests`);
+    }
+    for (const g of kit?.githubLeftOut ?? []) {
+      warnings.push(
+        `the boats ${opts.name} launches get no GitHub login, so they cannot clone or open pull requests: account ${g.account}'s token ${g.why}. Give the pack a fine-grained GitHub token limited to its repositories (\`flotilla account add <name> --kind github\`) to let them.`,
+      );
+    }
     let boatNetwork: NetworkPolicy = childNetwork;
     if (kit && !explicitNetwork && childNetwork.mode === "allow") {
       boatNetwork = { mode: "open" };
       warnings.push(`${opts.name} uses open outbound networking so its ${kit.keyId ? "launch-scoped " : ""}Boat key can reach the Boat API; boats it launches still use the allow-list`);
     }
-    const from = kit ? { ...ownSource(), ...(this.config.boat.source ? { source: this.config.boat.source } : {}) } : undefined;
+    const from = kit && source ? { ...source } : undefined;
     if (from?.source && !isSafeGitSource(from.source)) {
       warnings.push(`flotilla's git address ${JSON.stringify(from.source)} is not an https:// or git@host:path address, so it is not cloned on ${opts.name}`);
       delete from.source;
@@ -1456,9 +1664,11 @@ export class Fleet {
     try {
       const ready = await this.boat.waitReady(created.id);
       // Everything below finishes before the first task, so the agent starts on a boat that is ready.
+      const run = (script: string, seconds: number) => this.runScript(created.id, script, seconds).catch((e) => ({ exitCode: -1, tail: (e as Error).message }));
+      const unfinished = (what: string, r: { tail: string }) => warnings.push(`${what} did not finish on ${opts.name}: ${r.tail.trim().split("\n").slice(-3).join(" | ").slice(-300)}`);
       const step = async (what: string, script: string, seconds: number) => {
-        const r = await this.runScript(created.id, script, seconds).catch((e) => ({ exitCode: -1, tail: (e as Error).message }));
-        if (r.exitCode !== 0) warnings.push(`${what} did not finish on ${opts.name}: ${r.tail.trim().split("\n").slice(-3).join(" | ").slice(-300)}`);
+        const r = await run(script, seconds);
+        if (r.exitCode !== 0) unfinished(what, r);
       };
       if (shellEnv) await step("setting the pack's keys in the boat's shells", SOURCE_ENV, 60);
       if (kit && forward?.files.length) await step("closing the env files it passes on to other users", `chmod -R go-rwx ~/${FORWARDED_ENV_DIR}`, 60);
@@ -1477,9 +1687,13 @@ export class Fleet {
           }
         }
       }
-      if (kit && bundle) await step("putting flotilla on the boat", installFlotillaBundle(from?.source, from?.commit), 600);
-      else if (kit && from?.source) await step("putting flotilla on the boat", installFlotilla(from.source, from.commit), 600);
-      else if (kit) warnings.push(`${opts.name} cannot launch boats: flotilla has no git address to put on it (set boat.source in the config)`);
+      const put = kit && bundle ? installFlotillaBundle(from?.source, from?.commit) : kit && from?.source ? installFlotilla(from.source, from.commit) : undefined;
+      if (put) {
+        const r = await run(put, 600);
+        // The commit is not at the git address after all: the boat would run another flotilla, so it is not launched.
+        if (r.exitCode === COMMIT_MISSING_EXIT) throw new Error(`${opts.name} was not launched: ${r.tail.trim().split("\n").filter(Boolean).at(-1) ?? "flotilla's commit is not at its git address"}.`);
+        if (r.exitCode !== 0) unfinished("putting flotilla on the boat", r);
+      } else if (kit) warnings.push(`${opts.name} cannot launch boats: flotilla has no git address to put on it (set boat.source in the config)`);
       if (kit && opts.registerFlotillaMcp) {
         await step("registering flotilla MCP tools", flotillaMcpConfigScript(harness, opts.coordinatorIdentity), 60);
       }

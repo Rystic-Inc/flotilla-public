@@ -111,6 +111,7 @@ ${r.spend.notes.length ? `<ul>${r.spend.notes.map((n) => `<li>${esc(n)}</li>`).j
 <tr><td>Readability</td><td class="${r.readability.length && r.readability.every((a) => a.ok) ? "ok" : "bad"}">${r.readability.length ? `${r.readability.filter((a) => a.ok).length} of ${r.readability.length} right` : esc(r.readabilityNote ?? "not run")}</td></tr>
 <tr><td>Truth recorder</td><td>${r.truth.length} readings · GitHub ${ghErrors ? `<span class="bad">failed ${ghErrors}×</span>` : '<span class="ok">read every time</span>'} · Boat ${boatErrors ? `<span class="bad">failed ${boatErrors}×</span>` : '<span class="ok">read every time</span>'}</td></tr>
 ${r.launchKeys ? `<tr><td>Launch-scoped Boat keys</td><td class="${r.launchKeys.revoked < r.launchKeys.seen ? "bad" : "ok"}">${r.launchKeys.seen ? `${r.launchKeys.revoked} of ${r.launchKeys.seen} revoked at teardown` : "none minted"}</td></tr>` : ""}
+${(r.checks ?? []).map((c) => `<tr><td>${esc(c.name)}</td><td class="${c.ok ? "ok" : "bad"}">${c.ok ? "pass" : "FAIL"}: ${esc(c.detail)}</td></tr>`).join("")}
 <tr><td>Sandboxes left after teardown</td><td class="${r.leftoverSandboxes.length ? "bad" : "ok"}">${r.leftoverSandboxes.length ? esc(r.leftoverSandboxes.join(", ")) : "none"}</td></tr>
 </tbody></table>
 ${byMessage.size ? `<p>Mismatches, grouped:</p><div class="scroll"><table><thead><tr><th>First seen</th><th>Snapshots</th><th>Mismatch</th></tr></thead><tbody>${[...byMessage]
