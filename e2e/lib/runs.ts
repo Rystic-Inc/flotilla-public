@@ -1,4 +1,4 @@
-// The five runs. Each is a task for the coordinator and a script of
+// The six runs. Each is a task for the coordinator and a script of
 // what the driver does from outside, waiting on GitHub and Boat (never on flotilla).
 import { busyWorkers, type ReadabilityExpect } from "./checks.ts";
 import { isAlive } from "./truth.ts";
@@ -16,8 +16,21 @@ export interface RunContext {
   close: (n: number) => Promise<boolean>;
   kill: (sandbox: TruthSandbox) => Promise<boolean>;
   restartServer: (downMs: number) => Promise<void>;
+  /**
+   * Runs the flotilla CLI as a person's own machine runs it against their home box: its own HOME, no Boat
+   * key, and a config whose home box (`cloud`, the default target) is the run's page. Logged as a `cli` event.
+   */
+  cli: (args: string[]) => Promise<CliResult>;
+  /** `flotilla stop <boat>` from that machine, through the page; logged as a boat-kill of the sandbox, so the timing check judges it. */
+  stopFromCli: (sandbox: TruthSandbox) => Promise<boolean>;
   note: (detail: string) => void;
   sleep: (ms: number) => Promise<void>;
+}
+
+export interface CliResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
 }
 
 export interface RunScript {
@@ -119,6 +132,37 @@ async function settle(ctx: RunContext): Promise<void> {
   await ctx.sleep(75_000);
 }
 
+const MAC_GOAL = "Slugify shipped from the Mac";
+
+/** The boat's flotilla name (Boat's sandbox name carries the run's prefix). */
+const boatName = (s: TruthSandbox): string => s.labels["flotilla.name"] || s.name;
+
+/**
+ * From the person's machine, through the page: `work ls` finds the item the part's boat (or pull request) is
+ * on, `work set` writes a note on it and `work ls` reads the note back, then `flotilla stop` deletes the boat
+ * and Boat must show it gone. Any step that does not take ends the run as failed.
+ */
+export async function macWorkSetAndStop(ctx: RunContext, r: TruthReading, pr: TruthPr): Promise<void> {
+  const ls = async () => {
+    const out = await ctx.cli(["work", "ls", "--json"]);
+    if (out.code !== 0) throw new Error(`flotilla work ls from the Mac failed (${out.code}): ${out.stderr.trim().slice(-300)}`);
+    return JSON.parse(out.stdout) as { id: string; boats: string[]; pr?: { number: number }; notes?: string }[];
+  };
+  const alive = workers(r).filter((s) => isAlive(s));
+  const items = await ls();
+  const item = items.find((i) => i.pr?.number === pr.number) ?? items.find((i) => alive.some((s) => i.boats.includes(boatName(s))));
+  if (!item) throw new Error(`flotilla work ls from the Mac shows no item for PR #${pr.number} or its boat; it listed ${items.map((i) => i.id).join(", ") || "none"}`);
+  const sandbox = alive.find((s) => item.boats.includes(boatName(s))) ?? alive[0];
+  if (!sandbox) throw new Error(`no live boat to stop for item ${item.id}`);
+  const note = `e2e: set from the Mac CLI for PR #${pr.number}`;
+  const set = await ctx.cli(["work", "set", item.id, "--note", note]);
+  if (set.code !== 0) throw new Error(`flotilla work set ${item.id} from the Mac failed (${set.code}): ${set.stderr.trim().slice(-300)}`);
+  if ((await ls()).find((i) => i.id === item.id)?.notes !== note) throw new Error(`flotilla work set ${item.id} from the Mac did not change the page's item`);
+  ctx.note(`flotilla work set ${item.id} from the Mac changed the page's item`);
+  if (!(await ctx.stopFromCli(sandbox))) throw new Error(`flotilla stop ${boatName(sandbox)} from the Mac failed`);
+  await ctx.waitFor(`${sandbox.name} gone on Boat after flotilla stop`, (t) => !t.boat.error && !t.boat.sandboxes.some((s) => s.id === sandbox.id && isAlive(s)), 3 * MIN);
+}
+
 export const RUNS: Record<string, RunScript> = {
   normal: {
     name: "normal",
@@ -192,6 +236,33 @@ export const RUNS: Record<string, RunScript> = {
       await ctx.waitFor("a first open PR", (t) => open(t).length >= 1, 30 * MIN);
       await ctx.restartServer(30_000);
       await mergeParts(ctx, [SLUGIFY, WORDCOUNT], true, 20 * MIN);
+      await settle(ctx);
+    },
+  },
+
+  "mac-cli": {
+    name: "mac-cli",
+    title: "Mac CLI: work set and stop from a person's machine, through the page that stands in for the home box",
+    note: "The run's page stands in for the home box. A second flotilla CLI, with its own HOME and work items, no Boat key, and a config whose home box is the run's page (the default target), runs `flotilla work ls`, `flotilla work set` and `flotilla stop` while the part's pull request is open. The run fails unless `work set` changes the page's item and `stop` deletes the page's boat; the tree must then show the boat gone within 60 s, and the pull request merged.",
+    timeoutMin: 40,
+    task: (ctx) =>
+      [
+        `Outcome: 1 ${MAC_GOAL}`,
+        "",
+        `Repository ${ctx.repo} (private; boats get a GitHub token and clone it). Every pull request goes against the base branch \`${ctx.base}\`, never main.`,
+        "One part, one boat, launched with the claude agent (its default model and effort are already the cheap ones):",
+        "1. Slugify: make `npm run test:slugify` pass by implementing src/slugify.js. Change no other file. Open one pull request.",
+        "",
+        "Exactly one boat and one pull request. Boats never merge; a person merges. Once the pull request is open I stop the boat and merge it myself: do not launch another boat for it.",
+      ].join("\n"),
+    expect: { goal: MAC_GOAL, waitsOnMe: 0, notStarted: 0 },
+    script: async (ctx) => {
+      await ctx.ask(RUNS["mac-cli"].task(ctx));
+      await boatsAppear(ctx);
+      const r = await ctx.waitFor("an open PR for src/slugify.js", (t) => prsFor(t, SLUGIFY).some((p) => p.state === "open"), 30 * MIN, { files: true });
+      const pr = prsFor(r, SLUGIFY).find((p) => p.state === "open")!;
+      await macWorkSetAndStop(ctx, r, pr);
+      await mergeParts(ctx, [SLUGIFY], true, 10 * MIN);
       await settle(ctx);
     },
   },

@@ -511,3 +511,24 @@ test("the person is told when relay wakes pause the coordinator, and when a turn
   assert.equal(told.length, 2);
   assert.match(told[1], /woke the coordinator 12 times in ten minutes, so it has paused/);
 });
+
+test("ask says where the person's message is in the chat and whether it joined the running turn, so `flotilla ask` waits for the right turn", async () => {
+  const c = fakeCoordinator();
+  const channel = new CoordinatorChannel(c.send, Date.now, [], { steerDelayMs: 0 });
+  assert.deepEqual(channel.ask("plan it"), { seq: 1, joined: false });
+  await settle();
+  c.holdNext();
+  assert.deepEqual(channel.ask("and now this"), { seq: 6, joined: false });
+  await settle();
+  assert.equal(channel.busy, true);
+  // A running turn that takes the message: it is in that turn.
+  channel.steer = () => true;
+  assert.deepEqual(channel.ask("one more thing"), { seq: 8, joined: true });
+  // One that cannot take it: the message waits for its own turn.
+  channel.steer = () => false;
+  assert.deepEqual(channel.ask("after that"), { seq: 9, joined: false });
+  c.release();
+  await settle();
+  const kinds = channel.history.filter((e) => e.seq > 9).map((e) => e.kind);
+  assert.deepEqual(kinds, ["text", "done", "busy", "busy", "text", "done", "busy"], "the message's own turn starts after the running one ends");
+});

@@ -356,6 +356,8 @@ test("normal merges one PR per part, closes a second PR for a part, and fails wh
     },
     kill: async () => true,
     restartServer: async () => {},
+    cli: async () => ({ code: 0, stdout: "", stderr: "" }),
+    stopFromCli: async () => true,
     note: () => {},
     sleep: async () => {},
   });
@@ -364,4 +366,62 @@ test("normal merges one PR per part, closes a second PR for a part, and fails wh
   states.clear();
   done.length = 0;
   await assert.rejects(mergeParts(ctx(false), ["src/slugify.js", "src/wordcount.js"], true, 1000), /#103 \(src\/slugify.js\) could not be merged; this run needs every part merged/);
+});
+
+test("mac-cli finds the part's item through the Mac's CLI, sets it, reads it back, then stops its boat through the page", async () => {
+  const { macWorkSetAndStop, RUNS } = await import("../e2e/lib/runs.ts");
+  assert.ok(RUNS["mac-cli"], "the run is listed");
+  assert.deepEqual(RUNS["mac-cli"].expect, { goal: "Slugify shipped from the Mac", waitsOnMe: 0, notStarted: 0 });
+  const worker = { ...box("bx_w", "idle"), labels: { "flotilla.name": "slug-1" } };
+  const coord = box("bx_c", "idle", "coordinator");
+  const open = pr(7, "open", { files: ["src/slugify.js"] });
+  let notes: string | undefined;
+  let gone = false;
+  const calls: string[] = [];
+  const ctx = (opts: { setTakes: boolean; stopTakes: boolean }) => ({
+    repo: "o/r",
+    base: "run/x",
+    truth: async () => reading(T0, [open], [worker, coord]),
+    waitFor: async (label: string, pred: (r: TruthReading) => boolean) => {
+      calls.push(`wait ${label}`);
+      const r = reading(T0, [open], gone ? [coord] : [worker, coord]);
+      assert.ok(pred(r), label);
+      return r;
+    },
+    ask: async () => {},
+    merge: async () => true,
+    close: async () => true,
+    kill: async () => true,
+    restartServer: async () => {},
+    cli: async (args: string[]) => {
+      calls.push(`cli ${args.join(" ")}`);
+      if (args[0] === "work" && args[1] === "ls") return { code: 0, stdout: JSON.stringify([{ id: "wabc", boats: ["slug-1"], notes }]), stderr: "" };
+      if (args[0] === "work" && args[1] === "set") {
+        if (opts.setTakes) notes = args[4];
+        return { code: 0, stdout: "{}", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    },
+    stopFromCli: async (s: TruthSandbox) => {
+      calls.push(`stop ${s.labels["flotilla.name"]}`);
+      gone = opts.stopTakes;
+      return opts.stopTakes;
+    },
+    note: () => {},
+    sleep: async () => {},
+  });
+  await macWorkSetAndStop(ctx({ setTakes: true, stopTakes: true }), reading(T0, [open], [worker, coord]), open);
+  assert.deepEqual(calls, [
+    "cli work ls --json",
+    "cli work set wabc --note e2e: set from the Mac CLI for PR #7",
+    "cli work ls --json",
+    "stop slug-1",
+    "wait flt-e2e-x-bx_w gone on Boat after flotilla stop",
+  ]);
+  // A set that did not change the page's item, or a stop that did not take, fails the run.
+  notes = undefined;
+  gone = false;
+  await assert.rejects(macWorkSetAndStop(ctx({ setTakes: false, stopTakes: true }), reading(T0, [open], [worker, coord]), open), /did not change the page's item/);
+  notes = undefined;
+  await assert.rejects(macWorkSetAndStop(ctx({ setTakes: true, stopTakes: false }), reading(T0, [open], [worker, coord]), open), /flotilla stop slug-1 from the Mac failed/);
 });

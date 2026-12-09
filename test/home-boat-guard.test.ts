@@ -251,17 +251,27 @@ test("CLI: with no home boat, `flotilla launch` launches locally as before", asy
   }
 });
 
-test("CLI: with a home boat, `flotilla up`, bare `flotilla` and `flotilla ui` refuse; with --local the page starts", async () => {
+test("CLI: with a home boat, `flotilla up` and `flotilla ui` refuse, bare `flotilla` prints the home boat's status; with --local the page starts", async () => {
   const { dir, env } = sandbox(withHomeBoat());
   try {
     for (const [args, command] of [
       [["up", "--port", "0", "--no-open"], "up"],
-      [["--port", "0", "--no-open"], "up"],
       [["ui", "--port", "0"], "ui"],
     ] as const) {
       const r = await runCli([...args], env);
       assert.equal(r.code, 1, `flotilla ${args.join(" ")} should refuse; stderr:\n${r.stderr}`);
       assertRefusal(r.stderr, command);
+      assert.doesNotMatch(r.stderr, /flotilla ui: http/, "no page was started");
+    }
+    // Bare `flotilla` says how the home boat is (here, with no Boat key and no token, what the config knows) and starts nothing.
+    for (const args of [[], ["--port", "0", "--no-open"]]) {
+      const r = await runCli(args, env);
+      assert.equal(r.code, 0, `bare flotilla ${args.join(" ")} should print the status; stderr:\n${r.stderr}`);
+      assert.match(r.stdout, /^home boat: +rystic-home$/m);
+      assert.match(r.stdout, /^url: +https:\/\/rystic-home\.example\.test$/m);
+      assert.match(r.stdout, /this machine starts no page/);
+      assert.match(r.stdout, /flotilla ask <coordinator>/);
+      assert.match(r.stdout, /flotilla --local +start a page on this machine anyway/);
       assert.doesNotMatch(r.stderr, /flotilla ui: http/, "no page was started");
     }
     for (const args of [

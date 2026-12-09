@@ -7,10 +7,14 @@ import { GOAL_MAX, SYSTEM_PROMPT, coordinatorSystemPrompt, goalText, isGoalSet, 
 import { goalGated } from "../src/mcp.ts";
 import { goalTool, type FleetTool } from "../src/tools.ts";
 
-test("a goal is 1 to 17 characters with its spaces tidied", () => {
-  assert.equal(GOAL_MAX, 17);
+test("a goal is 1 to 60 characters with its spaces tidied", () => {
+  assert.equal(GOAL_MAX, 60);
   assert.equal(goalText("  Checkout   shipped "), "Checkout shipped");
-  assert.equal(goalText("Docs site is live!"), undefined, "18 characters");
+  assert.equal(goalText("Docs site is live!"), "Docs site is live!", "18 characters is a goal now");
+  const sixty = "Billing exports reach every customer as CSV and as JSON too";
+  assert.equal(sixty.length + 1, 60);
+  assert.equal(goalText(sixty + "!"), sixty + "!", "60 characters");
+  assert.equal(goalText(sixty + "!!"), undefined, "61 characters");
   assert.equal(goalText("   "), undefined);
   assert.equal(goalText(3), undefined);
 });
@@ -35,18 +39,18 @@ test("goal_set starts a goal, marks it met, keeps when it was set, and starts ag
   assert.deepEqual(nextGoal(met, { goal: "Checkout shipped" }, 250), met, "met stays met unless the call says otherwise");
   assert.equal(nextGoal(met, { met: true }, 300), undefined, "goal_set refuses a call with no goal, so it changes nothing");
   assert.deepEqual(nextGoal(met, { goal: "Refunds shipped" }, 400), { text: "Refunds shipped", setAt: 400 }, "a new scope is a new goal");
-  assert.equal(nextGoal(set, { goal: "This is far too long a goal" }, 500), undefined);
+  assert.equal(nextGoal(set, { goal: "This is far too long a goal for one box in the tree, even at sixty" }, 500), undefined);
   assert.equal(nextGoal(undefined, { met: true }, 500), undefined);
 });
 
 test("the coordinator is told to set its goal before launching, and goal_set refuses a long one", async () => {
   assert.match(SYSTEM_PROMPT, /before you launch anything, call goal_set/);
-  assert.match(SYSTEM_PROMPT, /17 characters or fewer/);
+  assert.match(SYSTEM_PROMPT, /60 characters or fewer/);
   assert.match(SYSTEM_PROMPT, /Outcome: <#> <text>/);
   const seen: unknown[] = [];
   const tool = goalTool((a) => seen.push(a));
   assert.deepEqual(await tool.run(undefined as never, { goal: "Checkout shipped" }), { goal: "Checkout shipped" });
-  await assert.rejects(tool.run(undefined as never, { goal: "This is far too long a goal" }), /1 to 17 characters/);
+  await assert.rejects(tool.run(undefined as never, { goal: "This is far too long a goal for one box in the tree, even at sixty" }), /1 to 60 characters/);
   assert.deepEqual(seen, [{ goal: "Checkout shipped" }]);
 });
 
@@ -63,7 +67,7 @@ test("a cloud coordinator's flotilla mcp refuses fleet_launch until goal_set, an
   assert.deepEqual(tools.map((t) => t.name), ["goal_set", "fleet_launch"]);
   const run = (name: string, a: unknown) => tools.find((t) => t.name === name)!.run(undefined as never, a);
   await assert.rejects(run("fleet_launch", { name: "alpha" }), /set your goal with goal_set before launching/);
-  await assert.rejects(run("goal_set", { goal: "This is far too long a goal" }), /1 to 17/);
+  await assert.rejects(run("goal_set", { goal: "This is far too long a goal for one box in the tree, even at sixty" }), /1 to 60/);
   assert.equal(existsSync(marker), false);
   await run("goal_set", { goal: "Checkout shipped" });
   assert.deepEqual(await run("fleet_launch", { name: "alpha" }), { boat: "alpha" });

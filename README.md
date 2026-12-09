@@ -72,7 +72,26 @@ As tools for an agent you already use (this is what the page's coordinator calls
 
 ## Run it in the cloud
 
-Keep the coordinator, web page, mailbox bridge, usage ledger, and Slack check-ins running even when your laptop is asleep: `flotilla cloud up` launches (or resumes) a long-lived Boat "home" sandbox under a systemd supervisor, protected by a scoped Boat key, Boat's AI proxy, and a random auth token kept in your local secret store. Run `flotilla cloud open` for your browser URL (or `--forward` for an SSH tunnel), `flotilla cloud status` to check health, and `flotilla cloud down` to stop it while preserving state on its Boat disk snapshot (`--delete` removes it permanently). Pass `--remote` on CLI commands (`flotilla --remote ls`, `launch`, `tell`, `prompt`) or run `flotilla cloud use remote` to target the cloud instance by default. While a home boat is configured, `flotilla up`, `flotilla ui` and `flotilla launch` refuse to start a second page, coordinator or boat on your machine and say how to reach the home boat instead (`flotilla up --remote` opens its page); pass `--local` to start locally anyway.
+Keep the coordinator, web page, mailbox bridge, usage ledger, and Slack check-ins running even when your laptop is asleep: `flotilla cloud up` launches (or resumes) a long-lived Boat "home" sandbox under a systemd supervisor, protected by a scoped Boat key, Boat's AI proxy, and a random auth token kept in your local secret store. Run `flotilla cloud open` for your browser URL (or `--forward` for an SSH tunnel), `flotilla cloud status` to check health, and `flotilla cloud down` to stop it while preserving state on its Boat disk snapshot (`--delete` removes it permanently). Pass `--remote` on CLI commands (`flotilla --remote ls`, `launch`, `tell`, `prompt`, `stop`, `work`) or run `flotilla cloud use remote` to target the cloud instance by default. While a home boat is configured, `flotilla up`, `flotilla ui` and `flotilla launch` refuse to start a second page, coordinator or boat on your machine and say how to reach the home boat instead (`flotilla up --remote` opens its page), and bare `flotilla` prints the home boat's status, its coordinators and what to run next; pass `--local` to start locally anyway.
+
+From your machine, with the home boat as the default (`flotilla cloud use remote`), these go through the home boat's page, with no `curl` and no admin key:
+
+```bash
+flotilla work ls                               # the home boat's work items (--local: this machine's)
+flotilla work set w1a2b3c --state you --note "waiting on legal"
+flotilla work attach my-hand-boat w1a2b3c      # put a boat launched by hand on an item
+flotilla stop my-boat                          # the home boat deletes the boat it launched
+flotilla ask Checkout "Is the refund PR merged?"   # write to a coordinator (id or name); prints the reply, ends with the turn
+flotilla chat Checkout                         # its last turns; follows a running one to its end
+flotilla cloud open --tree                     # the work tree, signed in
+flotilla cloud open --read-only                # a link that can only view the tree: one to paste in Slack
+```
+
+Boat lets only the key that made a boat delete it. A home boat's scoped key that `cloud up` replaces (when it is about to expire) stays on the home boat in `~/.config/flotilla/secrets/boat-keys/`, so the boats it made are still deleted with it, and `cloud down --delete` revokes it with the box.
+
+Each home boat's tokens are kept in your secret store under its own name (`cloud-<name>`), so `flotilla cloud up <another name>` makes a second box without touching the first one's tokens; it never reuses the box saved under another name. This machine then points at the new box and keeps the first one's settings: `flotilla cloud use <name>` points back (nothing on either box changes), and `flotilla cloud down --delete` on the new box points back at the one before it.
+
+The read-only link carries a token made from the access token (so the page needs no new secret, and a new access token makes a new link). It signs a browser in to `/tree`, `/api/tree` and its stream only; every other page and API call answers 403. The access-token link from `flotilla cloud open` stays a full-control password.
 
 To move to another home box, run `flotilla cloud move <from> <to>`, naming each box as `flotilla cloud up` named it (or by its sandbox id). Add `--dry-run` first to see the plan without changing anything. Both boxes must be running. The move:
 
@@ -391,7 +410,9 @@ Rystic UI, network hosts, or boat setup are added.
 ## Coordinators
 
 A coordinator is a Claude agent whose only tools are the fleet's and the
-relay's. The page runs as many as you like side by side, one tab each, and each
+relay's. Besides the page, `flotilla ask <coordinator> "…"` writes to one from a terminal
+and prints its reply until the turn ends, and `flotilla chat <coordinator>` reads its
+chat; both use the home boat's page when one is configured, else this machine's. The page runs as many as you like side by side, one tab each, and each
 has its own conversation, its own account and its own boats. **+ New ▾** opens
 the menu to start either a **Local coordinator** (runs in this process on your
 machine) or a **Cloud coordinator** (runs in its own Boat sandbox); it takes its
@@ -450,7 +471,7 @@ A coordinator steers only its own boats and those with no coordinator:
 `all: true`. You, from the page or a terminal, can act on any boat.
 
 Each coordinator sets its own **goal** from its first task, with no one asked:
-what will exist when the work is done, named as its end state in 17 characters
+what will exist when the work is done, named as its end state in 60 characters
 or fewer ("Checkout shipped"). It calls `goal_set` before its first launch (its
 `fleet_launch` is refused until it has one, on the page or in a cloud
 coordinator's sandbox), sets it again when the scope changes, and marks it met
@@ -606,7 +627,10 @@ flotilla work                                  # every item, its state, boats an
 flotilla work add "Checkout page" --group Checkout
 flotilla work set w1a2b3c --state done --note "no PR needed"
 flotilla launch api --agent claude --item w1a2b3c --task "…"
+flotilla work attach api w1a2b3c               # a boat launched without --item goes on it afterwards
 ```
+
+With a home boat, add `--remote` (or run `flotilla cloud use remote`) and these read and change the home boat's items instead of this machine's.
 
 ### The work tree
 
@@ -620,7 +644,8 @@ changed flashes. The rules for every box are in
 [`docs/work-tree/DISPLAY-RULES.md`](docs/work-tree/DISPLAY-RULES.md).
 
 - `/tree` on the page is live: it updates within seconds of a change, and after a restart
-  of the server. `flotilla cloud open --tree` opens it on the cloud page.
+  of the server. `flotilla cloud open --tree` opens it on the cloud page, and
+  `flotilla cloud open --read-only` prints a link that can only view it.
 - `GET /api/tree` (and `flotilla tree --json`) gives the rows as JSON.
 - `flotilla tree --html > tree.html` writes the same page with the tree in it. It opens
   with no server, shows finished work, and ends with the tree as plain text.

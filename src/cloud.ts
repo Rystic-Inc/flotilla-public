@@ -2,7 +2,7 @@
 // bridge, usage tracking, and Slack check-ins) on a long-lived Boat "home"
 // sandbox under a systemd supervisor, and drive it from your laptop.
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { BoatError, type NetworkPolicy, type Sandbox } from "./boat.ts";
 import { ACCOUNT_NAME_RE, defaultStore, type SecretStore } from "./accounts.ts";
 import { quietly } from "./audit.ts";
@@ -12,6 +12,7 @@ import { loadEnv, resolveSecret } from "./env.ts";
 import {
   BOAT_PROXY_SENTINEL,
   FLOTILLA_BUNDLE_FILE,
+  FORMER_BOAT_KEYS_DIR,
   LAUNCH_KEY_ACTIONS,
   bundleLocalFlotilla,
   installFlotilla,
@@ -22,7 +23,7 @@ import {
   type Fleet,
 } from "./fleet.ts";
 import { loadRelayState, type RelayState } from "./relay/relaycast.ts";
-import { RemoteClient } from "./remote.ts";
+import { RemoteClient, treeViewToken } from "./remote.ts";
 import { findRysticAccount, isRysticEnabled } from "./simulators.ts";
 
 export const CLOUD_LABEL = "flotilla.cloud";
@@ -54,6 +55,43 @@ const CLOUD_TYPES: readonly string[] = ["small", "default", "large", "xlarge"];
 /** Boat API scopes granted to the cloud home boat: launch/operate its own worker boats, never admin or network widening. */
 export function cloudKeyActions(config: Pick<Config, "rystic">): string[] {
   return isRysticEnabled(config) ? [...LAUNCH_KEY_ACTIONS, "host"] : [...LAUNCH_KEY_ACTIONS];
+}
+
+/**
+ * The secret-store account a home box's tokens are kept under on this machine: one per box (`cloud-<name>`),
+ * so bringing up a second box never overwrites the first one's tokens. A long name is cut and given a hash.
+ */
+export function cloudSecretOwner(name: string): string {
+  const owner = `cloud-${name}`;
+  return owner.length <= 40 ? owner : `cloud-${name.slice(0, 26).replace(/-+$/, "")}-${createHash("sha256").update(name).digest("hex").slice(0, 7)}`;
+}
+
+/** The name a cloud block is for: the one `cloud up` gave it, else the default. */
+export function cloudBoxName(cloud: CloudConfig): string {
+  return cloud.name ?? CLOUD_HOME_NAME;
+}
+
+/** What this machine has saved about the home box of this name: the current block when it is that box, else the one kept for it. */
+export function savedCloud(config: Pick<Config, "cloud" | "cloudBoxes">, name: string): CloudConfig | undefined {
+  if (config.cloud && (config.cloud.sandboxId || config.cloud.url) && cloudBoxName(config.cloud) === name) return config.cloud;
+  return config.cloudBoxes?.[name];
+}
+
+/**
+ * Points this machine at a home box: `next` becomes `cloud`, and the box `cloud` named before, when it is
+ * another one, is kept in `cloudBoxes` (with its tokens) so `cloud use <name>` can point back at it.
+ */
+export function useCloud(config: Pick<Config, "cloud" | "cloudBoxes">, next: CloudConfig): void {
+  const prev = config.cloud;
+  const boxes: Record<string, CloudConfig> = { ...config.cloudBoxes };
+  if (prev && (prev.sandboxId || prev.url) && cloudBoxName(prev) !== cloudBoxName(next)) {
+    const { defaultRemote: _d, ...kept } = prev;
+    boxes[cloudBoxName(prev)] = kept;
+  }
+  delete boxes[cloudBoxName(next)];
+  config.cloud = next;
+  if (Object.keys(boxes).length) config.cloudBoxes = boxes;
+  else delete config.cloudBoxes;
 }
 
 /** Splits Boat's hosted port URL (`https://<sub-port>.on.boat.dev?_token=...`) into its base origin and edge token. */
@@ -432,12 +470,17 @@ function isKeyExpiringSoon(expiresAt?: string, withinMs = 24 * 3600_000): boolea
   return Number.isFinite(t) && t - Date.now() < withinMs;
 }
 
+/**
+ * The home box of this name: the one this machine saved for that name, else the one Boat lists with that
+ * name. The box saved for another name is never taken for this one, so `cloud up <new name>` makes a new box.
+ */
 async function findExistingHomeBoat(fleet: Fleet, name: string): Promise<Sandbox | undefined> {
-  const savedId = fleet.config.cloud?.sandboxId;
+  const savedId = savedCloud(fleet.config, name)?.sandboxId;
   if (savedId) {
     try {
       const sb = await fleet.boat.get(savedId);
-      if (sb.state !== "deleted") return sb;
+      const labelled = sb.labels?.[CLOUD_NAME_LABEL];
+      if (sb.state !== "deleted" && (!labelled || labelled === name)) return sb;
     } catch (e) {
       if (!(e instanceof BoatError && e.status === 404)) throw e;
     }
@@ -529,6 +572,21 @@ async function resizeHomeBoat(
     return { sandbox: await fleet.boat.waitReady(sb.id), resized: false };
   }
   return { sandbox: await fleet.boat.waitReady(sb.id), resized: true };
+}
+
+/**
+ * A command that puts a new scoped Boat key on the home boat and keeps the one it replaces in
+ * FORMER_BOAT_KEYS_DIR (named by its id), where the home boat's fleet finds it to delete the boats it made.
+ */
+export function cloudReplaceKeyScript(b64Key: string, formerKeyId?: string): string {
+  const keep = (formerKeyId ?? "").replace(/[^A-Za-z0-9_-]/g, "") || "former";
+  const dir = FORMER_BOAT_KEYS_DIR;
+  return [
+    "set -e",
+    `mkdir -p ${dir} && chmod 700 ~/.config/flotilla/secrets ${dir}`,
+    `if [ -s ${CLOUD_BOAT_KEY_FILE} ]; then cp ${CLOUD_BOAT_KEY_FILE} ${dir}/${keep}.$(date +%s) && chmod 600 ${dir}/${keep}.*; fi`,
+    `printf '%s' '${b64Key}' | base64 -d > ${CLOUD_BOAT_KEY_FILE}.new && chmod 600 ${CLOUD_BOAT_KEY_FILE}.new && mv ${CLOUD_BOAT_KEY_FILE}.new ${CLOUD_BOAT_KEY_FILE}`,
+  ].join("\n");
 }
 
 /** A command that sets `boat.maxBoats` in the home boat's config, leaving the rest of the config as it is. */
@@ -624,6 +682,10 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
   const warnings: string[] = [];
 
   const existing = await findExistingHomeBoat(fleet, name);
+  // What this machine saved about this box (its tokens and key); another box's is never used, nor dropped.
+  const saved = savedCloud(config, name);
+  const owner = cloudSecretOwner(name);
+  const sameRef = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
   // Reuse or resume an existing home boat while keeping all disk state intact.
   if (existing && (LIVE_STATES.has(existing.state) || ARCHIVED_STATES.has(existing.state))) {
@@ -674,9 +736,9 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     // Reuse the stored auth token if available; otherwise rotate it cleanly on both sides.
     let authToken = "";
     let rotatedAuth = false;
-    if (config.cloud?.authToken) {
+    if (saved?.authToken) {
       try {
-        authToken = resolveSecret(config.cloud.authToken, env).trim();
+        authToken = resolveSecret(saved.authToken, env).trim();
       } catch {
         // Stored token missing locally; mint a fresh one below.
       }
@@ -686,9 +748,12 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
       rotatedAuth = true;
     }
 
-    // Refresh the home boat's scoped Boat API key if expired or expiring soon.
-    let keyId = config.cloud?.keyId ?? sandbox.labels?.[CLOUD_KEY_LABEL];
-    let keyExpiresAt = config.cloud?.keyExpiresAt;
+    // Refresh the home boat's scoped Boat API key if expired or expiring soon. The key it replaces stays on the
+    // home boat (Boat lets only the key that made a boat delete it, so its boats are deleted with it) until
+    // it expires or `cloud down --delete` revokes it.
+    let keyId = saved?.keyId ?? sandbox.labels?.[CLOUD_KEY_LABEL];
+    let keyExpiresAt = saved?.keyExpiresAt;
+    let formerKeyIds = saved?.formerKeyIds ?? [];
     if (isKeyExpiringSoon(keyExpiresAt)) {
       try {
         const scoped = await fleet.boat.createScopedApiKey({
@@ -697,12 +762,13 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
           actions: cloudKeyActions(config),
         });
         const b64Key = Buffer.from(scoped.secret + "\n", "utf8").toString("base64");
-        await fleet.boat.exec(
-          sandbox.id,
-          `mkdir -p ~/.config/flotilla/secrets && chmod 700 ~/.config/flotilla/secrets && printf '%s' '${b64Key}' | base64 -d > ${CLOUD_BOAT_KEY_FILE} && chmod 600 ${CLOUD_BOAT_KEY_FILE}`,
-          30,
-        );
-        if (keyId && keyId !== scoped.id) await fleet.boat.revokeApiKey(keyId).catch(() => {});
+        // The command holds the new key, so it is left out of the audit log.
+        const wrote = await quietly(() => fleet.boat.exec(sandbox.id, cloudReplaceKeyScript(b64Key, keyId), 30));
+        if (wrote.exitCode !== 0) {
+          await fleet.boat.revokeApiKey(scoped.id).catch(() => {});
+          throw new Error(`writing it on the home boat failed: ${(wrote.stderr || wrote.stdout).trim().slice(-300)}`);
+        }
+        if (keyId && keyId !== scoped.id) formerKeyIds = [...new Set([...formerKeyIds, keyId])];
         keyId = scoped.id;
         keyExpiresAt = scoped.expiresAt ?? undefined;
       } catch (e) {
@@ -731,26 +797,29 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
 
     await waitForRemoteHealth(origin, authToken, hostToken, fetchImpl, opts.healthTimeoutMs, opts.healthPollMs);
 
-    const prevAuth = config.cloud?.authToken;
-    const prevHost = config.cloud?.hostToken;
-    const authRef = rotatedAuth || !prevAuth ? store.put("cloud", "FLOTILLA_CLOUD_TOKEN", authToken) : prevAuth;
-    const hostRef = hostToken ? store.put("cloud", "FLOTILLA_CLOUD_HOST_TOKEN", hostToken) : prevHost;
-    if (prevAuth && JSON.stringify(prevAuth) !== JSON.stringify(authRef)) store.drop(prevAuth);
-    if (prevHost && hostRef && JSON.stringify(prevHost) !== JSON.stringify(hostRef)) store.drop(prevHost);
+    // This box's tokens go under its own name in the secret store; only this box's older entries are dropped.
+    const prevAuth = saved?.authToken;
+    const prevHost = saved?.hostToken;
+    const authRef = rotatedAuth || !prevAuth ? store.put(owner, "FLOTILLA_CLOUD_TOKEN", authToken) : prevAuth;
+    const hostRef = hostToken ? store.put(owner, "FLOTILLA_CLOUD_HOST_TOKEN", hostToken) : prevHost;
+    if (prevAuth && !sameRef(prevAuth, authRef)) store.drop(prevAuth);
+    if (prevHost && hostRef && !sameRef(prevHost, hostRef)) store.drop(prevHost);
 
-    config.cloud = {
-      ...config.cloud,
+    const defaultRemote = opts.defaultRemote ?? config.cloud?.defaultRemote;
+    useCloud(config, {
+      ...saved,
       sandboxId: sandbox.id,
       name,
       url: origin,
       port,
       ...(keyId ? { keyId } : {}),
       ...(keyExpiresAt ? { keyExpiresAt } : {}),
+      ...(formerKeyIds.length ? { formerKeyIds } : {}),
       authToken: authRef,
       ...(hostRef ? { hostToken: hostRef } : {}),
-      ...(opts.defaultRemote !== undefined ? { defaultRemote: opts.defaultRemote } : {}),
+      ...(defaultRemote !== undefined ? { defaultRemote } : {}),
       ...(maxBoats !== undefined ? { maxBoats } : {}),
-    };
+    });
     save(config);
 
     return {
@@ -962,13 +1031,15 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     log(`Waiting for cloud Flotilla at ${origin}...`);
     await waitForRemoteHealth(origin, authToken, hostToken, fetchImpl, opts.healthTimeoutMs, opts.healthPollMs);
 
-    const prevAuth = config.cloud?.authToken;
-    const prevHost = config.cloud?.hostToken;
-    const authRef = store.put("cloud", "FLOTILLA_CLOUD_TOKEN", authToken);
-    const hostRef = hostToken ? store.put("cloud", "FLOTILLA_CLOUD_HOST_TOKEN", hostToken) : undefined;
-    if (prevAuth && JSON.stringify(prevAuth) !== JSON.stringify(authRef)) store.drop(prevAuth);
-    if (prevHost && (!hostRef || JSON.stringify(prevHost) !== JSON.stringify(hostRef))) store.drop(prevHost);
+    // A new box's tokens go under its own name; what was saved for a gone box of this name is dropped, another box's is kept.
+    const prevAuth = saved?.authToken;
+    const prevHost = saved?.hostToken;
+    const authRef = store.put(owner, "FLOTILLA_CLOUD_TOKEN", authToken);
+    const hostRef = hostToken ? store.put(owner, "FLOTILLA_CLOUD_HOST_TOKEN", hostToken) : undefined;
+    if (prevAuth && !sameRef(prevAuth, authRef)) store.drop(prevAuth);
+    if (prevHost && (!hostRef || !sameRef(prevHost, hostRef))) store.drop(prevHost);
 
+    const defaultRemote = opts.defaultRemote ?? config.cloud?.defaultRemote;
     const cloud: CloudConfig = {
       sandboxId: ready.id,
       name,
@@ -978,10 +1049,10 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
       ...(scoped.expiresAt ? { keyExpiresAt: scoped.expiresAt } : {}),
       authToken: authRef,
       ...(hostRef ? { hostToken: hostRef } : {}),
-      ...(opts.defaultRemote !== undefined ? { defaultRemote: opts.defaultRemote } : {}),
+      ...(defaultRemote !== undefined ? { defaultRemote } : {}),
       ...(maxBoats !== undefined ? { maxBoats } : {}),
     };
-    config.cloud = cloud;
+    useCloud(config, cloud);
     save(config);
 
     return {
@@ -1092,6 +1163,28 @@ export interface CloudDownResult {
   sandboxId?: string;
   name?: string;
   snapshot?: string;
+  /** After a delete, the home box this machine points at again: the one it pointed at before `cloud up` named the deleted one. */
+  restored?: string;
+}
+
+/** Forgets the current home box after it is deleted, pointing this machine back at the box it pointed at before, if one is kept. */
+function forgetCloud(config: Config): string | undefined {
+  const defaultRemote = config.cloud?.defaultRemote;
+  const back = Object.keys(config.cloudBoxes ?? {}).at(-1);
+  if (!back) {
+    delete config.cloud;
+    return undefined;
+  }
+  const kept = config.cloudBoxes![back];
+  delete config.cloudBoxes![back];
+  if (!Object.keys(config.cloudBoxes!).length) delete config.cloudBoxes;
+  config.cloud = { ...kept, ...(defaultRemote !== undefined ? { defaultRemote } : {}) };
+  return back;
+}
+
+/** Revokes the home boat's scoped key and the keys it replaced (they stayed on the home boat to delete the boats they made). */
+async function revokeCloudKeys(fleet: Fleet, keyIds: (string | undefined)[]): Promise<void> {
+  for (const id of new Set(keyIds.filter((k): k is string => Boolean(k)))) await fleet.boat.revokeApiKey(id).catch(() => {});
 }
 
 /** Stops the cloud home boat (preserving its Boat disk snapshot) or deletes it with `--delete`. */
@@ -1105,11 +1198,12 @@ export async function cloudDown(fleet: Fleet, opts: CloudDownOptions = {}): Prom
 
   if (!sb) {
     if (opts.delete && cloud) {
-      if (cloud.keyId) await fleet.boat.revokeApiKey(cloud.keyId).catch(() => {});
+      await revokeCloudKeys(fleet, [cloud.keyId, ...(cloud.formerKeyIds ?? [])]);
       if (cloud.authToken) store.drop(cloud.authToken);
       if (cloud.hostToken) store.drop(cloud.hostToken);
-      delete config.cloud;
+      const restored = forgetCloud(config);
       save(config);
+      return { action: "none", ...(restored ? { restored } : {}) };
     }
     return { action: "none" };
   }
@@ -1127,12 +1221,12 @@ export async function cloudDown(fleet: Fleet, opts: CloudDownOptions = {}): Prom
   if (opts.delete) {
     const keyId = cloud?.keyId ?? sb.labels?.[CLOUD_KEY_LABEL];
     await fleet.boat.delete(sb.id);
-    if (keyId) await fleet.boat.revokeApiKey(keyId).catch(() => {});
+    await revokeCloudKeys(fleet, [keyId, ...(cloud?.formerKeyIds ?? [])]);
     if (cloud?.authToken) store.drop(cloud.authToken);
     if (cloud?.hostToken) store.drop(cloud.hostToken);
-    delete config.cloud;
+    const restored = forgetCloud(config);
     save(config);
-    return { action: "deleted", sandboxId: sb.id, name };
+    return { action: "deleted", sandboxId: sb.id, name, ...(restored ? { restored } : {}) };
   }
 
   if (!ARCHIVED_STATES.has(sb.state)) {
@@ -1141,13 +1235,19 @@ export async function cloudDown(fleet: Fleet, opts: CloudDownOptions = {}): Prom
   return { action: "stopped", sandboxId: sb.id, name, ...(snapshotName ? { snapshot: snapshotName } : {}) };
 }
 
-/** Resolves the browser open URL for the configured cloud home boat. */
-export function resolveCloudOpen(config: Pick<Config, "cloud" | "envFiles">, path = "/"): {
+/**
+ * Resolves the browser open URL for the configured cloud home boat. `readOnly` makes a link to the work tree
+ * that signs a browser in to view the tree and nothing else (see `treeViewToken`), so it can be shared.
+ */
+export function resolveCloudOpen(config: Pick<Config, "cloud" | "envFiles">, path = "/", opts: { readOnly?: boolean } = {}): {
   url: string;
   openUrl: string;
   sandboxId?: string;
   port: number;
   authToken: string;
+  /** The token the link carries: the access token, or the read-only tree token. */
+  linkToken: string;
+  path: string;
 } {
   const cloud = config.cloud;
   if (!cloud?.url || !cloud.authToken) {
@@ -1156,13 +1256,42 @@ export function resolveCloudOpen(config: Pick<Config, "cloud" | "envFiles">, pat
   const env = loadEnv(config.envFiles);
   const authToken = resolveSecret(cloud.authToken, env).trim();
   const hostToken = cloud.hostToken ? resolveSecret(cloud.hostToken, env).trim() : undefined;
+  const page = opts.readOnly ? "/tree" : path;
+  const linkToken = opts.readOnly ? treeViewToken(authToken) : authToken;
   return {
     url: cloud.url,
-    openUrl: buildCloudOpenUrl(cloud.url, authToken, hostToken, path),
+    openUrl: buildCloudOpenUrl(cloud.url, linkToken, hostToken, page),
     sandboxId: cloud.sandboxId,
     port: cloud.port ?? CLOUD_DEFAULT_PORT,
     authToken,
+    linkToken,
+    path: page,
   };
+}
+
+/** What `flotilla cloud open` says beside the link it prints. */
+export function cloudOpenNote(readOnly: boolean): string {
+  return readOnly
+    ? "This link can only view the work tree: it signs a browser in to /tree and nothing else, so it can be shared (it changes when the access token does)."
+    : "Treat this URL like a password; the token in the #fragment signs your browser in and is cleared from the address bar. For a link to share, use `flotilla cloud open --read-only`.";
+}
+
+/** The lines `flotilla cloud status` prints. */
+export function cloudStatusLines(s: CloudStatusResult): string[] {
+  if (!s.configured) return ["no cloud Flotilla instance configured. Start one with `flotilla cloud up`."];
+  return [
+    `home boat:    ${s.name} (${s.sandboxId ?? "unknown"})`,
+    `state:        ${s.state}${s.type ? ` (${s.type})` : ""}`,
+    ...(s.url ? [`url:          ${s.url}`] : []),
+    ...(s.expiresAt !== undefined ? [`auto-stop:    ${s.expiresAt ?? "off (runs until stopped)"}`] : []),
+    ...(s.healthy !== undefined
+      ? [
+          `service:      ${s.healthy ? `healthy (${s.coordinators ?? 0} coordinator${s.coordinators === 1 ? "" : "s"}, ${s.boats ?? 0} boat${s.boats === 1 ? "" : "s"}, ${s.relayMode ?? "mailbox"})` : `unreachable (${s.healthError})`}`,
+        ]
+      : []),
+    `cli default:  ${s.defaultRemote ? "remote" : "local"}`,
+    `persistence:  Boat disk snapshot${s.snapshot ? ` + saved snapshot ${s.snapshot}` : " (14+ days after stop)"}`,
+  ];
 }
 
 /** CLI handler for `flotilla cloud <up|status|down|open|use|move>`. */
@@ -1202,21 +1331,7 @@ export async function cloudCommand(
     case undefined: {
       const s = await cloudStatus(fleet);
       if (values.json) return out(JSON.stringify(s, null, 2));
-      if (!s.configured) {
-        out("no cloud Flotilla instance configured. Start one with `flotilla cloud up`.");
-        return;
-      }
-      out(`home boat:    ${s.name} (${s.sandboxId ?? "unknown"})`);
-      out(`state:        ${s.state}${s.type ? ` (${s.type})` : ""}`);
-      if (s.url) out(`url:          ${s.url}`);
-      if (s.expiresAt !== undefined) out(`auto-stop:    ${s.expiresAt ?? "off (runs until stopped)"}`);
-      if (s.healthy !== undefined) {
-        out(
-          `service:      ${s.healthy ? `healthy (${s.coordinators ?? 0} coordinator${s.coordinators === 1 ? "" : "s"}, ${s.boats ?? 0} boat${s.boats === 1 ? "" : "s"}, ${s.relayMode ?? "mailbox"})` : `unreachable (${s.healthError})`}`,
-        );
-      }
-      out(`cli default:  ${s.defaultRemote ? "remote" : "local"}`);
-      out(`persistence:  Boat disk snapshot${s.snapshot ? ` + saved snapshot ${s.snapshot}` : " (14+ days after stop)"}`);
+      for (const line of cloudStatusLines(s)) out(line);
       return;
     }
     case "down": {
@@ -1225,20 +1340,22 @@ export async function cloudCommand(
         snapshot: values.snapshot,
       });
       if (values.json) return out(JSON.stringify(r, null, 2));
-      if (r.action === "none") return out("no cloud home boat found.");
+      const back = r.restored ? ` This machine points at home boat ${r.restored} again.` : "";
+      if (r.action === "none") return out(`no cloud home boat found.${back}`);
       if (r.action === "deleted") {
-        return out(`deleted cloud home boat ${r.name} (${r.sandboxId}), revoked its scoped Boat key, and cleared local cloud tokens.`);
+        return out(`deleted cloud home boat ${r.name} (${r.sandboxId}), revoked its scoped Boat key, and cleared its local tokens.${back}`);
       }
       out(`stopped cloud home boat ${r.name} (${r.sandboxId}). State is kept in Boat's disk snapshot${r.snapshot ? ` and saved snapshot ${r.snapshot}` : ""}; run \`flotilla cloud up\` to resume.`);
       return;
     }
     case "open": {
-      const page = values.tree ? "/tree" : "/";
-      const resolved = resolveCloudOpen(fleet.config, page);
+      const readOnly = Boolean(values["read-only"]);
+      const resolved = resolveCloudOpen(fleet.config, values.tree ? "/tree" : "/", { readOnly });
+      const page = resolved.path;
       if (values.forward) {
         if (!resolved.sandboxId) throw new Error("cloud sandboxId is missing; run `flotilla cloud up`");
         const localPort = values.port !== undefined ? Number(values.port) : resolved.port;
-        const localUrl = `http://127.0.0.1:${localPort}${page}#token=${encodeURIComponent(resolved.authToken)}`;
+        const localUrl = `http://127.0.0.1:${localPort}${page}#token=${encodeURIComponent(resolved.linkToken)}`;
         out(`forwarding 127.0.0.1:${localPort} -> ${resolved.sandboxId}:${resolved.port} via boat ssh...`);
         out(localUrl);
         if (!values["no-open"]) openBrowser(localUrl);
@@ -1252,7 +1369,7 @@ export async function cloudCommand(
         return;
       }
       out(resolved.openUrl);
-      err("Treat this URL like a password; the token in the #fragment signs your browser in and is cleared from the address bar.");
+      err(cloudOpenNote(readOnly));
       if (!values["no-open"]) openBrowser(resolved.openUrl);
       return;
     }
@@ -1266,19 +1383,36 @@ export async function cloudCommand(
       return;
     }
     case "use": {
-      const target = rest[0]?.toLowerCase();
-      if (target !== "remote" && target !== "local") {
-        throw new Error("usage: flotilla cloud use <remote|local>");
-      }
-      if (target === "remote" && !fleet.config.cloud?.url) {
-        throw new Error("no cloud Flotilla instance is configured; run `flotilla cloud up` first");
-      }
-      fleet.config.cloud = { ...fleet.config.cloud, defaultRemote: target === "remote" };
+      out(cloudUse(fleet.config, rest[0]));
       saveConfig(fleet.config);
-      out(`CLI commands now target ${target} Flotilla by default${target === "remote" ? " (override with --local)" : " (override with --remote)"}.`);
       return;
     }
     default:
       throw new Error("usage: flotilla cloud <up|status|down|open|use|move>");
   }
+}
+
+/**
+ * `flotilla cloud use <remote|local|name>`: whether CLI commands target the home box by default, or which
+ * home box this machine points at (one `cloud up` brought up before, kept with its tokens). Changes only
+ * this machine's config; returns what it says. The caller saves the config.
+ */
+export function cloudUse(config: Pick<Config, "cloud" | "cloudBoxes">, raw: string | undefined): string {
+  const target = raw?.trim();
+  if (target === "remote" || target === "local") {
+    if (target === "remote" && !config.cloud?.url) throw new Error("no cloud Flotilla instance is configured; run `flotilla cloud up` first");
+    config.cloud = { ...config.cloud, defaultRemote: target === "remote" };
+    return `CLI commands now target ${target} Flotilla by default${target === "remote" ? " (override with --local)" : " (override with --remote)"}.`;
+  }
+  const kept = Object.keys(config.cloudBoxes ?? {});
+  const current = config.cloud && (config.cloud.sandboxId || config.cloud.url) ? cloudBoxName(config.cloud) : undefined;
+  if (!target) throw new Error(`usage: flotilla cloud use <remote|local|home box name>${kept.length ? `; home boxes kept here: ${kept.join(", ")}` : ""}`);
+  if (target === current) return `This machine already points at home boat ${target}.`;
+  const box = config.cloudBoxes?.[target];
+  if (!box) {
+    throw new Error(`no home boat ${target} is kept on this machine${[current, ...kept].filter(Boolean).length ? ` (known: ${[current, ...kept].filter(Boolean).join(", ")})` : ""}; \`flotilla cloud up ${target}\` brings one up`);
+  }
+  const defaultRemote = config.cloud?.defaultRemote;
+  useCloud(config, { ...box, ...(defaultRemote !== undefined ? { defaultRemote } : {}) });
+  return `This machine now points at home boat ${target} (${box.url ?? box.sandboxId}); nothing on either box changed.`;
 }

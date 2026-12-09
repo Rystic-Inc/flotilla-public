@@ -8,7 +8,7 @@ In flotilla, `src/tree.ts` writes the rows from coordinators, boats and work ite
 
 Seven, always in this order: Person, Goal, Agent, State, Branch, Ticket or run, Pull request.
 
-1. **Goal:** `goals: [{label, cls, title}]` on the owner row; `cls` is `goal`, or `goalmet` once met. A concrete thing that exists, named as its end state in 17 characters or fewer ("OpenAI released"); never "Needs X". The coordinator sets its own goal from its first task, with no person asked; in flotilla it is `CoordinatorInfo.goal`.
+1. **Goal:** `goals: [{label, cls, title}]` on the owner row; `cls` is `goal`, or `goalmet` once met. A concrete thing that exists, named as its end state in 60 characters or fewer ("OpenAI released"); the box shows as much as fits and its hover the whole goal; never "Needs X". The coordinator sets its own goal from its first task, with no person asked; in flotilla it is `CoordinatorInfo.goal`.
    - **One box per goal.** Several agents that serve one goal sit under a single goal box, never one goal box per agent. The page keys the box by its `label`, so every owner row of one goal carries the same `label`, `cls` and `title`, and those rows come one after another, where the goal's first agent stands. In flotilla, coordinators whose goal has the same text, whatever its case, share the box, drawn with the first one's words.
    - **Met** once every agent serving it has met it; until then the box is `goal`, and its hover says who has met it and who has not. Goals met in the header counts each goal once.
    - **No goal, no box.** An agent with no goal (a chat the person adds things to by hand) hangs straight off the person: no goal box, and never an empty one. A branch with `goal: ""` hangs off its agent the same way.

@@ -154,6 +154,11 @@ export interface CloudConfig {
   snapshot?: string;
   /** The home boat's `boat.maxBoats`, set by `cloud up --max-boats` and written to the home boat on each `cloud up`. */
   maxBoats?: number;
+  /**
+   * Ids of the home boat's scoped Boat keys that `cloud up` replaced. They stay on the home boat (so it can still
+   * delete the boats they made: Boat lets only the key that made a boat delete it) and are revoked by `cloud down --delete`.
+   */
+  formerKeyIds?: string[];
 }
 
 export interface Config {
@@ -229,6 +234,11 @@ export interface Config {
   };
   /** Settings for running Flotilla in a long-lived cloud home boat (`flotilla cloud up`). */
   cloud?: CloudConfig;
+  /**
+   * The other home boats this machine has brought up, by name, kept when `cloud up <name>` points `cloud` at
+   * another one: their tokens stay in the secret store under their own names, and `cloud use <name>` points back.
+   */
+  cloudBoxes?: Record<string, CloudConfig>;
   coordinator?: {
     model?: string;
     /** How often, in minutes, the coordinator looks over the fleet while boats are working; 0 turns it off. The default is 10. */
