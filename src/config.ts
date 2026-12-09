@@ -144,6 +144,8 @@ export interface CloudConfig {
   keyId?: string;
   /** ISO expiry timestamp of the home boat's scoped Boat API key, when reported by Boat. */
   keyExpiresAt?: string;
+  /** The actions the home boat's scoped Boat API key was minted with; `cloud up` mints a new key when one it needs is missing. */
+  keyActions?: string[];
   /** Reference to the bearer/session auth token kept in the local SecretStore. */
   authToken?: SecretRef;
   /** Reference to Boat's hosted-port access token (`_token` / `_port_auth`), kept in the local SecretStore. */
@@ -182,6 +184,12 @@ export interface Config {
     ttlSeconds: number;
     /** The most boats the fleet may hold at once; a launch past it is refused. The default is 16. */
     maxBoats?: number;
+    /**
+     * The longest a boat is kept on while its work item is in progress: the page (on your machine or a home box)
+     * extends the TTL of a boat whose item is being worked, up to this many seconds after the boat started. 0 turns
+     * it off. The default is 12 hours.
+     */
+    maxLifetimeSeconds?: number;
     /** How many launches deep the fleet may go: 1 is boats you launch, 2 lets those launch boats. The default is 2. */
     maxDepth?: number;
     /** Where a boat that may launch boats gets flotilla from: a git address. The default is this checkout's origin. */
@@ -190,6 +198,13 @@ export interface Config {
     aiProxy?: boolean;
     /** True when this config runs with a launch-scoped Boat key (no account.admin / environment.write / network.write). */
     scopedKey?: boolean;
+    /**
+     * True when the launch-scoped key may also set a boat's network (`network.write`): the key `flotilla cloud up`
+     * gives a home box. Its boats then get their own allow-list (defaults, pack hosts, account hosts) at launch, as
+     * boats launched from your machine do. Without it, a home box's boats get what their Boat environment allows,
+     * and each launch says which hosts it could not add.
+     */
+    networkWrite?: boolean;
     /**
      * How a boat that may launch boats gets the keys it needs. `strict` (the default): only a
      * launch-scoped Boat key and Boat-proxied model keys, else it starts as a plain boat.

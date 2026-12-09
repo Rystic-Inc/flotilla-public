@@ -12,7 +12,8 @@ import { fileStore } from "../src/accounts.ts";
 import { openAuditLog } from "../src/audit.ts";
 import { BoatClient } from "../src/boat.ts";
 import { parseCatalog } from "../src/catalog.ts";
-import { cloudAccountSecretFile, cloudHomeConfig, cloudSecretAccounts, cloudUp } from "../src/cloud.ts";
+import { cloudAccountSecretFile, cloudHomeConfig, cloudSecretAccounts, cloudUp, mintHomeKey } from "../src/cloud.ts";
+import { BoatError } from "../src/boat.ts";
 import { defaultConfig, type Config } from "../src/config.ts";
 import { Fleet } from "../src/fleet.ts";
 
@@ -51,6 +52,7 @@ function fakeHomeBoat(home: string) {
   const sandboxes = new Map<string, any>();
   const commands: string[] = [];
   const ran: string[] = [];
+  const keys: any[] = [];
   let createdReq: any;
   let seq = 0;
   const profiles: any[] = [];
@@ -80,6 +82,7 @@ function fakeHomeBoat(home: string) {
       return json({ environment: e });
     }
     if (u.pathname.endsWith("/api-keys/scoped")) {
+      keys.push(body);
       const id = `key_${++seq}`;
       return json({ apiKey: { id, name: body.name, expiresAt: "2027-01-01T00:00:00Z" }, secret: `boat_scoped_${id}` });
     }
@@ -115,7 +118,7 @@ function fakeHomeBoat(home: string) {
     }
     return json({ error: `unexpected ${method} ${u.pathname}` }, 500);
   };
-  return { fetchImpl, commands, ran, sandboxes, created: () => createdReq };
+  return { fetchImpl, commands, ran, keys, sandboxes, created: () => createdReq };
 }
 
 /** The home boat's own page server, answering cloud up's health check. */
@@ -125,8 +128,8 @@ const remoteFetch: typeof fetch = async (input, init) => {
   return new URL(String(input)).pathname === "/api/setup" ? new Response(JSON.stringify({ ok: true }), { status: 200 }) : new Response("{}", { status: 404 });
 };
 
-/** A fake Boat API for the boats the home boat launches, recording each create request. */
-function fakeWorkerBoat() {
+/** A fake Boat API for the boats the home boat launches, recording each create request; `network403` refuses any request that sets a network. */
+function fakeWorkerBoat(network403 = false) {
   const created: any[] = [];
   const boxes = new Map<string, any>();
   const fetchImpl: typeof fetch = async (input, init) => {
@@ -137,6 +140,7 @@ function fakeWorkerBoat() {
     const json = (status: number, data: unknown) => new Response(JSON.stringify(data), { status });
     if (path === "/sandboxes" && method === "POST") {
       created.push(body);
+      if (network403 && body.network) return json(403, { code: "api_key_action_forbidden", message: "This API key cannot perform network.write." });
       const id = `bx_w${created.length}`;
       boxes.set(id, { id, name: body.name, state: "ready", labels: body.labels });
       return json(202, { id });
@@ -153,16 +157,22 @@ function fakeWorkerBoat() {
 }
 
 /** Launches a boat from the home boat's config, its `~` being `home`, and returns what Boat was asked to create. */
-async function launchFromHome(home: string, name: string): Promise<{ create: any; accounts: string[] }> {
+async function launchFromHome(
+  home: string,
+  name: string,
+  opts: { pack?: string | null; network403?: boolean } = {},
+): Promise<{ create: any; accounts: string[]; warnings: string[]; by?: string }> {
   const homeConfig = JSON.parse(readFileSync(join(home, ".config/flotilla/config.json"), "utf8")) as Config;
-  const worker = fakeWorkerBoat();
+  const worker = fakeWorkerBoat(opts.network403);
   const fleet = new Fleet(homeConfig, new BoatClient({ apiKey: "boat_scoped", fetch: worker.fetchImpl }), {}, async () => CATALOG);
   fleet.pollMs = 1;
+  // The home boat has no git email of its own: who starts its boats is its config's person or no one.
+  fleet.gitEmail = () => undefined;
   const prevHome = process.env.HOME;
   process.env.HOME = home;
   try {
-    const boat = await fleet.launch({ name, agent: "claude", pack: "work" });
-    return { create: worker.created.find((c) => c.name === `test-${name}`), accounts: boat.accounts };
+    const boat = await fleet.launch({ name, agent: "claude", ...(opts.pack === null ? {} : { pack: opts.pack ?? "work" }) });
+    return { create: worker.created.find((c) => c.name === `test-${name}`), accounts: boat.accounts, warnings: boat.warnings ?? [], by: boat.by };
   } finally {
     process.env.HOME = prevHome;
   }
@@ -306,4 +316,108 @@ test("cloud up on a running home boat brings its service accounts up to date (se
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("cloud up on a running home boat carries a pack made here since, the default pack and the person, and gives it a key that sets its boats' networks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "flotilla-cloud-ready-"));
+  const home = join(dir, "home");
+  try {
+    const config = operatorConfig();
+    config.person = "zach@example.com";
+    const boat = fakeHomeBoat(home);
+    const store = fileStore(join(dir, "local-secrets"));
+    const opts = { secrets: store, saveConfig: () => {}, relayState: null, fetch: remoteFetch, healthPollMs: 5 };
+    const fleet = new Fleet(config, new BoatClient({ apiKey: "boat_admin_key", fetch: boat.fetchImpl, audit: openAuditLog() }), LOCAL_ENV);
+    fleet.pollMs = 5;
+    await cloudUp(fleet, { ...opts, source: "https://github.com/Rystic-Inc/flotilla-public.git" });
+    assert.ok(boat.keys[0].actions.includes("network.write"), "a new home boat's key sets its boats' networks");
+
+    // The home boat as an older `cloud up` left it: no person, a key that cannot set networks, and none of what follows.
+    const before = cloudHomeConfig(config, { proxiedEnvs: { anthropic: { environment: "flotilla-anthropic" } }, coordinatorAccount: "anthropic", secretAccounts: ["github", "linear"] });
+    delete before.person;
+    before.packs["made-on-box"] = { rules: "kept as it is" };
+    mkdirSync(join(home, ".config/flotilla/secrets"), { recursive: true });
+    writeFileSync(join(home, ".config/flotilla/config.json"), JSON.stringify(before, null, 2));
+    delete config.cloud!.keyActions;
+    // Since then, this machine made a pack whose boats need GitHub, Linear and a host of their own, and made it the default.
+    config.packs.ready = { repos: ["org/ready"], accounts: ["github", "linear"], networkAllow: ["cdn.sheetjs.com"] };
+    config.defaultPack = "ready";
+
+    const up = await cloudUp(fleet, opts);
+    assert.equal(up.action, "reused");
+    // A key from before network.write is replaced by one that has it, written on the home boat, and recorded here.
+    assert.equal(boat.keys.length, 2);
+    assert.ok(boat.keys[1].actions.includes("network.write"));
+    assert.equal(readFileSync(join(home, ".config/flotilla/secrets/boat.BOAT_API_KEY"), "utf8"), `boat_scoped_${config.cloud!.keyId}\n`);
+    assert.ok(config.cloud!.keyActions!.includes("network.write"));
+    const after = JSON.parse(readFileSync(join(home, ".config/flotilla/config.json"), "utf8")) as Config;
+    assert.equal(after.person, "zach@example.com");
+    assert.equal(after.boat.networkWrite, true);
+    assert.equal(after.defaultPack, "ready");
+    assert.deepEqual(after.packs.ready, { repos: ["org/ready"], accounts: ["github", "linear"], networkAllow: ["cdn.sheetjs.com"] });
+    assert.deepEqual(after.packs["made-on-box"], { rules: "kept as it is" });
+
+    // A boat launched there with no accounts and no pack named: the default pack's accounts, its host, the person.
+    const ready = await launchFromHome(home, "ready1", { pack: null });
+    assert.deepEqual(ready.accounts.sort(), ["anthropic", "github", "linear"]);
+    assert.equal(ready.create.env.GH_TOKEN, GH);
+    assert.equal(ready.create.env.LINEAR_API_KEY, LINEAR);
+    assert.equal(ready.create.network.mode, "allow");
+    for (const h of ["cdn.sheetjs.com", "api.linear.app", "github.com"]) assert.ok(ready.create.network.allow.includes(h), h);
+    assert.equal(ready.create.labels["flotilla.by"], "zach@example.com");
+    assert.equal(ready.create.labels["flotilla.pack"], "ready");
+    assert.deepEqual(ready.warnings.filter((w) => /network/.test(w)), []);
+
+    // A third cloud up keeps the key that already has what the home boat needs.
+    await cloudUp(fleet, opts);
+    assert.equal(boat.keys.length, 2);
+
+    // Boat refusing that network stops the launch, saying why and what to do.
+    await assert.rejects(launchFromHome(home, "ready2", { pack: null, network403: true }), (e: Error) => {
+      assert.match(e.message, /Boat refused setting ready2's outbound network policy .*so it was not launched/);
+      assert.match(e.message, /cdn\.sheetjs\.com/);
+      assert.match(e.message, /flotilla cloud up/);
+      return true;
+    });
+
+    // A key Boat gave no network.write is kept, not asked for again on every cloud up, and the home boat is told its key cannot set networks.
+    config.cloud!.keyActions = config.cloud!.keyActions!.filter((a) => a !== "network.write");
+    await cloudUp(fleet, opts);
+    assert.equal(boat.keys.length, 2);
+    assert.equal((JSON.parse(readFileSync(join(home, ".config/flotilla/config.json"), "utf8")) as Config).boat.networkWrite, undefined);
+
+    // A home boat whose key cannot set networks launches on its environment's policy, and says which hosts that may lack.
+    const plain = await launchFromHome(home, "ready3", { pack: null });
+    assert.equal(plain.create.network, undefined);
+    const said = plain.warnings.find((w) => /outbound network could not be set/.test(w));
+    assert.ok(said, plain.warnings.join("\n"));
+    assert.match(said!, /cannot set a boat's network \(it has no network\.write\)/);
+    assert.match(said!, /Boat environment flotilla-anthropic/);
+    assert.match(said!, /may not reach .*cdn\.sheetjs\.com/);
+    assert.match(said!, /flotilla cloud up/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a home boat's key is minted without network.write when Boat will not grant it, and the warning says what its boats lose", async () => {
+  const asked: string[][] = [];
+  const fleet = {
+    boat: {
+      createScopedApiKey: async (req: { actions: string[] }) => {
+        asked.push(req.actions);
+        if (req.actions.includes("network.write")) throw new BoatError(400, JSON.stringify({ code: "invalid_action", message: "unknown action network.write" }), "create scoped key");
+        return { id: "key_1", name: "k", secret: "s", expiresAt: null };
+      },
+    },
+  } as unknown as Fleet;
+  const warnings: string[] = [];
+  const minted = await mintHomeKey(fleet, { name: "flotilla-cloud-x", ttl: "30d", actions: ["sandbox.create", "network.write"] }, warnings);
+  assert.deepEqual(asked, [["sandbox.create", "network.write"], ["sandbox.create"]]);
+  assert.deepEqual(minted.actions, ["sandbox.create"]);
+  assert.match(warnings[0], /would not give the home boat's key network\.write/);
+  assert.match(warnings[0], /pack hosts/);
+  // Any other refusal is not about network.write, and is not hidden.
+  const other = { boat: { createScopedApiKey: async () => Promise.reject(new BoatError(403, "forbidden: account.admin required", "create scoped key")) } } as unknown as Fleet;
+  await assert.rejects(mintHomeKey(other, { name: "n", ttl: "30d", actions: ["sandbox.create", "network.write"] }, []), /account\.admin/);
 });

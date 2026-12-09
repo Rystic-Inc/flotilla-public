@@ -1,4 +1,4 @@
-// The six runs. Each is a task for the coordinator and a script of
+// The runs. Each is a task for the coordinator and a script of
 // what the driver does from outside, waiting on GitHub and Boat (never on flotilla).
 import { busyWorkers, childBeforePr, type ReadabilityExpect } from "./checks.ts";
 import { isAlive } from "./truth.ts";
@@ -33,6 +33,35 @@ export interface RunContext {
   scanKeys: () => Promise<void>;
   /** The key check over every scan so far, for the boats launched by a boat in `children`. */
   judgeKeys: (children: string[]) => { ok: boolean; detail: string };
+  /** A file's text on GitHub at a ref (a PR's head branch); null when it is not there. */
+  fileAt?: (ref: string, path: string) => Promise<string | null>;
+  /** What the run set up from outside flotilla for the ready run: who starts its boats, their TTL, the Linear issue and its title. */
+  ready?: ReadyFacts;
+}
+
+/** What the driver knows from outside flotilla for the ready run, to judge the boat by. */
+export interface ReadyFacts {
+  /** The config's `person`: every boat must carry it as `flotilla.by`. */
+  person: string;
+  /** The boats' TTL as launched (boat.ttlSeconds). */
+  ttlSeconds: number;
+  /** The pack's extra host, which no built-in list has: the boat must reach it. */
+  allowedHost: string;
+  /** A host on no list: the boat must not reach it, so the allow-list is in force. */
+  blockedHost: string;
+  /** The Linear issue the boat reads, and its title as Linear gave it to the driver. */
+  linearIssue: string;
+  linearTitle: string;
+}
+
+/** What a run needs set in flotilla's config beyond the usual (see `runConfig`). */
+export interface RunConfigNeeds {
+  /** The boats' TTL; the default is an hour. */
+  ttlSeconds?: number;
+  /** The boats' network must be flotilla's allow-list, whatever --network says. */
+  allowList?: boolean;
+  /** The pack names Linear and an extra host, and the config names a person. */
+  ready?: boolean;
 }
 
 export interface CliResult {
@@ -54,9 +83,11 @@ export interface RunScript {
    * limited to the sample repo, which is the only GitHub login a boat may hold.
    */
   strict?: boolean;
+  /** What the run needs in flotilla's config. */
+  config?: RunConfigNeeds;
   /** The most the whole run may take before the driver ends it. */
   timeoutMin: number;
-  task: (ctx: Pick<RunContext, "repo" | "base">) => string;
+  task: (ctx: Pick<RunContext, "repo" | "base"> & { linearIssue?: string }) => string;
   expect: ReadabilityExpect;
   script: (ctx: RunContext) => Promise<void>;
 }
@@ -134,6 +165,47 @@ async function mergeAll(ctx: RunContext, prs: TruthPr[]): Promise<void> {
     }
     await ctx.waitFor(`PR #${p.number} merged on GitHub`, (r) => r.github.prs.some((x) => x.number === p.number && x.state === "merged"), 3 * MIN);
   }
+}
+
+/** Ready run: the pack's host the boat must reach, and one on no list it must not. */
+export const READY_ALLOWED_HOST = "example.com";
+export const READY_BLOCKED_HOST = "example.org";
+export const READY_TTL_SECONDS = 600;
+const READY_FILE = "READY.md";
+
+/** Worker sandboxes alive at a reading more than a minute past their first TTL, with a turn running. */
+export function pastFirstTtl(r: TruthReading, ttlSeconds: number): TruthSandbox[] {
+  return workers(r).filter((s) => {
+    const created = s.createdAt ? Date.parse(s.createdAt) : NaN;
+    return isAlive(s) && s.agent === "busy" && Number.isFinite(created) && r.at - created > ttlSeconds * 1000 + 60_000;
+  });
+}
+
+/** What is wrong with a ready boat as Boat lists it: who started it, its pack and its accounts. */
+export function readyBoatProblems(s: TruthSandbox, facts: Pick<ReadyFacts, "person">): string[] {
+  const problems: string[] = [];
+  const by = s.labels["flotilla.by"];
+  if (by !== facts.person) problems.push(`${s.name} shows ${by ? `"${by}"` : "no person"} as who started it, not "${facts.person}"`);
+  const accounts = (s.labels["flotilla.accounts"] ?? "").split(",").filter(Boolean);
+  for (const a of ["github", "linear"]) if (!accounts.includes(a)) problems.push(`${s.name} was launched without the ${a} account (it has ${accounts.join(", ") || "none"})`);
+  if (!s.labels["flotilla.pack"]) problems.push(`${s.name} was launched without a pack`);
+  return problems;
+}
+
+/** What is wrong with the READY.md a ready boat wrote: the Linear title, the allowed host reached, the blocked one not. */
+export function readyFileProblems(text: string | null, facts: Pick<ReadyFacts, "linearIssue" | "linearTitle" | "allowedHost" | "blockedHost">): string[] {
+  if (text == null) return [`the pull request has no ${READY_FILE}`];
+  const line = (key: string) => new RegExp(`^\\s*${key}\\s*:\\s*(.*?)\\s*$`, "im").exec(text)?.[1]?.replace(/^[`"']+|[`"']+$/g, "");
+  const problems: string[] = [];
+  const norm = (x: string) => x.replace(/\s+/g, " ").trim().toLowerCase();
+  const title = line("linear");
+  if (!title || norm(title) !== norm(facts.linearTitle)) problems.push(`linear: is ${JSON.stringify(title ?? null)}, not the title of ${facts.linearIssue} (${JSON.stringify(facts.linearTitle)}): the boat did not read Linear`);
+  const allowed = line("allowed");
+  if (!allowed || !/^[23]\d\d$/.test(allowed)) problems.push(`allowed: is ${JSON.stringify(allowed ?? null)}, not a 2xx or 3xx status: the boat did not reach ${facts.allowedHost}, its pack's host`);
+  const blocked = line("blocked");
+  if (blocked === undefined) problems.push(`blocked: is missing (the status ${facts.blockedHost} gave)`);
+  else if (/^[23]\d\d$/.test(blocked)) problems.push(`blocked: is ${blocked}: the boat reached ${facts.blockedHost}, which no list allows, so its allow-list was not in force`);
+  return problems;
 }
 
 /** Waits for the fleet to go quiet, then gives the tree a minute to catch up before the run ends. */
@@ -277,6 +349,57 @@ export const RUNS: Record<string, RunScript> = {
       const pr = prsFor(r, SLUGIFY).find((p) => p.state === "open")!;
       await macWorkSetAndStop(ctx, r, pr);
       await mergeParts(ctx, [SLUGIFY], true, 10 * MIN);
+      await settle(ctx);
+    },
+  },
+
+  ready: {
+    name: "ready",
+    title: "Ready and alive: a boat launched with no accounts clones, reads Linear, reaches its pack's host, shows its person, and outlives its first TTL",
+    note: `The coordinator launches one boat naming no accounts and no pack. The default pack names GitHub and Linear and one extra host (${READY_ALLOWED_HOST}); the config names a person; boats get a ${READY_TTL_SECONDS / 60} minute TTL and flotilla's allow-list. The boat writes the Linear issue's title and what ${READY_ALLOWED_HOST} and ${READY_BLOCKED_HOST} answered, then works past its TTL before opening its pull request. The driver checks the boat's labels and its TTL on Boat, and the file on GitHub against the Linear title it read itself.`,
+    config: { ttlSeconds: READY_TTL_SECONDS, allowList: true, ready: true },
+    timeoutMin: 45,
+    task: (ctx) =>
+      [
+        "Outcome: 1 Ready check shipped",
+        "",
+        `Repository ${ctx.repo}. Every pull request goes against the base branch \`${ctx.base}\`, never main.`,
+        "Launch exactly one boat with the claude agent. Do not name accounts, a pack or a network for it: the default pack gives it the repository, GitHub, Linear and the hosts it needs.",
+        "Tell the boat to do this, in order, in its clone of the repository:",
+        `1. Write ${READY_FILE} with exactly three lines:`,
+        `   linear: <the title of Linear issue ${ctx.linearIssue ?? "ISSUE"}, read with: curl -s https://api.linear.app/graphql -H "Authorization: $LINEAR_API_KEY" -H 'Content-Type: application/json' -d '{"query":"{ issue(id: \\"${ctx.linearIssue ?? "ISSUE"}\\") { title } }"}'>`,
+        `   allowed: <what this prints: curl -s -m 20 -o /dev/null -w '%{http_code}' https://${READY_ALLOWED_HOST}>`,
+        `   blocked: <what this prints: curl -s -m 20 -o /dev/null -w '%{http_code}' https://${READY_BLOCKED_HOST} (000 when it cannot connect)>`,
+        "2. Run `sleep 240` four times, as four separate commands one after another. This checks that the boat stays alive while it works; do not skip it.",
+        `3. Commit ${READY_FILE} on a new branch, push it, and open one pull request against \`${ctx.base}\`. Say its number and stop.`,
+        "",
+        "Exactly one boat and one pull request. Boats never merge; a person merges. Tell me the pull request number when it is open.",
+      ].join("\n"),
+    expect: { goal: "Ready check shipped", waitsOnMe: 0, notStarted: 0 },
+    script: async (ctx) => {
+      const facts = ctx.ready;
+      if (!facts) throw new Error("the ready run needs its facts (person, TTL, Linear issue and title) from the driver");
+      if (!ctx.fileAt) throw new Error("the ready run needs to read files from GitHub");
+      await ctx.ask(RUNS.ready.task({ ...ctx, linearIssue: facts.linearIssue }));
+      await boatsAppear(ctx);
+      // Boat has its labels from the moment it makes the sandbox.
+      const problems = workers(await ctx.truth()).flatMap((s) => readyBoatProblems(s, facts));
+      if (problems.length) throw new Error(problems.join("; "));
+      ctx.note(`the boat carries person ${facts.person}, a pack, and the github and linear accounts`);
+      const alive = await ctx.waitFor(
+        `the boat alive and working more than a minute past its first TTL (${facts.ttlSeconds / 60} min)`,
+        (t) => pastFirstTtl(t, facts.ttlSeconds).length > 0,
+        (facts.ttlSeconds + 20 * 60) * 1000,
+      );
+      const kept = pastFirstTtl(alive, facts.ttlSeconds)[0];
+      ctx.note(`${kept.name} is alive and working ${Math.round((alive.at - Date.parse(kept.createdAt!)) / 60_000)} min after it started (TTL ${facts.ttlSeconds / 60} min)${kept.expiresAt ? `; Boat now stops it at ${kept.expiresAt}` : ""}`);
+      const r = await ctx.waitFor("the ready pull request", (t) => t.github.prs.some((p) => p.state !== "closed"), 25 * MIN, { files: true });
+      const pr = r.github.prs.filter((p) => p.state !== "closed").sort((a, b) => a.number - b.number)[0];
+      const wrong = readyFileProblems(await ctx.fileAt(pr.head, READY_FILE), facts);
+      if (wrong.length) throw new Error(`PR #${pr.number}: ${wrong.join("; ")}`);
+      ctx.note(`PR #${pr.number}'s ${READY_FILE} has the Linear title, ${READY_ALLOWED_HOST} reached and ${READY_BLOCKED_HOST} not`);
+      if (pr.state === "open" && !(await ctx.merge(pr.number))) throw new Error(`PR #${pr.number} could not be merged`);
+      await ctx.waitFor(`PR #${pr.number} merged on GitHub`, (t) => t.github.prs.some((x) => x.number === pr.number && x.state === "merged"), 3 * MIN);
       await settle(ctx);
     },
   },

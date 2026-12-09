@@ -7,6 +7,9 @@
 //   4. labels the moved coordinators' boats with the new box's install id (`flotilla.home`), keeping every
 //      other label, so the new box lists them and the old one no longer does;
 //   5. moves the old box's copy aside, so the coordinators run in one place only, and starts flotilla on the new box.
+// With the state go what the moved coordinators' boats need from the old box's config: its packs (with their
+// accounts and network hosts), the accounts those packs name with their secret files, the default pack and the
+// person. The new box keeps everything it has; it takes the rest.
 // If anything fails before the new box has taken the state in, both boxes are left running as they were.
 import { readFileSync } from "node:fs";
 import { quietly } from "./audit.ts";
@@ -379,6 +382,22 @@ function lastJson<T>(stdout: string, what: string): T {
   }
 }
 
+/** What the new box took from the old box's config. */
+export interface CarriedConfig {
+  /** Packs it did not have, added. */
+  packs: string[];
+  /** Packs it had, which took the old box's accounts or hosts as well. */
+  joined: string[];
+  /** Accounts the packs name that it did not have, added with their secret files. */
+  accounts: string[];
+  /** By pack, accounts the old box's pack names that the new box does not hold and could not be given. */
+  dropped: Record<string, string[]>;
+  /** The default pack, taken because it had none. */
+  defaultPack?: string;
+  /** The person, taken because it recorded none. */
+  person?: string;
+}
+
 /** What the new box reports it took in. */
 export interface CloudMoveApplied {
   coordinators: number;
@@ -386,6 +405,7 @@ export interface CloudMoveApplied {
   conversations: { copied: number; kept: number };
   usage?: string;
   homeSet: boolean;
+  carried?: CarriedConfig;
 }
 
 export interface CloudMoveOptions {
@@ -422,6 +442,8 @@ export interface CloudMoveResult {
   retired?: string;
   /** Whether flotilla's service started again on the new box. */
   started?: boolean;
+  /** What the new box took from the old box's config: packs, their accounts, the default pack and the person. */
+  carried?: CarriedConfig;
   warnings: string[];
 }
 
@@ -591,6 +613,11 @@ export async function cloudMove(fleet: Fleet, fromRef: string | undefined, toRef
 
   // From here the coordinators and work items are on the new box: what fails now is reported, not undone.
   const warnings = [...p.warnings];
+  for (const [pack, accounts] of Object.entries(applied.carried?.dropped ?? {})) {
+    warnings.push(
+      `pack ${pack} on ${from.name} names ${accounts.join(", ")}, which ${to.name} does not hold, so its boats on ${to.name} start without ${accounts.length === 1 ? "it" : "them"}; run \`flotilla cloud up\` for ${to.name} from a machine that has ${accounts.length === 1 ? "that account" : "those accounts"} to carry ${accounts.length === 1 ? "it" : "them"}`,
+    );
+  }
   const refused: CloudMoveResult["boatsFailed"] = [];
   if (p.boats.length) log(`Giving ${p.boats.length} boat${p.boats.length === 1 ? "" : "s"} to ${to.name} (flotilla.home ${p.toHome})...`);
   await Promise.all(
@@ -657,6 +684,7 @@ export async function cloudMove(fleet: Fleet, fromRef: string | undefined, toRef
     ...(applied.usage ? { usage: `~/.config/flotilla/${applied.usage}` } : {}),
     ...(retired ? { retired } : {}),
     started,
+    ...(applied.carried ? { carried: applied.carried } : {}),
     warnings,
   });
 }
@@ -690,6 +718,17 @@ export function cloudMoveReport(r: CloudMoveResult): string[] {
   if (r.boatsLeft.length) lines.push(`  left with ${from}: ${names(r.boatsLeft)} (they work for no coordinator or item that moves)`);
   if (r.conversations) lines.push(`  conversations: ${plural(r.conversations.copied, "file")} copied${r.conversations.kept ? `, ${r.conversations.kept} already on ${to}` : ""}`);
   if (r.usage) lines.push(`  usage ledger:  ${from}'s is kept on ${to} as ${r.usage}`);
+  const c = r.carried;
+  if (c && (c.packs.length || c.joined.length || c.accounts.length || c.defaultPack || c.person)) {
+    const bits = [
+      ...(c.packs.length ? [`${plural(c.packs.length, "pack")} added (${c.packs.join(", ")})`] : []),
+      ...(c.joined.length ? [`${c.joined.join(", ")} took ${from}'s accounts and hosts`] : []),
+      ...(c.accounts.length ? [`${plural(c.accounts.length, "account")} added with ${c.accounts.length === 1 ? "its" : "their"} secrets (${c.accounts.join(", ")})`] : []),
+      ...(c.defaultPack ? [`default pack ${c.defaultPack}`] : []),
+      ...(c.person ? [`person ${c.person}`] : []),
+    ];
+    lines.push(`  config:        ${bits.join("; ")}`);
+  }
   if (r.action === "planned") {
     lines.push(`  nothing was changed. Without --dry-run, flotilla on ${from} and ${to} stops (in-flight coordinator turns end), and starts again on ${to} only`);
     return lines;

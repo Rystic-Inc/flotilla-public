@@ -3,11 +3,11 @@
 // sandbox under a systemd supervisor, and drive it from your laptop.
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { BoatError, type NetworkPolicy, type Sandbox } from "./boat.ts";
+import { BoatError, type NetworkPolicy, type Sandbox, type ScopedApiKey } from "./boat.ts";
 import { ACCOUNT_NAME_RE, defaultStore, type SecretStore } from "./accounts.ts";
 import { quietly } from "./audit.ts";
 import { CREDENTIALS } from "./catalog.ts";
-import { cleanPerson, newHomeId, saveConfig, type Account, type CloudConfig, type Config } from "./config.ts";
+import { cleanPerson, newHomeId, saveConfig, type Account, type CloudConfig, type Config, type Pack } from "./config.ts";
 import { loadEnv, resolveSecret } from "./env.ts";
 import {
   BOAT_PROXY_SENTINEL,
@@ -52,9 +52,46 @@ const ARCHIVED_STATES = new Set(["archived", "stopped"]);
 const HOME_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const CLOUD_TYPES: readonly string[] = ["small", "default", "large", "xlarge"];
 
-/** Boat API scopes granted to the cloud home boat: launch/operate its own worker boats, never admin or network widening. */
+/** The action that lets a key set a boat's network policy. */
+export const NETWORK_WRITE = "network.write";
+
+/**
+ * Boat API scopes granted to the cloud home boat: launch and operate its own worker boats, and set each one's
+ * network policy (network.write), so every boat it launches gets its own allow-list (pack hosts, account hosts)
+ * as boats launched from your machine do. Never admin. The boats it lets launch boats get launch-scoped keys
+ * without network.write.
+ */
 export function cloudKeyActions(config: Pick<Config, "rystic">): string[] {
-  return isRysticEnabled(config) ? [...LAUNCH_KEY_ACTIONS, "host"] : [...LAUNCH_KEY_ACTIONS];
+  return [...LAUNCH_KEY_ACTIONS, NETWORK_WRITE, ...(isRysticEnabled(config) ? ["host"] : [])];
+}
+
+/**
+ * Mints the home boat's scoped key. When Boat will not put network.write on a scoped key, one without it is
+ * minted instead and the warning says what that means for the boats the home boat launches.
+ */
+export async function mintHomeKey(
+  fleet: Fleet,
+  req: { name: string; ttl: string; actions: string[] },
+  warnings: string[],
+): Promise<{ key: ScopedApiKey; actions: string[] }> {
+  try {
+    return { key: await fleet.boat.createScopedApiKey(req), actions: req.actions };
+  } catch (e) {
+    const refusedNetwork =
+      e instanceof BoatError && [400, 403, 422].includes(e.status) && req.actions.includes(NETWORK_WRITE) && /network/i.test(e.body || e.message);
+    if (!refusedNetwork) throw e;
+    const actions = req.actions.filter((a) => a !== NETWORK_WRITE);
+    const key = await fleet.boat.createScopedApiKey({ ...req, actions });
+    warnings.push(
+      `Boat would not give the home boat's key network.write (${(e as Error).message}), so the boats it launches run with what their Boat environment allows, not their own allow-list (pack hosts, account hosts); each launch says which hosts it could not add`,
+    );
+    return { key, actions };
+  }
+}
+
+/** True when a key minted with `had` holds every action in `need`. */
+export function keyHolds(had: string[] | undefined, need: string[]): boolean {
+  return Boolean(had) && need.every((a) => had!.includes(a));
 }
 
 /**
@@ -124,6 +161,8 @@ export interface CloudHomeConfigInput {
   person?: string;
   /** The home boat's own install id, so it lists only the boats it launched; it makes one itself when unset. */
   home?: string;
+  /** Its scoped key may set a boat's network (network.write), so its boats get their own allow-list. */
+  networkWrite?: boolean;
 }
 
 /** The home boat's 0600 file holding one variable of an account it carries. */
@@ -183,16 +222,43 @@ function cloudSecretFiles(fleet: Fleet, warnings: string[]): { accounts: string[
   return { accounts, files };
 }
 
+/** A pack as a home boat holds it: no env files (they stay on this machine), its accounts kept to `kept` when given. */
+function cloudPack(pack: Pack, kept?: Set<string>): Pack {
+  const { envFiles: _ef, allowEnvFiles: _aef, forwardEnvFiles: _ff, partialEnvFiles: _pf, ...rest } = pack;
+  return { ...rest, ...(pack.accounts && kept ? { accounts: pack.accounts.filter((a) => kept.has(a)) } : {}) };
+}
+
+/** What a running home boat's config takes in when `cloud up` reuses it (see `cloudAccountsPatch`). */
+export interface CloudConfigPatch {
+  /** The carried accounts, each variable read from its secret file there. */
+  accounts: Record<string, Account>;
+  /** For each pack of the same name there, the carried accounts it names here. */
+  packs: Record<string, string[]>;
+  /** For each preset of the same name there, the carried accounts it names here. */
+  agents: Record<string, string[]>;
+  /** Packs it does not have yet, as `cloudHomeConfig` writes them; there, they keep only the accounts it holds. */
+  newPacks: Record<string, Pack>;
+  /** For each pack of the same name there, the extra network hosts it names here. */
+  packHosts: Record<string, string[]>;
+  /** Extra network hosts for every boat (top-level `networkAllow`). */
+  networkAllow: string[];
+  /** The pack a boat gets when none is named; taken only when it has none. */
+  defaultPack?: string;
+  /** Who starts its boats and coordinators: the person this machine's config names, written over what it says. */
+  person?: string;
+  /** Who starts them when this machine's config names no one (its git email): taken only when it records no one. */
+  personIfNone?: string;
+  /** Whether its scoped key may set a boat's network; unset leaves what it says. */
+  networkWrite?: boolean;
+}
+
 /**
  * What a running home boat's config takes in when `cloud up` reuses it: the
  * carried accounts, and for each pack and preset of the same name there, the
- * carried accounts it names here.
+ * carried accounts it names here; the packs it lacks, each pack's extra network
+ * hosts, the default pack when it has none, and the person.
  */
-export function cloudAccountsPatch(config: Config, names: string[]): {
-  accounts: Record<string, Account>;
-  packs: Record<string, string[]>;
-  agents: Record<string, string[]>;
-} {
+export function cloudAccountsPatch(config: Config, names: string[], extra: { person?: string; networkWrite?: boolean } = {}): CloudConfigPatch {
   const carried = new Set(names);
   const named = (o: Record<string, { accounts?: string[] }>) =>
     Object.fromEntries(
@@ -200,10 +266,24 @@ export function cloudAccountsPatch(config: Config, names: string[]): {
         .map(([n, p]) => [n, (p.accounts ?? []).filter((a) => carried.has(a))] as const)
         .filter(([, list]) => list.length > 0),
     );
+  const hostsOf = (p: Pack) => [...new Set([...(p.networkAllow ?? []), ...(p.network?.allow ?? [])].map((h) => h.trim()).filter(Boolean))];
+  const person = cleanPerson(config.person);
+  const personIfNone = person ? undefined : cleanPerson(extra.person);
   return {
     accounts: Object.fromEntries(names.filter((n) => config.accounts[n]).map((n) => [n, cloudSecretAccount(n, config.accounts[n])])),
     packs: named(config.packs),
     agents: named(config.agents),
+    newPacks: Object.fromEntries(Object.entries(config.packs).map(([n, p]) => [n, cloudPack(p)])),
+    packHosts: Object.fromEntries(
+      Object.entries(config.packs)
+        .map(([n, p]) => [n, hostsOf(p)] as const)
+        .filter(([, list]) => list.length > 0),
+    ),
+    networkAllow: [...new Set(config.networkAllow ?? [])],
+    ...(config.defaultPack ? { defaultPack: config.defaultPack } : {}),
+    ...(person ? { person } : {}),
+    ...(personIfNone ? { personIfNone } : {}),
+    ...(extra.networkWrite !== undefined ? { networkWrite: extra.networkWrite } : {}),
   };
 }
 
@@ -216,31 +296,49 @@ export function cloudSecretFilesScript(files: { path: string; content: string }[
   ].join("\n");
 }
 
-/** A command that merges `cloudAccountsPatch` into the home boat's config, keeping everything else in it as it is. */
-export function cloudMergeAccountsScript(patch: ReturnType<typeof cloudAccountsPatch>): string {
+/**
+ * A command that merges `cloudAccountsPatch` into the home boat's config, keeping everything else in it as it
+ * is: a pack it has keeps its own settings and takes the carried accounts and the extra hosts; a pack it lacks
+ * is added, naming only accounts it holds; the default pack is taken only when it has none.
+ */
+export function cloudMergeAccountsScript(patch: Partial<CloudConfigPatch> & Pick<CloudConfigPatch, "accounts" | "packs" | "agents">): string {
   const b64 = Buffer.from(JSON.stringify(patch), "utf8").toString("base64");
   const js = [
     'const fs=require("fs"),f=process.env.HOME+"/.config/flotilla/config.json";',
     "const c=JSON.parse(fs.readFileSync(f,\"utf8\")),p=JSON.parse(Buffer.from(process.argv[1],\"base64\").toString(\"utf8\"));",
-    "c.accounts={...c.accounts,...p.accounts};",
-    'for(const k of ["packs","agents"])for(const[n,l]of Object.entries(p[k])){const x=c[k]&&c[k][n];if(x)x.accounts=[...new Set([...(x.accounts||[]),...l])];}',
+    "const u=(a,b)=>[...new Set([...(a||[]),...b])];",
+    "c.accounts={...c.accounts,...p.accounts};c.packs=c.packs||{};",
+    "for(const[n,k]of Object.entries(p.newPacks||{}))if(!c.packs[n]){const x={...k};if(x.accounts){x.accounts=x.accounts.filter((a)=>c.accounts[a]);if(!x.accounts.length)delete x.accounts;}c.packs[n]=x;}",
+    'for(const k of ["packs","agents"])for(const[n,l]of Object.entries(p[k]||{})){const x=c[k]&&c[k][n];if(x)x.accounts=u(x.accounts,l);}',
+    "for(const[n,l]of Object.entries(p.packHosts||{})){const x=c.packs[n];if(x)x.networkAllow=u(x.networkAllow,l);}",
+    "if(p.networkAllow&&p.networkAllow.length)c.networkAllow=u(c.networkAllow,p.networkAllow);",
+    "if(p.defaultPack&&!c.defaultPack&&c.packs[p.defaultPack])c.defaultPack=p.defaultPack;",
+    "if(p.person)c.person=p.person;else if(p.personIfNone&&!c.person)c.person=p.personIfNone;",
+    'if(typeof p.networkWrite==="boolean"){c.boat=c.boat||{};if(p.networkWrite)c.boat.networkWrite=true;else delete c.boat.networkWrite;}',
     'fs.writeFileSync(f+".tmp",JSON.stringify(c,null,2)+"\\n",{mode:0o600});fs.renameSync(f+".tmp",f);',
   ].join("");
   return `node -e '${js}' '${b64}'`;
 }
 
-/** Brings a reused home boat's carried accounts up to date: their secret files, then its config. The service restart after this picks them up. */
-async function syncCloudAccounts(fleet: Fleet, sandboxId: string, warnings: string[]): Promise<void> {
+/**
+ * Brings a reused home boat up to date: its carried accounts' secret files, then its config (accounts, packs and
+ * their accounts and hosts, the default pack, the person, whether its key sets networks). The service restart
+ * after this picks them up.
+ */
+export async function syncCloudAccounts(fleet: Fleet, sandboxId: string, warnings: string[], extra: { networkWrite?: boolean } = {}): Promise<void> {
   const carried = cloudSecretFiles(fleet, warnings);
-  if (!carried.accounts.length) return;
   try {
-    // The command holds the secrets, so it is left out of the audit log.
-    const wrote = await quietly(() => fleet.boat.exec(sandboxId, cloudSecretFilesScript(carried.files), 60));
-    if (wrote.exitCode !== 0) throw new Error(`writing the secret files failed: ${(wrote.stderr || wrote.stdout).trim().slice(-300)}`);
-    const merged = await fleet.boat.exec(sandboxId, cloudMergeAccountsScript(cloudAccountsPatch(fleet.config, carried.accounts)), 60);
+    if (carried.files.length) {
+      // The command holds the secrets, so it is left out of the audit log.
+      const wrote = await quietly(() => fleet.boat.exec(sandboxId, cloudSecretFilesScript(carried.files), 60));
+      if (wrote.exitCode !== 0) throw new Error(`writing the secret files failed: ${(wrote.stderr || wrote.stdout).trim().slice(-300)}`);
+    }
+    const patch = cloudAccountsPatch(fleet.config, carried.accounts, { person: fleet.person, ...extra });
+    const merged = await fleet.boat.exec(sandboxId, cloudMergeAccountsScript(patch), 60);
     if (merged.exitCode !== 0) throw new Error(`updating its config failed: ${(merged.stderr || merged.stdout).trim().slice(-300)}`);
   } catch (e) {
-    warnings.push(`accounts ${carried.accounts.join(", ")} were not brought up to date on the cloud home boat: ${(e as Error).message}`);
+    const what = carried.accounts.length ? `accounts ${carried.accounts.join(", ")}, packs and person` : "packs and person";
+    warnings.push(`${what} were not brought up to date on the cloud home boat: ${(e as Error).message}`);
   }
 }
 
@@ -301,26 +399,24 @@ export function cloudHomeConfig(config: Config, input: CloudHomeConfigInput): Co
       : undefined;
 
   const person = cleanPerson(input.person) ?? cleanPerson(config.person);
+  const { networkWrite: _nw, ...localBoat } = config.boat;
   return {
     ...(person ? { person } : {}),
     ...(input.home ? { home: input.home } : {}),
     envFiles: [],
     boat: {
-      ...config.boat,
+      ...localBoat,
       apiKey: { fromFile: CLOUD_BOAT_KEY_FILE },
       aiProxy: true,
       scopedKey: true,
+      ...(input.networkWrite ? { networkWrite: true } : {}),
     },
+    ...(config.networkAllow?.length ? { networkAllow: [...config.networkAllow] } : {}),
     accounts,
     agents: Object.fromEntries(
       Object.entries(config.agents).map(([n, p]) => [n, { ...p, accounts: p.accounts.filter((a) => keptSet.has(a)) }]),
     ),
-    packs: Object.fromEntries(
-      Object.entries(config.packs).map(([n, p]) => {
-        const { envFiles: _ef, allowEnvFiles: _aef, forwardEnvFiles: _ff, ...rest } = p;
-        return [n, { ...rest, ...(p.accounts ? { accounts: p.accounts.filter((a) => keptSet.has(a)) } : {}) }];
-      }),
-    ),
+    packs: Object.fromEntries(Object.entries(config.packs).map(([n, p]) => [n, cloudPack(p, keptSet)])),
     ...(config.defaultPack ? { defaultPack: config.defaultPack } : {}),
     ...(config.defaults ? { defaults: config.defaults } : {}),
     ...(config.prices ? { prices: config.prices } : {}),
@@ -748,19 +844,21 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
       rotatedAuth = true;
     }
 
-    // Refresh the home boat's scoped Boat API key if expired or expiring soon. The key it replaces stays on the
-    // home boat (Boat lets only the key that made a boat delete it, so its boats are deleted with it) until
-    // it expires or `cloud down --delete` revokes it.
+    // Refresh the home boat's scoped Boat API key if expired or expiring soon, or when it may lack an action the
+    // home boat needs now: a key minted before this machine recorded its actions (so before network.write), or one
+    // without an action it cannot do without. A recorded key that Boat gave no network.write is not asked again.
+    // The key it replaces stays on the home boat (Boat lets only the key that made a boat delete it, so its boats
+    // are deleted with it) until it expires or `cloud down --delete` revokes it.
     let keyId = saved?.keyId ?? sandbox.labels?.[CLOUD_KEY_LABEL];
     let keyExpiresAt = saved?.keyExpiresAt;
+    let keyActions = saved?.keyActions;
     let formerKeyIds = saved?.formerKeyIds ?? [];
-    if (isKeyExpiringSoon(keyExpiresAt)) {
+    const needActions = cloudKeyActions(config);
+    const expiring = isKeyExpiringSoon(keyExpiresAt);
+    if (expiring || !keyHolds(keyActions, needActions.filter((a) => a !== NETWORK_WRITE))) {
       try {
-        const scoped = await fleet.boat.createScopedApiKey({
-          name: `flotilla-cloud-${name}`,
-          ttl: CLOUD_KEY_TTL,
-          actions: cloudKeyActions(config),
-        });
+        const minted = await mintHomeKey(fleet, { name: `flotilla-cloud-${name}`, ttl: CLOUD_KEY_TTL, actions: needActions }, warnings);
+        const scoped = minted.key;
         const b64Key = Buffer.from(scoped.secret + "\n", "utf8").toString("base64");
         // The command holds the new key, so it is left out of the audit log.
         const wrote = await quietly(() => fleet.boat.exec(sandbox.id, cloudReplaceKeyScript(b64Key, keyId), 30));
@@ -771,8 +869,13 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
         if (keyId && keyId !== scoped.id) formerKeyIds = [...new Set([...formerKeyIds, keyId])];
         keyId = scoped.id;
         keyExpiresAt = scoped.expiresAt ?? undefined;
+        keyActions = minted.actions;
       } catch (e) {
-        warnings.push(`could not rotate expiring scoped Boat key: ${(e as Error).message}`);
+        warnings.push(
+          expiring
+            ? `could not rotate expiring scoped Boat key: ${(e as Error).message}`
+            : `could not give the home boat a new scoped Boat key (one that can also set its boats' networks): ${(e as Error).message}`,
+        );
       }
     }
 
@@ -785,7 +888,8 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
       );
     }
 
-    await syncCloudAccounts(fleet, sandbox.id, warnings);
+    // Whether its key sets boats' networks is known only for a key this machine minted and recorded.
+    await syncCloudAccounts(fleet, sandbox.id, warnings, keyActions ? { networkWrite: keyActions.includes(NETWORK_WRITE) } : {});
 
     // Keep public URL synced and make sure the supervisor service is active.
     const syncCmd = [
@@ -815,6 +919,7 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
       ...(keyId ? { keyId } : {}),
       ...(keyExpiresAt ? { keyExpiresAt } : {}),
       ...(formerKeyIds.length ? { formerKeyIds } : {}),
+      ...(keyActions ? { keyActions } : {}),
       authToken: authRef,
       ...(hostRef ? { hostToken: hostRef } : {}),
       ...(defaultRemote !== undefined ? { defaultRemote } : {}),
@@ -881,13 +986,12 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     opts.ttlSeconds && opts.ttlSeconds > 0
       ? `${Math.max(1, Math.ceil((opts.ttlSeconds + 300) / 3600))}h`
       : CLOUD_KEY_TTL;
-  let scoped;
+  let scoped: ScopedApiKey;
+  let keyActions: string[];
   try {
-    scoped = await fleet.boat.createScopedApiKey({
-      name: `flotilla-cloud-${name}`,
-      ttl: keyTtl,
-      actions: cloudKeyActions(config),
-    });
+    const minted = await mintHomeKey(fleet, { name: `flotilla-cloud-${name}`, ttl: keyTtl, actions: cloudKeyActions(config) }, warnings);
+    scoped = minted.key;
+    keyActions = minted.actions;
   } catch (e) {
     if (e instanceof BoatError && (e.status === 403 || e.status === 503)) {
       throw new Error(
@@ -943,6 +1047,7 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     secretAccounts: carried.accounts,
     person: fleet.person,
     home: newHomeId(),
+    networkWrite: keyActions.includes(NETWORK_WRITE),
   });
   if (maxBoats !== undefined) homeConfig.boat.maxBoats = maxBoats;
 
@@ -1047,6 +1152,7 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
       port,
       ...(scoped.id ? { keyId: scoped.id } : {}),
       ...(scoped.expiresAt ? { keyExpiresAt: scoped.expiresAt } : {}),
+      keyActions,
       authToken: authRef,
       ...(hostRef ? { hostToken: hostRef } : {}),
       ...(defaultRemote !== undefined ? { defaultRemote } : {}),

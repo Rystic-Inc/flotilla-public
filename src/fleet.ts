@@ -437,6 +437,36 @@ export function resolveNetworkPolicy(
   return { mode: "allow", allow };
 }
 
+/** The hosts a policy allows beyond flotilla's built-in list: what a pack, an account, the harness or the launch added. */
+export function extraHosts(policy: NetworkPolicy): string[] {
+  if (policy.mode !== "allow") return [];
+  const builtIn = new Set(DEFAULT_NETWORK_ALLOW);
+  return (policy.allow ?? []).filter((h) => !builtIn.has(h));
+}
+
+function extraHostsNote(policy: NetworkPolicy): string {
+  const extra = extraHosts(policy);
+  return extra.length ? `Its allow-list adds ${extra.join(", ")} to flotilla's built-in hosts. ` : "";
+}
+
+/** What a launch says when its key cannot set the boat's network, so the boat runs on its Boat environment's policy. */
+export function networkNotSet(name: string, policy: NetworkPolicy, environment?: string): string {
+  const where = environment ? `Boat environment ${environment}` : "Boat account's default network policy";
+  const extra = extraHosts(policy);
+  const lacks =
+    policy.mode === "deny"
+      ? "instead of no outbound network (deny)"
+      : extra.length
+        ? `instead of its own allow-list, so it may not reach ${extra.join(", ")}`
+        : "instead of flotilla's allow-list";
+  return `${name}'s outbound network could not be set: this home box's Boat key cannot set a boat's network (it has no network.write), so ${name} runs with what the ${where} allows, ${lacks}. Run \`flotilla cloud up\` on your machine to give the home box a key that can.`;
+}
+
+function withoutNetworkWrite(boat: Config["boat"]): Config["boat"] {
+  const { networkWrite: _n, ...rest } = boat;
+  return rest;
+}
+
 /** The credential kinds on an account that Boat's AI credentials proxy supports via `/credential-profiles`. */
 export function proxyableKinds(account: Account): CredentialKind[] {
   return kindsOf(account).filter((k) => PROXYABLE_CREDENTIALS.has(k.id));
@@ -564,7 +594,8 @@ export function boatConfig(
     ...(person ? { person } : {}),
     ...(home ? { home } : {}),
     envFiles: [],
-    boat: { ...config.boat, apiKey: { fromEnv: KIT_BOAT_KEY }, aiProxy: copied.length === 0, ...(scopedKey ? { scopedKey: true } : {}) },
+    // Its key is launch-scoped and never sets a network, whatever the key of the install that launched it may do.
+    boat: { ...withoutNetworkWrite(config.boat), apiKey: { fromEnv: KIT_BOAT_KEY }, aiProxy: copied.length === 0, ...(scopedKey ? { scopedKey: true } : {}) },
     accounts: Object.fromEntries(
       kept.map((name) => {
         const { claudeConfigDir, ...a } = config.accounts[name];
@@ -1618,11 +1649,17 @@ export class Fleet {
       ...(kit && forward ? forward.files : []),
     ];
 
-    // On depth > 1 or a cloud home boat with a scoped key and pre-configured proxy environment,
-    // omit `network` from POST /sandboxes: the environment already enforces the allow-list and
-    // launch-scoped keys lack `network.write`.
+    // The boat's own allow-list goes with the request that makes it whenever the key may set it: a person's own
+    // key, or a home box's key with network.write (boat.networkWrite). A boat's boats (a launch-scoped key, never
+    // with network.write) and a boat on a pre-configured environment get what their Boat environment allows.
     const isPreconfiguredProxyEnv = Boolean(proxyEnv && proxiedAccounts.every((n) => Boolean(this.config.accounts[n]?.boatEnvironment)));
-    const sendNetwork = !isPreconfiguredProxyEnv && !this.config.boat.scopedKey && (depth === 1 || !proxyEnv);
+    const scopedKey = Boolean(this.config.boat.scopedKey);
+    const homeSetsNetwork = scopedKey && Boolean(this.config.boat.networkWrite) && depth === 1;
+    const sendNetwork = homeSetsNetwork || (!isPreconfiguredProxyEnv && !scopedKey && (depth === 1 || !proxyEnv));
+    if (scopedKey && depth === 1 && !sendNetwork && boatNetwork.mode !== "open") {
+      // A home box whose key cannot set a boat's network: the boat goes ahead on its environment's policy, and the launch says so.
+      warnings.push(networkNotSet(opts.name, boatNetwork, proxyEnv?.environment));
+    }
     const request: CreateSandbox = {
       name: this.config.boat.namePrefix + opts.name,
       type: opts.type ?? this.config.boat.type,
@@ -1656,7 +1693,9 @@ export class Fleet {
       await this.hooks.onStop?.(opts.name).catch(() => {});
       if (e instanceof BoatError && e.status === 403 && sendNetwork && boatNetwork.mode !== "open") {
         throw new Error(
-          `Boat refused setting the outbound network policy (${e.message}). Setting the default allow-list requires a Boat key with network.write (an admin key), or pass --network open to run without a network policy.`,
+          homeSetsNetwork
+            ? `Boat refused setting ${opts.name}'s outbound network policy (${e.message}), so it was not launched. ${extraHostsNote(boatNetwork)}This home box's Boat key must be able to set a boat's network (network.write): run \`flotilla cloud up\` on your machine to give it a new key, or launch with network open.`
+            : `Boat refused setting the outbound network policy (${e.message}). Setting the default allow-list requires a Boat key with network.write (an admin key), or pass --network open to run without a network policy.`,
         );
       }
       throw e;

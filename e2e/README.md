@@ -45,10 +45,11 @@ teardown.
 | `bad-ends` | Adds a third part (a survey) that opens no PR and is left for the person to read, closes the first PR unmerged, deletes a boat mid-turn through the Boat API. Its script expects 1 item waiting on the person (the survey), plus the PRs left open and the closed-unmerged parts. |
 | `needs-person` | Gives a task that waits on a decision only the person can make, and never answers. The coordinator is told to plan two items, the decision (waits on the person) and "Slugify implemented" (not started), so the script expects 1 waiting and 1 not started. The run is meant to stop before any launch: no sandbox and 0/0 timing are expected, and its report says so. |
 | `restart` | The normal task, but stops `flotilla ui` for 30 s once the first PR is open, then starts it again. It merges by part like normal, and fails the same way. |
+| `ready` | One boat, launched by the coordinator with no accounts and no pack named. The default pack names GitHub, Linear and one extra host (`example.com`); the config names a person; boats get a 10 minute TTL and flotilla's allow-list (whatever `--network` says). The boat writes `READY.md` with the title of a Linear issue, what `example.com` (allowed by the pack) and `example.org` (on no list) answered, then works past its TTL before opening one PR. From outside, the driver checks the boat's `flotilla.by`, `flotilla.pack` and `flotilla.accounts` labels on Boat, waits until Boat shows it alive and mid-turn more than a minute past its first TTL, reads `READY.md` from the PR's branch on GitHub against the title it read from Linear itself (and `example.org` unreached), then merges the PR. It needs `LINEAR_API_KEY` (the boats get it through the pack) and `--linear-issue <id>` (or `E2E_LINEAR_ISSUE`). |
 | `delegation` | Strict launch mode (needs `--ai-proxy on` and `E2E_BOAT_GITHUB_TOKEN`). First, a launch from a copy of this checkout one commit ahead of GitHub must fail loudly and leave no sandbox. Then one boat that may launch boats is told to have a child boat open the PR. The child gets its GitHub login from the lead boat, which holds only the sample repo's token. See "Run checks" below. |
 | `mac-cli` | One part (slugify), one boat. Once its PR is open, a second flotilla CLI stands in for the person's Mac: its own HOME and work items, no Boat key, and a config whose home box is the run's page (the default target). It runs `flotilla work ls --json` to find the part's item, `flotilla work set <item> --note …` and reads the note back, then `flotilla stop <boat>`, logged as a boat-kill, and waits for Boat to show the boat gone. Then it merges the PR. Any of those that does not take fails the run; the timing check judges the stop like any kill. |
 
-`normal` is the main run. The other five are still being tuned
+`normal` is the main run. The others are still being tuned
 against real behaviour.
 
 ## What a run does
@@ -56,7 +57,7 @@ against real behaviour.
 1. **Isolation.** Each run gets its own HOME and `FLOTILLA_CONFIG` under its run
    directory, so it never touches `~/.config/flotilla`. Its config has no secrets,
    only names of environment variables. Boats are size `small` with a TTL of 60
-   minutes. `maxBoats` is 4, boats run Haiku 5.5 at low effort, the local coordinator
+   minutes (10 for the ready run). `maxBoats` is 4, boats run Haiku 5.5 at low effort, the local coordinator
    runs `--coordinator-model` (default `claude-haiku-5-5`), and every boat name starts
    with a random `flt-e2e-xxxxxx-` prefix.
 2. **Sample repo.** The throwaway private repo you name with `--repo`

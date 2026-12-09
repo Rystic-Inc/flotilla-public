@@ -163,7 +163,9 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
     accounts: z
       .array(z.string())
       .optional()
-      .describe("Account names from fleet_options (model accounts and/or service credentials such as linear or github; naming only a service account keeps the default model account)"),
+      .describe(
+        "Account names from fleet_options (model accounts and/or service credentials such as linear or github; naming only a service account keeps the default model account). Leave it out to get the model's account plus the pack's accounts (e.g. github and linear)",
+      ),
     pack: z.string().optional().describe("Starter workspace (pack) name from fleet_options, or 'none' for a blank machine"),
     ...(rysticOn
       ? {
@@ -255,8 +257,8 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
     {
       name: "fleet_launch",
       description: rysticOn
-        ? "Launch a new boat (a cloud sandbox running one coding agent). Give a name and any of: an agent preset, a harness, a model. A model alone picks its harness; a harness alone gets its default model; the account is the first that can run the model unless `accounts` names one. Pass `sims` (e.g. [\"stripe\", \"slack\"]) to include Rystic simulators (using your Rystic API key; no real third-party vendor API keys needed). `task` is sent as the first prompt. Returns the boat and, with a task, the prompt_id to wait on."
-        : "Launch a new boat (a cloud sandbox running one coding agent). Give a name and any of: an agent preset, a harness, a model. A model alone picks its harness; a harness alone gets its default model; the account is the first that can run the model unless `accounts` names one. `task` is sent as the first prompt. Returns the boat and, with a task, the prompt_id to wait on.",
+        ? "Launch a new boat (a cloud sandbox running one coding agent). Give a name and any of: an agent preset, a harness, a model. A model alone picks its harness; a harness alone gets its default model; the account is the first that can run the model unless `accounts` names one, and the boat also gets its pack's accounts (the default pack unless `pack` names another), so a launch with no `accounts` still gets the pack's GitHub, Linear and other service accounts. Pass `sims` (e.g. [\"stripe\", \"slack\"]) to include Rystic simulators (using your Rystic API key; no real third-party vendor API keys needed). `task` is sent as the first prompt. Returns the boat and, with a task, the prompt_id to wait on."
+        : "Launch a new boat (a cloud sandbox running one coding agent). Give a name and any of: an agent preset, a harness, a model. A model alone picks its harness; a harness alone gets its default model; the account is the first that can run the model unless `accounts` names one, and the boat also gets its pack's accounts (the default pack unless `pack` names another), so a launch with no `accounts` still gets the pack's GitHub, Linear and other service accounts. `task` is sent as the first prompt. Returns the boat and, with a task, the prompt_id to wait on.",
       shape: launchShape,
       run: async (fleet, a, ctx) => launchOnItem(fleet, a, ctx, async (item) => {
         const networkAllow = [
@@ -265,6 +267,8 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
         ];
         const r = await fleet.launch({
           ...a,
+          // No accounts named, or an empty list: the model's account and the pack's accounts, as a launch with none.
+          accounts: Array.isArray(a.accounts) && a.accounts.length ? a.accounts : undefined,
           ttlSeconds: a.ttl_minutes ? Math.round(a.ttl_minutes * 60) : undefined,
           allowEnvFiles: a.allow_env_files,
           ...(networkAllow.length ? { networkAllow } : {}),

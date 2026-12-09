@@ -114,6 +114,7 @@ export async function readBoat(o: BoatOpts): Promise<TruthSandbox[]> {
         parent: labels["flotilla.parent"] ?? null,
         labels,
         createdAt: s.createdAt ?? null,
+        expiresAt: s.archiveAfter ?? null,
         ...(machineUsd !== undefined ? { machineUsd } : {}),
       };
     }),

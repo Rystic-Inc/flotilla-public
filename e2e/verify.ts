@@ -8,12 +8,12 @@ import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { parseArgs } from "node:util";
 import { accuracy, judgeKeys, keyScan, parseReply, scanSalt, scoreReadability, timing, verdict, type KeyScan } from "./lib/checks.ts";
-import { createBaseBranch, ensureSampleRepo, EventLog, exportTreeHtml, FlotillaServer, ghPr, judgeUnpushed, launchAtUnpushedCommit, REPO_ROOT, runConfig, sleep } from "./lib/driver.ts";
+import { createBaseBranch, ensureSampleRepo, EventLog, exportTreeHtml, FlotillaServer, ghPr, githubFile, judgeUnpushed, launchAtUnpushedCommit, linearTitle, REPO_ROOT, runConfig, sleep } from "./lib/driver.ts";
 import { DEFAULT_ENV_FILE, loadEnvFile, scrub } from "./lib/env.ts";
 import { askReadability } from "./lib/readability.ts";
 import { startRecording } from "./lib/record.ts";
 import { renderReport, summaryLine } from "./lib/report.ts";
-import { RUNS, type RunContext } from "./lib/runs.ts";
+import { READY_ALLOWED_HOST, READY_BLOCKED_HOST, RUNS, type ReadyFacts, type RunContext } from "./lib/runs.ts";
 import { startSnapshotter } from "./lib/snapshot.ts";
 import { boatDelete, boatExec, boatMachineUsd, boatRevokeKey, GONE, isAlive, readBoat, readBoatRetrying, readGitHub, readTruth, startRecorder, type BoatOpts, type RecorderOpts } from "./lib/truth.ts";
 import type { ReadabilityAnswer, RunCheck, RunResult, Spend, TruthReading, TruthSandbox } from "./lib/types.ts";
@@ -35,6 +35,8 @@ const HELP = `npm run verify:e2e -- --run <${Object.keys(RUNS).join("|")}> --rep
                             launch-scoped keys (default off: needs a personal Boat admin key; an
                             organization key cannot configure the proxy). The delegation run is
                             strict and needs it, and E2E_BOAT_GITHUB_TOKEN too
+  --linear-issue <id>       the Linear issue the ready run's boat reads (default E2E_LINEAR_ISSUE); the
+                            ready run also needs LINEAR_API_KEY, which its boats get through the pack
   --no-record               skip the screen recording
   --cleanup <prefix>        only delete every Boat sandbox whose name starts with <prefix>, then exit
   --rerender <dir>          only rebuild report.html from <dir>/result.json, then exit
@@ -61,6 +63,7 @@ const { values } = parseArgs({
     "env-file": { type: "string", default: DEFAULT_ENV_FILE },
     "no-record": { type: "boolean", default: false },
     network: { type: "string", default: "open" },
+    "linear-issue": { type: "string" },
     "ai-proxy": { type: "string", default: "off" },
     cleanup: { type: "string" },
     rerender: { type: "string" },
@@ -180,7 +183,18 @@ const boatGhToken = env.E2E_BOAT_GITHUB_TOKEN || ghToken;
 // A strict run gives boats nothing but launch-scoped keys, proxied model keys and a GitHub token limited to the sample repo.
 if (script.strict && !aiProxyOn) missing.push("--ai-proxy on (a strict run keeps model keys behind Boat's AI proxy; it needs a personal Boat admin key)");
 if (script.strict && !env.E2E_BOAT_GITHUB_TOKEN) missing.push(`E2E_BOAT_GITHUB_TOKEN (a strict run's boats get only a fine-grained GitHub token limited to ${repo})`);
-if (values.network !== "allow") warnings.push("Boats ran with open outbound network (--network open), since flotilla's allow-list needs a Boat key with network.write.");
+// A run that checks what boats can reach runs on flotilla's allow-list whatever --network says.
+const network: "allow" | "open" = script.config?.allowList || values.network === "allow" ? "allow" : "open";
+if (network !== "allow") warnings.push("Boats ran with open outbound network (--network open), since flotilla's allow-list needs a Boat key with network.write.");
+else if (script.config?.allowList && values.network !== "allow") warnings.push(`This run checks what its boats can reach, so they ran on flotilla's allow-list (needs a Boat key with network.write) although --network was ${values.network}.`);
+const ttlSeconds = script.config?.ttlSeconds ?? 3600;
+// The ready run: a person for its boats, Linear for its pack, and the issue's title read here, from outside flotilla.
+const linearIssue = values["linear-issue"] || env.E2E_LINEAR_ISSUE;
+const person = script.config?.ready ? `${namePrefix.replace(/-$/, "")}@example.com` : undefined;
+if (script.config?.ready) {
+  if (!env.LINEAR_API_KEY) missing.push("LINEAR_API_KEY");
+  if (!linearIssue) missing.push("--linear-issue (or E2E_LINEAR_ISSUE)");
+}
 warnings.push(
   `Boat key: ${boatKeyName}. ` +
     (aiProxyOn
@@ -205,6 +219,7 @@ const serverEnv: NodeJS.ProcessEnv = {
   BOAT_API_KEY: boatKey,
   ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY,
   FLOTILLA_E2E_GH_TOKEN: boatGhToken,
+  ...(script.config?.ready && env.LINEAR_API_KEY ? { FLOTILLA_E2E_LINEAR_KEY: env.LINEAR_API_KEY } : {}),
 };
 writeFileSync(
   serverEnv.FLOTILLA_CONFIG!,
@@ -216,11 +231,14 @@ writeFileSync(
       coordinatorModel: values["coordinator-model"]!,
       githubEnv: "FLOTILLA_E2E_GH_TOKEN",
       maxBoats: 4,
-      ttlSeconds: 3600,
+      ttlSeconds,
       canLaunch: Boolean(script.canLaunch),
       dailyUsd: Number(values["max-usd"]),
-      network: values.network === "allow" ? "allow" : "open",
+      network,
       aiProxy: aiProxyOn,
+      ...(script.config?.ready
+        ? { person, linearEnv: "FLOTILLA_E2E_LINEAR_KEY", packHosts: [READY_ALLOWED_HOST], maxLifetimeSeconds: 2 * 3600 }
+        : {}),
     }),
     null,
     2,
@@ -377,6 +395,7 @@ const ctx: RunContext = {
       children,
       salt,
     ),
+  fileAt: (ref, path) => githubFile(ghToken ?? "", repo, ref, path),
 };
 
 const checks: RunCheck[] = [];
@@ -475,6 +494,18 @@ process.on("unhandledRejection", (e) => stopNow(`crashed: ${(e as Error)?.messag
 
 async function main(): Promise<void> {
   if (missing.length) throw new Error(`missing ${missing.join(", ")}; set it in the environment or ${values["env-file"]}`);
+  if (script.config?.ready) {
+    const facts: ReadyFacts = {
+      person: person!,
+      ttlSeconds,
+      allowedHost: READY_ALLOWED_HOST,
+      blockedHost: READY_BLOCKED_HOST,
+      linearIssue: linearIssue!,
+      linearTitle: await linearTitle(env.LINEAR_API_KEY!, linearIssue!),
+    };
+    ctx.ready = facts;
+    log.add("note", `ready run: boats started by ${facts.person}, TTL ${ttlSeconds / 60} min, pack host ${facts.allowedHost}; Linear ${facts.linearIssue} is titled ${JSON.stringify(facts.linearTitle)}`);
+  }
   const seed = await ensureSampleRepo(ghToken!, repo, log);
   await createBaseBranch(ghToken!, repo, baseBranch, seed);
   log.add("note", `base branch ${baseBranch} cut from seed ${seed.slice(0, 7)}`);

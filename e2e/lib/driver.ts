@@ -208,11 +208,20 @@ export interface ConfigOpts {
    * account.admin; without one it must be false, and a boat that may launch boats starts as a plain boat.
    */
   aiProxy: boolean;
+  /** Who starts the run's boats (`person`): each boat carries it as `flotilla.by`. */
+  person?: string;
+  /** Name of the env var on the server holding a Linear API key: the pack names a `linear` account reading it. */
+  linearEnv?: string;
+  /** Extra network hosts the pack names. */
+  packHosts?: string[];
+  /** The longest a boat is kept on while its item is in progress (`boat.maxLifetimeSeconds`). */
+  maxLifetimeSeconds?: number;
 }
 
 /** A flotilla config for one run. It holds no secrets, only the names of env vars that do. */
 export function runConfig(o: ConfigOpts): Record<string, unknown> {
   return {
+    ...(o.person ? { person: o.person } : {}),
     envFiles: [],
     boat: {
       apiKey: { fromEnv: "BOAT_API_KEY" },
@@ -223,10 +232,12 @@ export function runConfig(o: ConfigOpts): Record<string, unknown> {
       maxBoats: o.maxBoats,
       aiProxy: o.aiProxy,
       network: { mode: o.network },
+      ...(o.maxLifetimeSeconds ? { maxLifetimeSeconds: o.maxLifetimeSeconds } : {}),
     },
     accounts: {
       anthropic: { vendor: "anthropic", env: { ANTHROPIC_API_KEY: { fromEnv: "ANTHROPIC_API_KEY" } } },
       github: { vendor: "github", env: { GH_TOKEN: { fromEnv: o.githubEnv } } },
+      ...(o.linearEnv ? { linear: { vendor: "linear", env: { LINEAR_API_KEY: { fromEnv: o.linearEnv } } } } : {}),
     },
     agents: {
       claude: { harness: "claude", model: o.workerModel, effort: "low", accounts: ["anthropic"] },
@@ -236,7 +247,8 @@ export function runConfig(o: ConfigOpts): Record<string, unknown> {
       tree: {
         repos: [o.repo],
         dir: "code",
-        accounts: ["github"],
+        accounts: o.linearEnv ? ["github", "linear"] : ["github"],
+        ...(o.packHosts?.length ? { networkAllow: o.packHosts } : {}),
         ...(o.canLaunch ? { canLaunch: true } : {}),
         rules: [
           `Work in ~/code/${o.repo.split("/")[1]}.`,
@@ -399,6 +411,29 @@ export async function exportTreeHtml(server: FlotillaServer, env: NodeJS.Process
     }
   }
   return { why: whys.join("; ") };
+}
+
+/** A file's text on GitHub at a ref, or null when it is not there. */
+export async function githubFile(token: string, repo: string, ref: string, path: string): Promise<string | null> {
+  const res = await fetch(`https://api.github.com/repos/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`, {
+    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github.raw+json", "user-agent": "flotilla-e2e" },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`GitHub GET ${path}@${ref}: ${res.status} ${(await res.text()).slice(0, 200)}`);
+  return res.text();
+}
+
+/** An issue's title, read from Linear with the run's own key: the truth a boat's answer is judged by. */
+export async function linearTitle(apiKey: string, issue: string): Promise<string> {
+  const res = await fetch("https://api.linear.app/graphql", {
+    method: "POST",
+    headers: { authorization: apiKey, "content-type": "application/json" },
+    body: JSON.stringify({ query: "query($id: String!) { issue(id: $id) { title } }", variables: { id: issue } }),
+  });
+  const body = (await res.json().catch(() => null)) as { data?: { issue?: { title?: string } }; errors?: { message?: string }[] } | null;
+  const title = body?.data?.issue?.title;
+  if (!res.ok || !title) throw new Error(`Linear has no issue ${issue} for this key: ${res.status} ${body?.errors?.[0]?.message ?? ""}`.trim());
+  return title;
 }
 
 export function sleep(ms: number): Promise<void> {

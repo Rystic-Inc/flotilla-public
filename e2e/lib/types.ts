@@ -30,6 +30,8 @@ export interface TruthSandbox {
   parent: string | null;
   labels: Record<string, string>;
   createdAt: string | null;
+  /** When Boat will stop it (its TTL's end, `archiveAfter`); null when it has none. Unset in runs recorded before this was read. */
+  expiresAt?: string | null;
   /** Boat machine dollars so far, from GET /sandboxes/{id}/usage, when Boat answered. */
   machineUsd?: number | null;
 }
