@@ -22,3 +22,5 @@ Key trust boundaries:
 - Coordinators that act on boat output (relay wakes, check-ins) keep their fleet tools. Boat output can try to steer them into launching, stopping or running commands on boats.
 - There are no hard spend caps. Usage figures are estimates, and token counts are read from files the boats write.
 - The loopback UI trusts any local process that sends its `x-flotilla` header.
+- A read-only tree link (`flotilla cloud open --read-only`) shows the work tree to anyone who has it: goals, coordinator and item names, branches and pull request links, redacted as on the page. It changes nothing and reads nothing else, and it lasts until the home boat's access token is replaced.
+- A home boat keeps the scoped Boat keys `cloud up` replaced (so it can delete the boats they made) until they expire or `cloud down --delete` revokes them.

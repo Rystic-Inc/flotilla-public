@@ -11,7 +11,8 @@ import { describeEvent, fleetToolsFor, toText } from "./tools.ts";
 const HELP = `flotilla: coding agents in Boat sandboxes
 
 Start here
-  ${NPX_COMMAND.padEnd(36)} open the page (walks you through first-run setup if needed)
+  ${NPX_COMMAND.padEnd(36)} open the page (walks you through first-run setup if needed);
+  ${"".padEnd(36)} with a home boat configured, print its status instead
   flotilla up [--port <n>] [--no-open]  open the page: setup, boats, usage, and the coordinator
   flotilla setup                        guided terminal setup (Boat key, one model, spending limit)
   flotilla doctor                       check the setup: Boat key, accounts, coordinator, relay
@@ -37,13 +38,20 @@ Boats
   flotilla interrupt <name>
   flotilla exec <name> "<command>"
   flotilla network <name> <allow|open|deny> [--allow-host <host>]...  change a boat's outbound network policy
-  flotilla stop <name> | --all
+  flotilla stop <name> | --all                         remove a boat (with --remote, the home boat removes its own)
+
+Coordinators
+  flotilla ask <coordinator> "<text>" [--no-wait]       write to a coordinator (id or name), print its replies until the turn ends
+  flotilla chat <coordinator> [--last <n>]              read a coordinator's chat (its last n turns, default 3), and follow a running turn to its end
+      Both use the home boat's page when one is configured (--local: this machine's page).
 
 Work items (the plan, and each boat's branch and pull request after the boat is gone)
   flotilla work [ls] [--coordinator <id>] [--state left|now|you|done] [--json]
   flotilla work add "<title>" [--group <name>] [--goal <text>] [--note <text>] [--coordinator <id>]
   flotilla work set <id> [--state left|now|you|done] [--title <t>] [--group <g>] [--goal <g>] [--note <n>]
+  flotilla work attach <boat> <id>                      put a boat launched by hand on a work item
   flotilla work rm <id>
+      With --remote (or \`flotilla cloud use remote\`), work commands read and change the home boat's items.
   flotilla tree [--json | --html] [--remote]            the work tree: goal, coordinator, state, branch, item, pull request
       flotilla tree --html > tree.html                 a copy of the /tree page that opens with no server
 
@@ -76,14 +84,17 @@ Cloud
       --type sizes a new home boat (default: boat.type) and resizes an existing one (stop, then resume on the new size; its disk is kept).
       --max-boats sets the home boat's boat.maxBoats (saved as cloud.maxBoats, set again on each cloud up).
   flotilla cloud status [--json]                        home boat status, service health, and persistence
-  flotilla cloud open [--tree] [--forward] [--port <n>] [--no-open]   open the authenticated cloud page (--tree: the work tree)
+  flotilla cloud open [--tree] [--read-only] [--forward] [--port <n>] [--no-open]
+      Open the authenticated cloud page; --tree opens the work tree, --read-only prints a link that can only view the
+      tree (one to share: it signs a browser in to /tree and nothing else).
   flotilla cloud down [--snapshot <name>] [--delete]    stop the home boat (keeps Boat disk snapshot) or --delete
   flotilla cloud move <from> <to> [--dry-run] [--json]  move the coordinators and work items of one home boat to another
       Home boats are named as cloud up named them. Stops flotilla on both (in-flight coordinator turns end), adds <from>'s
       coordinators, work items, conversations and usage ledger to <to> under ids free there, labels their boats as <to>'s,
       moves <from>'s copy aside and leaves its flotilla stopped, then starts flotilla on <to>. --dry-run only reports.
-  flotilla cloud use <remote|local>                     choose whether CLI commands target cloud by default
-      Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, sims, options, usage, tree.
+  flotilla cloud use <remote|local|name>                choose whether CLI commands target cloud by default, or which home boat
+      this machine points at (one \`cloud up <name>\` brought up; each home boat's tokens are kept under its own name).
+      Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, sims, options, usage, tree, work.
       With a home boat configured, up, ui and launch start nothing on this machine unless --local is passed;
       up --remote (or ui --remote) opens the home boat's page.
 
@@ -195,6 +206,8 @@ async function main(argv: string[]): Promise<void> {
       local: { type: "boolean" },
       delete: { type: "boolean" },
       "dry-run": { type: "boolean" },
+      "read-only": { type: "boolean" },
+      "no-wait": { type: "boolean" },
       snapshot: { type: "string" },
       forward: { type: "boolean" },
       tree: { type: "boolean" },
@@ -221,7 +234,7 @@ async function main(argv: string[]): Promise<void> {
     const setup = await import("./setup.ts");
     return (await import("./slack-setup.ts")).slackCommand(setup.ensureConfig(), positionals, values);
   }
-  if (command === "work") return workCommand(positionals, values);
+  if (command === "work") return workCommand(positionals, values, { remote: Boolean(values.remote || leadingRemote), local: Boolean(values.local || leadingLocal) });
   if (command === "doctor") return (await import("./setup.ts")).doctorCommand();
   if (command === "models") return (await import("./setup.ts")).modelsCommand(positionals[0], values);
   if (command === "install") return (await import("./setup.ts")).installCommand(positionals[0]);
@@ -339,6 +352,14 @@ async function main(argv: string[]): Promise<void> {
     const open = (command === "up" || Boolean(values.open)) && !values["no-open"];
     const { configuredHomeBoat, isRemoteSelected, localStartRefusal } = await import("./remote.ts");
     const local = Boolean(values.local || leadingLocal);
+    // Bare `flotilla` with a home boat says how the home boat is, and starts nothing here.
+    if (isBare && !local && configuredHomeBoat(config)) {
+      const { homeStatusLines } = await import("./home-cli.ts");
+      const { cloudStatus, cloudStatusLines } = await import("./cloud.ts");
+      const lines = await homeStatusLines(config, { boatStatus: async () => cloudStatusLines(await cloudStatus(Fleet.open(config))) });
+      process.stdout.write(lines.join("\n") + "\n");
+      return;
+    }
     // With a home boat, `--remote` (or `flotilla cloud use remote`) opens its page instead, as `flotilla cloud open` does.
     if (configuredHomeBoat(config) && isRemoteSelected(config, { remote: Boolean(values.remote || leadingRemote), local })) {
       const resolved = (await import("./cloud.ts")).resolveCloudOpen(config);
@@ -406,21 +427,24 @@ async function main(argv: string[]): Promise<void> {
   }
 
   if (command === "cloud") {
-    const { cloudCommand, resolveCloudOpen } = await import("./cloud.ts");
+    const { cloudCommand, cloudOpenNote, cloudUse, resolveCloudOpen } = await import("./cloud.ts");
     if (positionals[0] === "open" && !values.forward) {
-      const resolved = resolveCloudOpen(config);
+      const readOnly = Boolean(values["read-only"]);
+      const resolved = resolveCloudOpen(config, values.tree ? "/tree" : "/", { readOnly });
       process.stdout.write(resolved.openUrl + "\n");
-      process.stderr.write("Treat this URL like a password; the token in the #fragment signs your browser in and is cleared from the address bar.\n");
+      process.stderr.write(cloudOpenNote(readOnly) + "\n");
       if (!values["no-open"]) openBrowser(resolved.openUrl);
       return;
     }
     if (positionals[0] === "use") {
-      const target = positionals[1]?.toLowerCase();
-      if (target !== "remote" && target !== "local") fail("usage: flotilla cloud use <remote|local>");
-      if (target === "remote" && !config.cloud?.url) fail("no cloud Flotilla instance is configured; run `flotilla cloud up` first");
-      config.cloud = { ...config.cloud, defaultRemote: target === "remote" };
+      let said: string;
+      try {
+        said = cloudUse(config, positionals[1]);
+      } catch (e) {
+        fail((e as Error).message);
+      }
       saveConfig(config);
-      process.stdout.write(`CLI commands now target ${target} Flotilla by default${target === "remote" ? " (override with --local)" : " (override with --remote)"}.\n`);
+      process.stdout.write(said + "\n");
       return;
     }
     let cloudFleet: Fleet;
@@ -430,6 +454,39 @@ async function main(argv: string[]): Promise<void> {
       fail(`${(e as Error).message}\n  Connect Boat by running \`${NPX_COMMAND}\` (or \`flotilla setup\`).`);
     }
     return cloudCommand(cloudFleet, positionals, values, openBrowser);
+  }
+
+  if (command === "ask" || command === "chat") {
+    const { RemoteClient } = await import("./remote.ts");
+    const { askCoordinator, chatTarget, showChat, unreachable } = await import("./home-cli.ts");
+    const ref = positionals[0] ?? fail(`${command} needs a coordinator, by its id or name (bare \`flotilla\` lists the home boat's)`);
+    let text = "";
+    if (command === "ask") {
+      text = positionals.slice(1).join(" ").trim();
+      if (!text && !process.stdin.isTTY) text = (await readStdin()).trim();
+      if (!text) fail('ask needs the text: flotilla ask <coordinator> "…"');
+    }
+    const target = chatTarget(config, {
+      remote: Boolean(values.remote || leadingRemote),
+      local: Boolean(values.local || leadingLocal),
+      ...(values.port !== undefined ? { port: Number(values.port) } : {}),
+    });
+    const client = new RemoteClient(target);
+    const ctl = new AbortController();
+    process.once("SIGINT", () => {
+      ctl.abort();
+      process.stderr.write(`\nstopped reading; the coordinator carries on (\`flotilla chat ${ref}\` reads it)\n`);
+      process.exitCode = 130;
+    });
+    try {
+      if (command === "ask") await askCoordinator(client, ref, text, { wait: !values["no-wait"], signal: ctl.signal });
+      else await showChat(client, ref, { ...(values.last !== undefined ? { last: Number(values.last) } : {}), signal: ctl.signal });
+    } catch (e) {
+      // fetch says only "fetch failed"; what failed (refused, no such host) is its cause.
+      if ((e as Error).message === "fetch failed") fail(unreachable(target, (e as Error).cause ?? e).message);
+      throw e;
+    }
+    return;
   }
 
   const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "network", "sims", "options", "usage", "tree"]);
@@ -698,7 +755,13 @@ async function main(argv: string[]): Promise<void> {
     case "stop": {
       const names = values.all ? (await fleet.list()).map((b) => b.name) : [need("a name or --all", name)];
       for (const n of names) {
-        await fleet.stop(n);
+        try {
+          await fleet.stop(n);
+        } catch (e) {
+          // This machine lists only the boats it launched; a home boat's boats are stopped through it.
+          if (/^no boat named/.test((e as Error).message) && config.cloud?.url) fail(`${(e as Error).message}\n  A boat the home boat launched is stopped through it: flotilla --remote stop ${n}`);
+          throw e;
+        }
         process.stdout.write(`stopped ${n}\n`);
       }
       return;
@@ -719,20 +782,43 @@ async function main(argv: string[]): Promise<void> {
   }
 }
 
-/** `flotilla work`: the work items on this machine, read and changed without Boat. */
-async function workCommand(positionals: string[], values: Record<string, string | boolean | string[] | undefined>): Promise<void> {
+/**
+ * `flotilla work`: the work items on this machine, read and changed without Boat; with --remote (or
+ * `flotilla cloud use remote`), the home boat's, through its page.
+ */
+async function workCommand(
+  positionals: string[],
+  values: Record<string, string | boolean | string[] | undefined>,
+  where: { remote?: boolean; local?: boolean },
+): Promise<void> {
   const { WorkStore, isWorkState, WORK_STATES } = await import("./work.ts");
-  const store = new WorkStore();
   const str = (k: string) => (typeof values[k] === "string" ? (values[k] as string) : undefined);
   const state = str("state");
   if (state !== undefined && !isWorkState(state)) fail(`--state must be one of ${WORK_STATES.join(", ")}`);
   const out = (v: unknown) => void process.stdout.write(toText(v) + "\n");
   const [sub = "ls", ...args] = positionals;
+  const { loadConfig } = await import("./config.ts");
+  const { resolveRemoteTarget, RemoteClient } = await import("./remote.ts");
+  // No config at all is this machine's items; with one, --remote (or the saved default) is the home boat's.
+  const config = existsSync(CONFIG_PATH) ? loadConfig() : undefined;
+  let target: import("./remote.ts").RemoteTarget | undefined;
+  try {
+    target = config ? resolveRemoteTarget(config, where) : where.remote ? resolveRemoteTarget({ envFiles: [] }, where) : undefined;
+  } catch (e) {
+    fail((e as Error).message);
+  }
+  const remote = target ? new RemoteClient(target) : undefined;
+  const store = remote ? undefined : new WorkStore();
+  // This machine's items are not the home boat's: an item not found here may be there.
+  const missing = (id: string): never =>
+    fail(`no work item ${id}${config?.cloud?.url ? `\n  The home boat's items are read and changed through it: flotilla --remote work … (or \`flotilla cloud use remote\`)` : ""}`);
+  const change = { title: str("title"), group: str("group"), goal: str("goal"), notes: str("note"), ...(state ? { state } : {}) };
   switch (sub) {
     case "ls": {
-      const items = store.list({ ...(str("coordinator") ? { coordinator: str("coordinator") } : {}), ...(state ? { state } : {}) });
+      const filter = { ...(str("coordinator") ? { coordinator: str("coordinator") } : {}), ...(state ? { state } : {}) };
+      const items = remote ? await remote.work(filter) : store!.list(filter);
       if (values.json) return out(items);
-      if (!items.length) return void process.stdout.write("no work items.\n");
+      if (!items.length) return void process.stdout.write(remote ? "no work items on the home boat.\n" : "no work items.\n");
       process.stdout.write(`${"id".padEnd(9)} ${"state".padEnd(5)} ${"group".padEnd(18)} ${"title".padEnd(32)} ${"boats".padEnd(20)} pull request\n`);
       for (const i of items) {
         const pr = i.pr ? `${i.pr.url} (${i.pr.state})` : i.branch ? `branch ${i.branch}` : "";
@@ -742,21 +828,55 @@ async function workCommand(positionals: string[], values: Record<string, string 
     }
     case "add": {
       const title = args.join(" ").trim() || str("title") || fail('work add needs a title: flotilla work add "<title>"');
-      return out(store.add([{ title, group: str("group"), goal: str("goal"), notes: str("note"), coordinator: str("coordinator"), ...(state ? { state } : {}) }]));
+      const item = { title, group: str("group"), goal: str("goal"), notes: str("note"), coordinator: str("coordinator"), ...(state ? { state } : {}) };
+      return out(remote ? await remote.addWork([item]) : store!.add([item]));
     }
     case "set": {
       const id = args[0] ?? fail("work set needs an item id");
-      return out(store.update(id, { title: str("title"), group: str("group"), goal: str("goal"), notes: str("note"), ...(state ? { state } : {}) }, "person"));
+      if (!remote && !store!.get(id)) missing(id);
+      return out(remote ? await remote.updateWork(id, change) : store!.update(id, change, "person"));
+    }
+    case "attach": {
+      const [boat, id] = args;
+      if (!boat || !id) fail("work attach needs a boat and an item: flotilla work attach <boat> <item id>");
+      if (remote) {
+        const r = await remote.attachWork(id, boat);
+        process.stdout.write(`${r.boat} is on ${id} (${r.item.title})${r.from ? `; it was on ${r.from}` : ""}\n`);
+        return;
+      }
+      if (!store!.get(id)) missing(id);
+      let fleet: Fleet;
+      try {
+        fleet = Fleet.open(config ?? (await import("./setup.ts")).ensureConfig());
+      } catch (e) {
+        fail(`${(e as Error).message}\n  Connect Boat by running \`${NPX_COMMAND}\` (or \`flotilla setup\`).`);
+      }
+      await adoptOwn(fleet);
+      const done = await fleet.attach(boat, id);
+      const item = store!.update(id, { boats: [done.boat.name] }, "person");
+      process.stdout.write(`${done.boat.name} is on ${id} (${item.title})${done.from ? `; it was on ${done.from}` : ""}\n`);
+      return;
     }
     case "rm": {
       const id = args[0] ?? fail("work rm needs an item id");
-      if (!store.get(id)) fail(`no work item ${id}`);
-      store.remove(id);
+      if (remote) {
+        await remote.removeWork(id);
+        return void process.stdout.write(`removed ${id}\n`);
+      }
+      if (!store!.get(id)) missing(id);
+      store!.remove(id);
       return void process.stdout.write(`removed ${id}\n`);
     }
     default:
       fail(`unknown work command ${sub}. Run \`flotilla help\`.`);
   }
+}
+
+/** All of stdin, as text (for `flotilla ask <coordinator>` with the text piped in). */
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) chunks.push(c as Buffer);
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 /**

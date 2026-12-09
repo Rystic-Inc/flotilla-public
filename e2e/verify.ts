@@ -2,7 +2,7 @@
 // End-to-end tree check: `npm run verify:e2e -- --run <name> --repo <owner/name>`.
 // Drives flotilla on real Boat, records GitHub and Boat as the truth, snapshots
 // /api/tree, checks one against the other and writes one HTML proof report.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -236,6 +236,38 @@ async function freePort(from: number): Promise<number> {
 }
 
 const server = new FlotillaServer(values.port ? Number(values.port) : await freePort(45170), serverEnv, runDir);
+
+// The person's machine (the mac-cli run): its own HOME and work items, no Boat key, and a config whose home
+// box is the run's page, the CLI's default target. The page takes no access token, so any token stands in.
+const macHome = join(runDir, "mac");
+mkdirSync(join(macHome, ".config", "flotilla"), { recursive: true });
+const macEnv: NodeJS.ProcessEnv = {
+  PATH: env.PATH,
+  LANG: env.LANG ?? "C.UTF-8",
+  HOME: macHome,
+  FLOTILLA_CONFIG: join(macHome, ".config", "flotilla", "config.json"),
+  FLOTILLA_WORK: join(macHome, ".config", "flotilla", "work.json"),
+  FLOTILLA_AUDIT_DIR: join(macHome, "audit"),
+  E2E_MAC_PAGE_TOKEN: randomBytes(24).toString("base64url"),
+};
+writeFileSync(
+  macEnv.FLOTILLA_CONFIG!,
+  JSON.stringify({ envFiles: [], cloud: { sandboxId: "e2e-run-page", name: "e2e-run-page", url: server.url, port: server.port, authToken: { fromEnv: "E2E_MAC_PAGE_TOKEN" }, defaultRemote: true } }, null, 2),
+);
+function macCli(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((done) => {
+    const child = spawn(process.execPath, [join(REPO_ROOT, "bin/flotilla.mjs"), ...args], { env: macEnv, cwd: macHome, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill("SIGKILL"), 120_000);
+    child.stdout.on("data", (c: Buffer) => (stdout += c.toString("utf8")));
+    child.stderr.on("data", (c: Buffer) => (stderr += c.toString("utf8")));
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      done({ code, stdout, stderr });
+    });
+  });
+}
 const recorder = startRecorder({ ...recorderOpts, onReading: (r) => r.boat.sandboxes.filter((s) => !GONE.has(s.state)).length > 4 && warnings.push(`more than 4 sandboxes alive at ${new Date(r.at).toISOString()}`) });
 const snapper = startSnapshotter(() => server.url, 10_000, () => server.running);
 let recording: Awaited<ReturnType<typeof startRecording>> | undefined;
@@ -287,6 +319,17 @@ const ctx: RunContext = {
     await sleep(downMs);
     await server.start();
     log.add("server-start", "flotilla ui started again");
+  },
+  cli: async (args) => {
+    const r = await macCli(args);
+    log.add("cli", `flotilla ${args.join(" ")} from the Mac, through the page: ${r.code === 0 ? "ok" : `exit ${r.code} ${r.stderr.trim().split("\n").pop() ?? ""}`}`, { ok: r.code === 0 });
+    return r;
+  },
+  stopFromCli: async (s) => {
+    const name = s.labels["flotilla.name"] || s.name;
+    const r = await macCli(["stop", name]);
+    log.add("boat-kill", `flotilla stop ${name} (${s.id}) from the Mac, through the page: ${r.code === 0 ? "stopped" : `exit ${r.code} ${r.stderr.trim().slice(-200)}`}`, { target: s.id, ok: r.code === 0 });
+    return r.code === 0;
   },
   note: (d) => log.add("note", d),
   sleep,

@@ -465,7 +465,7 @@ test("an Outcome line from the person sets the goal from its text, or leaves a l
     await p.post(`/api/coordinators/${p.coordinator}/ask`, { text: "Is Outcome: #3 Checkout shipped there yet?\nOutcome: #3 Checkout shipped" });
     assert.deepEqual((await view()).goal, first);
     await until(async () => !(await view()).busy, "the turn to end");
-    await p.post(`/api/coordinators/${p.coordinator}/ask`, { text: "Outcome: 4 Every pricing page shows annual plans" });
+    await p.post(`/api/coordinators/${p.coordinator}/ask`, { text: "Outcome: 4 Every pricing page on the site shows annual plans beside monthly" });
     const c = await view();
     assert.equal(c.outcome, "4");
     assert.equal(c.goal, null, "a new outcome too long for a goal leaves none until the coordinator shortens it");

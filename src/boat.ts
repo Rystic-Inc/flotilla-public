@@ -386,6 +386,11 @@ export class BoatClient {
     this.sleep = opts.sleep ?? pause;
   }
 
+  /** The same Boat API, called with another key (one this install held before, for a boat only that key may delete). */
+  withKey(apiKey: string): BoatClient {
+    return new BoatClient({ apiKey, apiUrl: this.apiUrl, fetch: this.fetchImpl, audit: this.audit, sleep: this.sleep });
+  }
+
   /** One call to the Boat API. A GET that fails in a way asking again can clear is asked again, twice; nothing else is repeated. */
   private async call(method: string, path: string, body?: unknown, what = `${method} ${path}`, extra: Record<string, string> = {}): Promise<any> {
     const audited = method !== "GET" && this.audit;

@@ -62,6 +62,7 @@ import type { UsageTracker } from "../usage/tracker.ts";
 import { WORK_STATES, WorkStore, isWorkState, type ItemChange, type PullRequest, type WorkItem, type WorkState } from "../work.ts";
 import { WORK_SYNC_SECONDS, WorkTracker, type WorkTrackerOptions } from "../work-tracker.ts";
 import { buildTree, treeHtml, type Tree, type TreeBoat } from "../tree.ts";
+import { treeViewToken } from "../remote.ts";
 
 const PAGE = new URL("./index.html", import.meta.url);
 /** The group of a coordinator's plan that holds its goal's end step. */
@@ -228,17 +229,21 @@ export class CoordinatorChannel {
     return this.running;
   }
 
-  /** The person's message joins the turn that is running, else goes ahead of waiting relay messages; it lifts a pause. */
-  ask(text: string, opts?: { images?: ImageAttachment[]; storedImages?: StoredImage[] }): void {
+  /**
+   * The person's message joins the turn that is running, else goes ahead of waiting relay messages; it lifts a pause.
+   * Returns the message's number in the chat and whether it joined the running turn, so a reader can wait for the turn it is in.
+   */
+  ask(text: string, opts?: { images?: ImageAttachment[]; storedImages?: StoredImage[] }): { seq: number; joined: boolean } {
     this.paused = false;
     this.wakes = [];
     this.newsWakes = [];
     this.emit({ kind: "user", text, ...(opts?.storedImages?.length ? { images: opts.storedImages } : {}) });
+    const seq = this.log.length;
     if (this.running && this.steer?.(text, opts?.images)) {
       this.lastSteerAt = this.now();
       this.attended = true;
       this.scheduleFlush();
-      return;
+      return { seq, joined: true };
     }
     const firstRelay = this.queue.findIndex((q) => q.kind === "relay");
     this.queue.splice(firstRelay < 0 ? this.queue.length : firstRelay, 0, {
@@ -247,6 +252,7 @@ export class CoordinatorChannel {
       ...(opts?.images?.length ? { images: opts.images } : {}),
     });
     void this.pump();
+    return { seq, joined: false };
   }
 
   /** A boat's message: handed to the turn that is running, else it starts one. */
@@ -408,6 +414,10 @@ const SECURITY_HEADERS: Record<string, string> = {
 const PAGE_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 const SESSION_COOKIE = "flotilla_session";
+/** The cookie of a browser signed in with a read-only tree link: it may view the work tree and nothing else. */
+const VIEW_COOKIE = "flotilla_view";
+/** What a read-only tree link may read: the tree page, the tree, and its stream. */
+const TREE_VIEW_PATHS = new Set(["/tree", "/api/tree", "/api/tree/stream"]);
 
 function sha256(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
@@ -433,6 +443,22 @@ function parseCookies(header: string | undefined): Map<string, string> {
     if (k) out.set(k, v);
   }
   return out;
+}
+
+/** The cookie value of a read-only tree session: from the view token, so it rotates with the access token. */
+export function viewCookieValue(authToken: string): string {
+  return createHmac("sha256", treeViewToken(authToken)).update("flotilla-tree-view-session-v1").digest("base64url");
+}
+
+/** Whether the request carries the read-only tree link's token (as a bearer, for scripts) or its session cookie. */
+function isTreeViewer(req: IncomingMessage, authToken: string): boolean {
+  const auth = req.headers.authorization;
+  if (typeof auth === "string") {
+    const m = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+    if (m && constantTimeEqual(m[1], treeViewToken(authToken))) return true;
+  }
+  const cookie = parseCookies(req.headers.cookie).get(VIEW_COOKIE);
+  return Boolean(cookie && constantTimeEqual(cookie, viewCookieValue(authToken)));
 }
 
 function isAuthenticated(req: IncomingMessage, authToken: string): boolean {
@@ -482,8 +508,8 @@ async function login(token) {
     headers: { "content-type": "application/json", "x-flotilla": "1" },
     body: JSON.stringify({ token }),
   });
-  if (r.ok) { location.replace(location.pathname === "/tree" ? "/tree" : "/"); return; }
   const d = await r.json().catch(() => ({}));
+  if (r.ok) { location.replace(location.pathname === "/tree" || d.view === "tree" ? "/tree" : "/"); return; }
   err.textContent = d.error || "Invalid access token.";
 }
 document.getElementById("f").addEventListener("submit", (e) => {
@@ -1379,6 +1405,16 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         if (req.method === "POST" && path === "/api/auth/login") {
           const body = await readJson(req);
           const candidate = typeof body.token === "string" ? body.token.trim() : "";
+          // A read-only tree link signs the browser in to the tree alone.
+          if (candidate && constantTimeEqual(candidate, treeViewToken(authToken))) {
+            res.writeHead(200, {
+              "content-type": "application/json",
+              "cache-control": "no-store",
+              "set-cookie": `${VIEW_COOKIE}=${viewCookieValue(authToken)}; ${cookieAttrs}; Max-Age=2592000`,
+              ...SECURITY_HEADERS,
+            });
+            return void res.end(JSON.stringify({ ok: true, view: "tree" }));
+          }
           if (!candidate || !constantTimeEqual(candidate, authToken)) {
             return send(res, 401, { error: "invalid access token" });
           }
@@ -1394,12 +1430,21 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
           res.writeHead(200, {
             "content-type": "application/json",
             "cache-control": "no-store",
-            "set-cookie": `${SESSION_COOKIE}=; ${cookieAttrs}; Max-Age=0`,
+            "set-cookie": [`${SESSION_COOKIE}=; ${cookieAttrs}; Max-Age=0`, `${VIEW_COOKIE}=; ${cookieAttrs}; Max-Age=0`],
             ...SECURITY_HEADERS,
           });
           return void res.end(JSON.stringify({ ok: true }));
         }
-        if (!isAuthenticated(req, authToken)) {
+        if (!isAuthenticated(req, authToken) && isTreeViewer(req, authToken)) {
+          // A read-only tree link views the tree and changes nothing: every other page and call is refused.
+          if (req.method === "GET" && path === "/") {
+            res.writeHead(302, { location: "/tree", "cache-control": "no-store", ...SECURITY_HEADERS });
+            return void res.end();
+          }
+          if ((req.method !== "GET" && req.method !== "HEAD") || !TREE_VIEW_PATHS.has(path)) {
+            return send(res, 403, { error: "this link can only view the work tree" });
+          }
+        } else if (!isAuthenticated(req, authToken)) {
           if (req.method === "GET" && (path === "/" || path === "/tree")) {
             res.writeHead(401, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
             return void res.end(LOGIN_PAGE);
@@ -1912,11 +1957,16 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         });
         return void res.end(img.bytes);
       }
-      const cm = /^\/api\/coordinators\/([a-z0-9-]+)\/(ask|stream|close|rename|account)$/.exec(path);
+      const cm = /^\/api\/coordinators\/([a-z0-9-]+)\/(ask|stream|history|close|rename|account)$/.exec(path);
       if (cm) {
         const [, id, action] = cm;
         const seat = seats.get(id);
         if (!seat) return send(res, 404, { error: `no coordinator ${id}; it may have been closed` });
+        // The chat so far, for `flotilla chat`: the stream sends the same, but never says when it has caught up.
+        if (action === "history" && req.method === "GET") {
+          const since = Number(url.searchParams.get("since") ?? 0) || 0;
+          return send(res, 200, { id, name: seat.info.name, busy: seat.channel.busy, events: seat.channel.history.filter((e) => e.seq > since) });
+        }
         if (action === "stream" && req.method === "GET") {
           const push = sse(res);
           const off = seat.channel.subscribe((e) => push(e), Number(url.searchParams.get("since") ?? 0));
@@ -1953,8 +2003,8 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
             seat.info.outcome = outcome.outcome;
             seat.keep();
           }
-          seat.channel.ask(text, parsed.attachments.length ? { images: parsed.attachments, storedImages } : undefined);
-          return send(res, 200, { queued: true, ...viewOf(seat) });
+          const asked = seat.channel.ask(text, parsed.attachments.length ? { images: parsed.attachments, storedImages } : undefined);
+          return send(res, 200, { queued: true, ...viewOf(seat), ...asked });
         }
         if (action === "rename") {
           const name = String(body.name ?? "").trim().slice(0, 60);
@@ -2067,6 +2117,22 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
           return send(res, 200, { items: made });
         } catch (e) {
           return send(res, 400, { error: (e as Error).message });
+        }
+      }
+      // A boat launched by hand (or on another item) is put on an item: its label says so, and the item lists it.
+      const attach = /^\/api\/work\/([a-z0-9]+)\/attach$/.exec(path);
+      if (attach && req.method === "POST") {
+        if (!fleet) return send(res, 400, { error: "Connect your Boat API key first (open Setup)." });
+        const body = await readJson(req);
+        const boatName = typeof body.boat === "string" ? body.boat.trim() : "";
+        if (!boatName) return send(res, 400, { error: "attach needs a boat" });
+        if (!workStore().get(attach[1])) return send(res, 404, { error: `no work item ${attach[1]}` });
+        try {
+          const done = await fleet.attach(boatName, attach[1]);
+          const item = workStore().update(attach[1], { boats: [done.boat.name] }, "person", `${done.boat.name} attached by hand`);
+          return send(res, 200, { item: redactDeep(item), boat: done.boat.name, ...(done.from ? { from: done.from } : {}) });
+        } catch (e) {
+          return send(res, /^no boat named/.test((e as Error).message) ? 404 : 400, { error: (e as Error).message });
         }
       }
       const workMatch = /^\/api\/work\/([a-z0-9]+)$/.exec(path);

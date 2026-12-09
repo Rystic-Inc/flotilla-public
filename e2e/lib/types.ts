@@ -63,6 +63,7 @@ export interface DriverEvent {
     | "pr-merge"
     | "pr-close"
     | "boat-kill"
+    | "cli"
     | "note"
     | "error"
     | "teardown"

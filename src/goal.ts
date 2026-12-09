@@ -1,11 +1,11 @@
 // A coordinator's goal: the box in the work tree's Goal column, which the coordinator sets itself.
 
 /** The most characters a coordinator's goal has: it is a box in the work tree's Goal column. */
-export const GOAL_MAX = 17;
+export const GOAL_MAX = 60;
 
 /** What a coordinator is working towards, set by the coordinator itself (goal_set) or by an `Outcome:` line from the person. */
 export interface CoordinatorGoal {
-  /** The end state, at most GOAL_MAX characters: "Checkout shipped". */
+  /** The end state, at most GOAL_MAX characters: "Checkout shipped". The tree cuts a long one to fit its box; its hover has all of it. */
   text: string;
   met?: boolean;
   setAt: number;

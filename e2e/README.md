@@ -45,8 +45,9 @@ teardown.
 | `needs-person` | Gives a task that waits on a decision only the person can make, and never answers. The coordinator is told to plan two items, the decision (waits on the person) and "Slugify implemented" (not started), so the script expects 1 waiting and 1 not started. The run is meant to stop before any launch: no sandbox and 0/0 timing are expected, and its report says so. |
 | `restart` | The normal task, but stops `flotilla ui` for 30 s once the first PR is open, then starts it again. It merges by part like normal, and fails the same way. |
 | `delegation` | One boat that may launch boats, told to have a child boat open the PR. |
+| `mac-cli` | One part (slugify), one boat. Once its PR is open, a second flotilla CLI stands in for the person's Mac: its own HOME and work items, no Boat key, and a config whose home box is the run's page (the default target). It runs `flotilla work ls --json` to find the part's item, `flotilla work set <item> --note …` and reads the note back, then `flotilla stop <boat>`, logged as a boat-kill, and waits for Boat to show the boat gone. Then it merges the PR. Any of those that does not take fails the run; the timing check judges the stop like any kill. |
 
-`normal` is the main run. The other four are still being tuned
+`normal` is the main run. The other five are still being tuned
 against real behaviour.
 
 ## What a run does

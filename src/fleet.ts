@@ -860,6 +860,12 @@ export class Fleet {
   private adopting: Promise<void> | undefined;
   /** Where the person comes from when the config names none: `git config user.email`, read once; a test gives its own. */
   gitEmail: () => string | undefined = onceGitEmail;
+  /**
+   * Boat keys this install held before its own (a home box's key that `cloud up` replaced): Boat lets only
+   * the key that made a boat delete it, so a boat launched before the key changed is deleted with the key
+   * that made it. Read from FORMER_BOAT_KEYS_DIR; a test gives its own.
+   */
+  formerKeys: () => string[] = readFormerKeys;
 
   /** Who starts this fleet's boats: the config's `person`, else `git config user.email`; unset when neither says. */
   get person(): string | undefined {
@@ -1836,8 +1842,76 @@ export class Fleet {
   async stop(name: string): Promise<void> {
     const b = await this.find(name);
     await this.hooks.beforeStop?.(b.name);
-    await this.boat.delete(b.id);
+    await this.deleteBoat(b);
     if (b.launchKeyId) await this.boat.revokeApiKey(b.launchKeyId).catch(() => {});
     await this.hooks.onStop?.(b.name);
   }
+
+  /**
+   * Deletes a boat. A launch-scoped key (a home box's) may delete only the boats it made, so when Boat
+   * refuses (403), the keys this install held before its own are tried in turn: a boat launched before
+   * `cloud up` replaced the home box's key is deleted with the key that made it.
+   */
+  private async deleteBoat(b: BoatInfo): Promise<void> {
+    try {
+      await this.boat.delete(b.id);
+      return;
+    } catch (e) {
+      if (!(e instanceof BoatError && e.status === 403)) throw e;
+      let former: string[] = [];
+      try {
+        former = this.formerKeys();
+      } catch {
+        // No former keys to read: the refusal stands.
+      }
+      for (const key of former) {
+        try {
+          await this.boat.withKey(key).delete(b.id);
+          return;
+        } catch (e2) {
+          // A key that did not make it (403) or has expired (401) is not the one; anything else is a real failure.
+          if (!(e2 instanceof BoatError && (e2.status === 403 || e2.status === 401))) throw e2;
+        }
+      }
+      throw new BoatPermissionError(
+        `Boat would not let flotilla's Boat key here delete ${b.name} (${b.id}): only the key that made a boat may delete it, and no key flotilla holds here made it${former.length ? ` (${former.length} former key${former.length === 1 ? "" : "s"} tried too)` : ""}. Delete it with the key that launched it (\`boat delete ${b.id}\`), or let its TTL end it.`,
+        e.message,
+      );
+    }
+  }
+
+  /**
+   * Puts a boat launched by hand (or on another item) on a work item: its `flotilla.item` label says so,
+   * so the item reads the boat's branch and pull request, and the tree draws it under the item. The item's
+   * own list of boats is the caller's to add to (the work store is the page's or the terminal's).
+   */
+  async attach(name: string, item: string): Promise<{ boat: BoatInfo; from?: string }> {
+    if (!isItemId(item)) throw new Error(`work item ${JSON.stringify(item)} is not an item id (like w1a2b3c)`);
+    const b = await this.find(name);
+    if (b.role === "coordinator") throw new Error(`${b.name} is a coordinator's boat; only a boat that does the work goes on a work item`);
+    if (b.item === item) return { boat: b };
+    await this.boat.setLabels(b.id, labelsOf({ ...b, item }));
+    return { boat: { ...b, item }, ...(b.item ? { from: b.item } : {}) };
+  }
+}
+
+/** Where a home box keeps the Boat keys it held before its own (one file per key, 0600), so it can still delete the boats they made. */
+export const FORMER_BOAT_KEYS_DIR = "~/.config/flotilla/secrets/boat-keys";
+
+function readFormerKeys(): string[] {
+  const dir = expandHome(FORMER_BOAT_KEYS_DIR);
+  if (!existsSync(dir)) return [];
+  const keys: string[] = [];
+  for (const f of readdirSync(dir).sort()) {
+    try {
+      const key = readFileSync(join(dir, f), "utf8").trim();
+      if (key) {
+        keys.push(key);
+        rememberSecret("BOAT_API_KEY", key);
+      }
+    } catch {
+      // An unreadable file is no key.
+    }
+  }
+  return keys;
 }

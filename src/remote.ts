@@ -1,15 +1,39 @@
 // Authenticated HTTP client for driving a cloud Flotilla instance (`flotilla --remote ...`).
+import { createHmac } from "node:crypto";
 import type { Config } from "./config.ts";
 import type { ImageAttachment } from "./coordinator.ts";
 import { loadEnv, resolveSecret } from "./env.ts";
 import type { BoatInfo } from "./fleet.ts";
 import type { SimulatorUi } from "./simulators.ts";
 import type { UsageReport } from "./usage/tracker.ts";
+import type { WorkItem } from "./work.ts";
 
 export interface RemoteTarget {
   url: string;
-  authToken: string;
+  /** The page's access token; a page on this machine started without one takes none. */
+  authToken?: string;
   hostToken?: string;
+}
+
+/**
+ * The token of a link that can only view the work tree (`flotilla cloud open --read-only`): made from the
+ * page's access token, so the page knows it without being told and a new access token makes a new one.
+ * It signs a browser in to `/tree` and `/api/tree` and nothing else, so it can be shared where the access
+ * token cannot.
+ */
+export function treeViewToken(authToken: string): string {
+  return createHmac("sha256", authToken).update("flotilla-tree-view-v1").digest("base64url");
+}
+
+/** One event of a coordinator's chat, as the page streams it (src/ui/server.ts ChatEvent). */
+export type RemoteChatEvent = { seq: number; kind: string; text?: string; name?: string; input?: unknown; message?: string; from?: string; busy?: boolean; tone?: string; midTurn?: boolean };
+
+export interface RemoteCoordinator {
+  id: string;
+  name: string;
+  goal: { text: string; met?: boolean; setAt: number; metAt?: number } | null;
+  busy: boolean;
+  account: string | null;
 }
 
 export interface RemoteLaunchResult {
@@ -121,7 +145,7 @@ export function resolveRemoteTarget(
 
 export class RemoteClient {
   readonly url: string;
-  private authToken: string;
+  private authToken: string | undefined;
   private hostToken: string | undefined;
   private fetchImpl: typeof fetch;
 
@@ -132,15 +156,17 @@ export class RemoteClient {
     this.fetchImpl = fetchImpl;
   }
 
-  private async call<T = any>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
-    const headers: Record<string, string> = {
-      authorization: `Bearer ${this.authToken}`,
-    };
+  private headers(): Record<string, string> {
+    const headers: Record<string, string> = {};
+    if (this.authToken) headers.authorization = `Bearer ${this.authToken}`;
     if (this.hostToken) headers.cookie = `_port_auth=${this.hostToken}`;
-    if (method === "POST") {
-      headers["x-flotilla"] = "1";
-      headers["content-type"] = "application/json";
-    }
+    return headers;
+  }
+
+  private async call<T = any>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
+    const headers = this.headers();
+    if (method !== "GET") headers["x-flotilla"] = "1";
+    if (method === "POST") headers["content-type"] = "application/json";
     const res = await this.fetchImpl(this.url + path, {
       method,
       headers,
@@ -166,23 +192,98 @@ export class RemoteClient {
     return this.call("GET", "/api/boats");
   }
 
-  coordinators(): Promise<{ coordinators: { id: string; name: string; goal: { text: string; met?: boolean; setAt: number; metAt?: number } | null; busy: boolean; account: string | null }[]; choices: unknown[] }> {
+  coordinators(): Promise<{ coordinators: RemoteCoordinator[]; choices: unknown[] }> {
     return this.call("GET", "/api/coordinators");
   }
 
-  askCoordinator(id: string, text: string, images?: ImageAttachment[]): Promise<{ queued: boolean; id: string; name: string; busy: boolean }> {
+  /** The coordinator a person names: by its id, else by its name (any case); an error naming them all when none or several match. */
+  async findCoordinator(ref: string): Promise<RemoteCoordinator> {
+    const { coordinators } = await this.coordinators();
+    const byId = coordinators.find((c) => c.id === ref);
+    if (byId) return byId;
+    const byName = coordinators.filter((c) => c.name.toLowerCase() === ref.trim().toLowerCase());
+    if (byName.length === 1) return byName[0];
+    const known = coordinators.map((c) => `${c.id} (${c.name})`).join(", ") || "none";
+    throw new Error(byName.length ? `${byName.length} coordinators are named ${ref}; name one by its id: ${known}` : `no coordinator ${ref}; the coordinators are ${known}`);
+  }
+
+  /**
+   * Writes to a coordinator. `seq` is the number of the person's message in the chat, and `joined` says it
+   * went into the turn that was running rather than waiting for its own.
+   */
+  askCoordinator(id: string, text: string, images?: ImageAttachment[]): Promise<{ queued: boolean; id: string; name: string; busy: boolean; seq?: number; joined?: boolean }> {
     return this.call("POST", `/api/coordinators/${encodeURIComponent(id)}/ask`, {
       text,
       ...(images?.length ? { images } : {}),
     });
   }
 
+  /** A coordinator's chat so far (after `since`), and whether a turn is running. */
+  coordinatorHistory(id: string, since = 0): Promise<{ events: RemoteChatEvent[]; busy: boolean; id: string; name: string }> {
+    return this.call("GET", `/api/coordinators/${encodeURIComponent(id)}/history${since ? `?since=${encodeURIComponent(String(since))}` : ""}`);
+  }
+
+  /**
+   * Reads a coordinator's chat as it happens, from after `since`: each event goes to `onEvent`, and the
+   * stream is closed once `onEvent` returns true (as when the turn it waits on has ended) or `signal` aborts.
+   */
+  async followCoordinator(id: string, since: number, onEvent: (e: RemoteChatEvent) => boolean | void, signal?: AbortSignal): Promise<void> {
+    const ctl = new AbortController();
+    const abort = () => ctl.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      const res = await this.fetchImpl(`${this.url}/api/coordinators/${encodeURIComponent(id)}/stream?since=${encodeURIComponent(String(since))}`, {
+        method: "GET",
+        headers: { ...this.headers(), accept: "text/event-stream" },
+        signal: ctl.signal,
+      });
+      if (!res.ok || !res.body) {
+        const text = await res.text().catch(() => "");
+        let error = text.slice(0, 200) || res.statusText;
+        try {
+          error = JSON.parse(text).error ?? error;
+        } catch {
+          // Not JSON: the text says what went wrong.
+        }
+        throw new RemoteError(res.status, res.status === 401 ? `cloud Flotilla rejected the access token (${error}); run \`flotilla cloud status\` or \`flotilla cloud up\`` : String(error));
+      }
+      const decoder = new TextDecoder();
+      let buf = "";
+      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+        buf += decoder.decode(chunk, { stream: true });
+        let end: number;
+        while ((end = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, end);
+          buf = buf.slice(end + 2);
+          const data = block
+            .split("\n")
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => l.slice(5).replace(/^ /, ""))
+            .join("\n");
+          if (!data) continue;
+          let event: RemoteChatEvent;
+          try {
+            event = JSON.parse(data) as RemoteChatEvent;
+          } catch {
+            continue;
+          }
+          if (onEvent(event) === true) return;
+        }
+      }
+      throw new Error("the coordinator's chat stream ended before the turn did");
+    } catch (e) {
+      if (ctl.signal.aborted) return;
+      throw e;
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      ctl.abort();
+    }
+  }
+
   async coordinatorImage(id: string, imageId: string): Promise<{ mediaType: string; bytes: Buffer }> {
-    const headers: Record<string, string> = { authorization: `Bearer ${this.authToken}` };
-    if (this.hostToken) headers.cookie = `_port_auth=${this.hostToken}`;
     const res = await this.fetchImpl(`${this.url}/api/coordinators/${encodeURIComponent(id)}/images/${encodeURIComponent(imageId)}`, {
       method: "GET",
-      headers,
+      headers: this.headers(),
     });
     if (!res.ok) {
       throw new RemoteError(res.status, `GET coordinator image: HTTP ${res.status}`);
@@ -254,6 +355,33 @@ export class RemoteClient {
 
   options(): Promise<unknown> {
     return this.call("GET", "/api/options");
+  }
+
+  /** The work items the page keeps (on a home box, the home box's). */
+  async work(filter: { coordinator?: string; state?: string } = {}): Promise<WorkItem[]> {
+    const q = new URLSearchParams();
+    if (filter.coordinator) q.set("coordinator", filter.coordinator);
+    if (filter.state) q.set("state", filter.state);
+    const r = await this.call<{ items: WorkItem[] }>("GET", `/api/work${q.size ? `?${q}` : ""}`);
+    return r.items ?? [];
+  }
+
+  async addWork(items: { title: string; group?: string; goal?: string; notes?: string; coordinator?: string; state?: string }[]): Promise<WorkItem[]> {
+    const r = await this.call<{ items: WorkItem[] }>("POST", "/api/work", { items });
+    return r.items ?? [];
+  }
+
+  updateWork(id: string, change: { title?: string; group?: string; goal?: string; notes?: string; state?: string }): Promise<WorkItem> {
+    return this.call("POST", `/api/work/${encodeURIComponent(id)}`, change);
+  }
+
+  removeWork(id: string): Promise<{ removed: string }> {
+    return this.call("DELETE", `/api/work/${encodeURIComponent(id)}`);
+  }
+
+  /** Puts a boat on a work item, as `flotilla work attach` does on the page's machine. */
+  attachWork(id: string, boat: string): Promise<{ item: WorkItem; boat: string; from?: string }> {
+    return this.call("POST", `/api/work/${encodeURIComponent(id)}/attach`, { boat });
   }
 
   /** The work tree (src/tree.ts), as the cloud page draws it. */
