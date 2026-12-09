@@ -6,7 +6,7 @@ import { test } from "node:test";
 import type { Glance } from "../src/checkin.ts";
 import type { BoatInfo, Fleet } from "../src/fleet.ts";
 import { WorkStore, type PullRequest } from "../src/work.ts";
-import { WorkTracker, boatBranches, readBoatGit, checksOf, deriveState, githubReader, parseBoatBranches, parsePrUrl, repoOfRemote } from "../src/work-tracker.ts";
+import { WorkTracker, boatBranches, readBoatGit, checksOf, deriveState, mergesItself, githubReader, parseBoatBranches, parsePrUrl, repoOfRemote } from "../src/work-tracker.ts";
 
 const boat = (name: string, item?: string, extra: Partial<BoatInfo> = {}): BoatInfo => ({ id: `bx_${name}`, name, state: "ready", harness: "claude", accounts: [], ...(item ? { item } : {}), ...extra });
 const glance = (name: string, g: Partial<Glance>): Glance => ({ name, events: 3, working: false, failed: false, ...g });
@@ -22,6 +22,9 @@ test("the state rules: merged is done, a working boat is now, needs-you, an open
   assert.equal(deriveState({ boats: ["a"] }, { live: live({ status: "needs_you", reason: "pick a plan" }) })?.why, "a needs you: pick a plan");
   assert.equal(deriveState({ boats: ["a"] }, { live: live({ status: "done" }), pr: pr(4, "open") })?.state, "you");
   assert.equal(deriveState({ boats: ["a"] }, { live: live({ working: true }), pr: pr(4, "open") })?.state, "now", "a boat still working on its PR");
+  assert.deepEqual(deriveState({ boats: ["a"] }, { live: live({ status: "done" }), pr: { ...pr(4, "open"), automerge: true, checks: "pending" } }), { state: "now", why: "pull request #4 merges itself once its checks pass", firm: true });
+  assert.equal(deriveState({ boats: ["a"] }, { live: [], pr: { ...pr(4, "open"), automerge: true, checks: "green" } })?.state, "now", "green and merging itself");
+  assert.equal(deriveState({ boats: ["a"] }, { live: [], pr: { ...pr(4, "open"), automerge: true, checks: "failing" } })?.state, "you", "a failing check needs the person");
   assert.equal(deriveState({ boats: ["a"] }, { live: live({ working: true }), pr: pr(4, "merged") })?.state, "done");
   assert.deepEqual(deriveState({ boats: ["a"] }, { live: [], pr: pr(4, "closed") }), { state: "you", why: "pull request #4 closed without merging", firm: true, unlessDone: true });
   assert.equal(deriveState({ boats: ["a"] }, { live: [], prs: [pr(3, "merged"), pr(4, "closed")] })?.state, "done", "one merged and none open is done");
@@ -56,6 +59,12 @@ test("remotes, PR links and the boat's branch listing are read without credentia
 
 test("checks read as failing, pending or green", () => {
   assert.equal(checksOf({ check_runs: [] }, { state: "pending", statuses: [] }), undefined);
+  assert.equal(mergesItself({ auto_merge: { merge_method: "squash" } }), true, "GitHub auto-merge");
+  assert.equal(mergesItself({ labels: [{ name: "codex-automerge" }] }), true);
+  assert.equal(mergesItself({ labels: [{ name: "automerge" }] }), true);
+  assert.equal(mergesItself({ labels: [{ name: "no-automerge" }] }), false);
+  assert.equal(mergesItself({ labels: [{ name: "codex-automerge" }, { name: "needs-human" }] }), false, "a label asking for a person wins");
+  assert.equal(mergesItself({ labels: [{ name: "bug" }] }), false);
   assert.equal(checksOf({ check_runs: [{ status: "completed", conclusion: "success" }, { status: "in_progress", conclusion: null }] }, undefined), "pending");
   assert.equal(checksOf({ check_runs: [{ status: "completed", conclusion: "failure" }, { status: "in_progress", conclusion: null }] }, undefined), "failing");
   assert.equal(checksOf({ check_runs: [{ status: "completed", conclusion: "success" }] }, { state: "success", statuses: [{}] }), "green");
