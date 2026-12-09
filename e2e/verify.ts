@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { parseArgs } from "node:util";
-import { accuracy, judgeKeys, KEY_SCAN, parseReply, scoreReadability, timing, verdict, type KeyScan } from "./lib/checks.ts";
+import { accuracy, judgeKeys, keyScan, parseReply, scanSalt, scoreReadability, timing, verdict, type KeyScan } from "./lib/checks.ts";
 import { createBaseBranch, ensureSampleRepo, EventLog, exportTreeHtml, FlotillaServer, ghPr, judgeUnpushed, launchAtUnpushedCommit, REPO_ROOT, runConfig, sleep } from "./lib/driver.ts";
 import { DEFAULT_ENV_FILE, loadEnvFile, scrub } from "./lib/env.ts";
 import { askReadability } from "./lib/readability.ts";
@@ -355,7 +355,7 @@ const ctx: RunContext = {
     const live = (await readBoatRetrying(boatOpts).catch(() => [] as TruthSandbox[])).filter((s) => isAlive(s) && !keyScans.has(s.name));
     for (const s of live) {
       try {
-        const r = await boatExec(boatOpts, s.id, KEY_SCAN, 60);
+        const r = await boatExec(boatOpts, s.id, keyScan(salt), 120);
         if (r.exitCode !== 0) throw new Error(`exit ${r.exitCode}: ${scrub(r.stderr).slice(0, 200)}`);
         keyScans.set(s.name, { name: s.name, fingerprints: r.stdout.split("\n").map((l) => l.trim()).filter(Boolean) });
         log.add("note", `scanned ${s.name} for the run's keys (${keyScans.get(s.name)!.fingerprints.length} fingerprints)`);
@@ -375,11 +375,14 @@ const ctx: RunContext = {
         { label: "the run's own GitHub login", value: ghToken && ghToken !== boatGhToken ? ghToken : undefined },
       ],
       children,
+      salt,
     ),
 };
 
 const checks: RunCheck[] = [];
 const keyScans = new Map<string, KeyScan>();
+// The run's own salt for key fingerprints: they mean nothing outside this run.
+const salt = scanSalt();
 const seen = new Map<string, string>();
 const machineUsd = new Map<string, number>();
 let flotillaModelUsd: number | null = null;

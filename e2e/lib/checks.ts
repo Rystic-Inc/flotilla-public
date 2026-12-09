@@ -1,6 +1,6 @@
 // Accuracy, timing and readability scoring. Pure functions over the run's records, so
 // they are unit-tested on recorded fixtures and run the same way on a live run.
-import { createHash } from "node:crypto";
+import { randomBytes, scryptSync } from "node:crypto";
 import { isAlive } from "./truth.ts";
 import type { TruthPr, DriverEvent, Mismatch, ReadabilityAnswer, RunCheck, TimingResult, TreeItem, TreeSnapshot, TruthReading } from "./types.ts";
 
@@ -440,27 +440,36 @@ export function verdict(input: {
 // ---------- Strict delegation ----------
 
 /**
- * A short fingerprint of a secret. A boat's key scan prints these and the driver compares them with
- * the run's own secrets, so no secret is ever sent to a boat, printed or written down.
+ * A fingerprint of a secret: scrypt with the run's own random salt. A boat's key scan prints these and
+ * the driver compares them with the run's own secrets, so no secret is ever sent to a boat, printed or
+ * written down, and a fingerprint is no use outside its run.
  */
-export function fingerprint(secret: string): string {
-  return createHash("sha256").update(secret).digest("hex").slice(0, 16);
+export function fingerprint(secret: string, salt: string): string {
+  return scryptSync(secret, salt, 16).toString("hex");
+}
+
+/** A fresh salt for one run's key scans. */
+export function scanSalt(): string {
+  return randomBytes(16).toString("hex");
 }
 
 /**
  * The key scan run on each boat of a strict run: the fingerprint of every environment value, and of
  * every word of 16 characters or more in the files flotilla writes there (the boat's flotilla config
- * and its shell env file). Its text holds no secret, since Boat keeps command text.
+ * and its shell env file). Its text holds only the salt, never a secret, since Boat keeps command text.
  */
-export const KEY_SCAN = [
-  "node -e '",
-  'const f=require("fs"),c=require("crypto"),h=(s)=>c.createHash("sha256").update(s).digest("hex").slice(0,16),o=new Set();',
-  "for(const v of Object.values(process.env))if(v&&v.length>=16)o.add(h(v));",
-  'for(const p of [".config/flotilla/config.json",".flotilla/env.sh"]){let t="";try{t=f.readFileSync(process.env.HOME+"/"+p,"utf8")}catch{}',
-  'for(const w of t.split(/[^A-Za-z0-9_.+:\\/-]+/))if(w.length>=16)o.add(h(w))}',
-  'console.log([...o].join("\\n"))',
-  "'",
-].join("");
+export function keyScan(salt: string): string {
+  if (!/^[0-9a-f]{8,64}$/.test(salt)) throw new Error("the key scan's salt must be hex");
+  return [
+    "node -e '",
+    `const f=require("fs"),c=require("crypto"),h=(s)=>c.scryptSync(s,"${salt}",16).toString("hex"),w=new Set();`,
+    "for(const v of Object.values(process.env))if(v&&v.length>=16)w.add(v);",
+    'for(const p of [".config/flotilla/config.json",".flotilla/env.sh"]){let t="";try{t=f.readFileSync(process.env.HOME+"/"+p,"utf8")}catch{}',
+    'for(const x of t.split(/[^A-Za-z0-9_.+:\\/-]+/))if(x.length>=16)w.add(x)}',
+    'console.log([...w].map(h).join("\\n"))',
+    "'",
+  ].join("");
+}
 
 /** One boat's key scan: its name and the fingerprints it printed, or why it could not be scanned. */
 export interface KeyScan {
@@ -470,8 +479,8 @@ export interface KeyScan {
 }
 
 /** Which of the run's secrets each scanned boat holds. A secret that is unset is not looked for. */
-export function keyHolders(scans: KeyScan[], secrets: { label: string; value: string | undefined }[]): { name: string; holds: string[] }[] {
-  const wanted = secrets.filter((s): s is { label: string; value: string } => Boolean(s.value)).map((s) => ({ label: s.label, print: fingerprint(s.value) }));
+export function keyHolders(scans: KeyScan[], secrets: { label: string; value: string | undefined }[], salt: string): { name: string; holds: string[] }[] {
+  const wanted = secrets.filter((s): s is { label: string; value: string } => Boolean(s.value)).map((s) => ({ label: s.label, print: fingerprint(s.value, salt) }));
   return scans
     .map((scan) => ({ name: scan.name, holds: wanted.filter((w) => scan.fingerprints.includes(w.print)).map((w) => w.label) }))
     .filter((h) => h.holds.length);
@@ -481,9 +490,9 @@ export function keyHolders(scans: KeyScan[], secrets: { label: string; value: st
  * The key check of a strict delegation run: every boat was scanned, the launching boat and at least one
  * boat it launched among them, and none holds the full Boat key, a model key or the run's own GitHub login.
  */
-export function judgeKeys(scans: KeyScan[], secrets: { label: string; value: string | undefined }[], children: string[]): { ok: boolean; detail: string } {
+export function judgeKeys(scans: KeyScan[], secrets: { label: string; value: string | undefined }[], children: string[], salt: string): { ok: boolean; detail: string } {
   const failed = scans.filter((s) => s.error);
-  const held = keyHolders(scans.filter((s) => !s.error), secrets);
+  const held = keyHolders(scans.filter((s) => !s.error), secrets, salt);
   if (held.length) return { ok: false, detail: held.map((h) => `${h.name} holds ${h.holds.join(" and ")}`).join("; ") };
   if (failed.length) return { ok: false, detail: `could not scan ${failed.map((s) => `${s.name} (${s.error})`).join(", ")}` };
   const scannedChild = scans.some((s) => children.includes(s.name));

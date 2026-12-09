@@ -157,10 +157,11 @@ The strict `delegation` run records three:
 - *No boat holds the full Boat key, a model key or the run's own GitHub login.*
   When the child appears, and again when the PR opens, the driver runs a scan
   on every live boat of the run (`POST /sandboxes/{id}/commands`). The scan
-  prints the SHA-256 fingerprint of every environment value, and of every long
-  word in the boat's flotilla config and shell env file. The driver compares
-  these with fingerprints of the run's Boat key, `ANTHROPIC_API_KEY` and
-  `GH_TOKEN`, so no secret is sent to a boat or printed. The lead boat and at
+  prints a fingerprint (scrypt with a random salt for the run) of every
+  environment value, and of every long word in the boat's flotilla config and
+  shell env file. The driver compares these with fingerprints of the run's Boat
+  key, `ANTHROPIC_API_KEY` and `GH_TOKEN`, so no secret is sent to a boat or
+  printed. The lead boat and at
   least one child must be scanned.
 
 **Spend.** The report writes it per run, in three parts:

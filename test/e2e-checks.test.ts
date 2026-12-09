@@ -438,25 +438,28 @@ test("mac-cli finds the part's item through the Mac's CLI, sets it, reads it bac
 
 // ---------- strict delegation (RYS-10041) ----------
 
-test("the key check names each boat that holds the full Boat key, a model key or the run's own GitHub login, by fingerprint only", () => {
+test("the key check names each boat that holds the full Boat key, a model key or the run's own GitHub login, by salted fingerprint only", () => {
   const secrets = [
     { label: "the full Boat key", value: "boat_full_admin_0123456789" },
     { label: "the Anthropic key", value: "sk-ant-real-0123456789" },
     { label: "the run's own GitHub login", value: undefined },
   ];
-  const lead = { name: "flt-e2e-x-lead", fingerprints: [fingerprint("boat_scoped_launch_key_01"), fingerprint("github_pat_sample_only_01")] };
-  const child = { name: "flt-e2e-x-child", fingerprints: [fingerprint("github_pat_sample_only_01")] };
-  assert.deepEqual(keyHolders([lead, child], secrets), []);
-  const ok = judgeKeys([lead, child], secrets, ["flt-e2e-x-child"]);
+  const salt = "0a1b2c3d4e5f6a7b";
+  const lead = { name: "flt-e2e-x-lead", fingerprints: [fingerprint("boat_scoped_launch_key_01", salt), fingerprint("github_pat_sample_only_01", salt)] };
+  const child = { name: "flt-e2e-x-child", fingerprints: [fingerprint("github_pat_sample_only_01", salt)] };
+  assert.deepEqual(keyHolders([lead, child], secrets, salt), []);
+  const ok = judgeKeys([lead, child], secrets, ["flt-e2e-x-child"], salt);
   assert.equal(ok.ok, true, ok.detail);
   assert.match(ok.detail, /2 boats scanned .* none holds the full Boat key, the Anthropic key$/);
 
-  const leaky = { ...lead, fingerprints: [...lead.fingerprints, fingerprint("boat_full_admin_0123456789")] };
-  const bad = judgeKeys([leaky, child], secrets, ["flt-e2e-x-child"]);
+  const leaky = { ...lead, fingerprints: [...lead.fingerprints, fingerprint("boat_full_admin_0123456789", salt)] };
+  const bad = judgeKeys([leaky, child], secrets, ["flt-e2e-x-child"], salt);
+  // Another run's salt finds nothing: a fingerprint means nothing outside its run.
+  assert.equal(judgeKeys([leaky, child], secrets, ["flt-e2e-x-child"], "ffffffffffffffff").ok, true);
   assert.deepEqual(bad, { ok: false, detail: "flt-e2e-x-lead holds the full Boat key" });
   // A boat that could not be scanned, or no child among the scanned, is not a pass.
-  assert.equal(judgeKeys([lead, { name: "flt-e2e-x-child", fingerprints: [], error: "exit 1" }], secrets, ["flt-e2e-x-child"]).ok, false);
-  assert.match(judgeKeys([lead], secrets, ["flt-e2e-x-child"]).detail, /a launching boat and a boat it launched are both needed/);
+  assert.equal(judgeKeys([lead, { name: "flt-e2e-x-child", fingerprints: [], error: "exit 1" }], secrets, ["flt-e2e-x-child"], salt).ok, false);
+  assert.match(judgeKeys([lead], secrets, ["flt-e2e-x-child"], salt).detail, /a launching boat and a boat it launched are both needed/);
 });
 
 test("the child check wants a boat launched by a boat on Boat before the pull request was opened", () => {

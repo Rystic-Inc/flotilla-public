@@ -14,6 +14,9 @@ import { defaultConfig, type Config } from "../src/config.ts";
 import { COMMIT_MISSING_EXIT, Fleet, KIT_BOAT_KEY, commitOnRemote, installFlotilla, kitVar } from "../src/fleet.ts";
 import { githubTokenReach, reachWithin, type GitHubReach } from "../src/github-reach.ts";
 
+/** A string as a regular expression that matches exactly it. */
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 const CATALOG = parseCatalog(JSON.parse(readFileSync(new URL("./fixtures/provider-models.json", import.meta.url), "utf8")));
 
 type Call = { method: string; path: string; body?: any; org?: string };
@@ -289,7 +292,7 @@ test("when the boat finds the commit missing, the launch fails with its words, a
   });
   const f = fleet(fake, leadConfig(), LEAD_ENV);
   f.githubReach = async () => ({ repos: ["acme/sample"] });
-  await assert.rejects(f.launch({ name: "lead", agent: "claude", pack: "tree" }), new RegExp(`lead was not launched: ${said.replace(/[.()]/g, "\\$&")}`));
+  await assert.rejects(f.launch({ name: "lead", agent: "claude", pack: "tree" }), new RegExp(`lead was not launched: ${escapeRegExp(said)}`));
   assert.equal(fake.boxes.size, 0, "the sandbox is deleted");
   assert.deepEqual(fake.revoked, ["sak_1"], "its launch key is revoked");
 });
@@ -315,7 +318,7 @@ test("installFlotilla fails with its own exit code and leaves nothing installed 
     assert.equal(script.includes("|| true"), false, "a missing commit is never let through");
     const r = spawnSync("bash", ["-c", script], { env, encoding: "utf8" });
     assert.equal(r.status, COMMIT_MISSING_EXIT, r.stderr);
-    assert.match(r.stderr, new RegExp(`flotilla commit ${unpushed.slice(0, 12)} is not on ${source.replace(/[.]/g, "\\.")}`));
+    assert.match(r.stderr, new RegExp(`flotilla commit ${unpushed.slice(0, 12)} is not on ${escapeRegExp(source)}`));
     assert.equal(spawnSync("test", ["-e", join(home, ".flotilla/src")]).status, 1, "nothing half-installed is left");
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -363,7 +366,9 @@ test("commitOnRemote tells a pushed commit from an unpushed one with git ls-remo
 });
 
 test("the e2e key scan prints fingerprints of the boat's env and flotilla's files, never a secret (real node)", async () => {
-  const { KEY_SCAN, fingerprint } = await import("../e2e/lib/checks.ts");
+  const { keyScan, fingerprint, scanSalt } = await import("../e2e/lib/checks.ts");
+  const salt = scanSalt();
+  const KEY_SCAN = keyScan(salt);
   const home = mkdtempSync(join(tmpdir(), "flotilla-scan-"));
   try {
     mkdirSync(join(home, ".config/flotilla"), { recursive: true });
@@ -371,10 +376,11 @@ test("the e2e key scan prints fingerprints of the boat's env and flotilla's file
     const r = spawnSync("bash", ["-c", KEY_SCAN], { env: { PATH: process.env.PATH, HOME: home, SECRET_ONE: "sk-ant-secret-0123456789" }, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
     const prints = r.stdout.trim().split("\n");
-    assert.ok(prints.includes(fingerprint("sk-ant-secret-0123456789")), "an env value");
-    assert.ok(prints.includes(fingerprint("boat_in_a_file_0123456789")), "a word in flotilla's config");
+    assert.ok(prints.includes(fingerprint("sk-ant-secret-0123456789", salt)), "an env value");
+    assert.ok(prints.includes(fingerprint("boat_in_a_file_0123456789", salt)), "a word in flotilla's config");
     assert.equal(r.stdout.includes("sk-ant-secret"), false);
     assert.equal(KEY_SCAN.includes("sk-ant"), false);
+    assert.throws(() => keyScan("x'; rm -rf ~; '"), /salt must be hex/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
