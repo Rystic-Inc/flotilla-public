@@ -7,16 +7,16 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { parseArgs } from "node:util";
-import { accuracy, parseReply, scoreReadability, timing, verdict } from "./lib/checks.ts";
-import { createBaseBranch, ensureSampleRepo, EventLog, exportTreeHtml, FlotillaServer, ghPr, REPO_ROOT, runConfig, sleep } from "./lib/driver.ts";
+import { accuracy, judgeKeys, KEY_SCAN, parseReply, scoreReadability, timing, verdict, type KeyScan } from "./lib/checks.ts";
+import { createBaseBranch, ensureSampleRepo, EventLog, exportTreeHtml, FlotillaServer, ghPr, judgeUnpushed, launchAtUnpushedCommit, REPO_ROOT, runConfig, sleep } from "./lib/driver.ts";
 import { DEFAULT_ENV_FILE, loadEnvFile, scrub } from "./lib/env.ts";
 import { askReadability } from "./lib/readability.ts";
 import { startRecording } from "./lib/record.ts";
 import { renderReport, summaryLine } from "./lib/report.ts";
 import { RUNS, type RunContext } from "./lib/runs.ts";
 import { startSnapshotter } from "./lib/snapshot.ts";
-import { boatDelete, boatMachineUsd, boatRevokeKey, GONE, readBoat, readBoatRetrying, readGitHub, readTruth, startRecorder, type BoatOpts, type RecorderOpts } from "./lib/truth.ts";
-import type { ReadabilityAnswer, RunResult, Spend, TruthReading, TruthSandbox } from "./lib/types.ts";
+import { boatDelete, boatExec, boatMachineUsd, boatRevokeKey, GONE, isAlive, readBoat, readBoatRetrying, readGitHub, readTruth, startRecorder, type BoatOpts, type RecorderOpts } from "./lib/truth.ts";
+import type { ReadabilityAnswer, RunCheck, RunResult, Spend, TruthReading, TruthSandbox } from "./lib/types.ts";
 
 const HELP = `npm run verify:e2e -- --run <${Object.keys(RUNS).join("|")}> --repo <owner/name> [options]
 
@@ -33,7 +33,8 @@ const HELP = `npm run verify:e2e -- --run <${Object.keys(RUNS).join("|")}> --rep
                             Boat key with network.write, which the run's key may not have)
   --ai-proxy <on|off>       route boats' model keys through Boat's AI proxy and let flotilla mint
                             launch-scoped keys (default off: needs a personal Boat admin key; an
-                            organization key cannot configure the proxy)
+                            organization key cannot configure the proxy). The delegation run is
+                            strict and needs it, and E2E_BOAT_GITHUB_TOKEN too
   --no-record               skip the screen recording
   --cleanup <prefix>        only delete every Boat sandbox whose name starts with <prefix>, then exit
   --rerender <dir>          only rebuild report.html from <dir>/result.json, then exit
@@ -95,7 +96,7 @@ if (values.recheck) {
     const reply = parseReply(readFileSync(replyFile, "utf8"));
     if (reply) r.readability = scoreReadability(reply, finalTruth, RUNS[r.run].expect);
   }
-  const v = verdict({ snapshots: r.snapshots, mismatches: r.mismatches, timing: r.timing, readability: r.readability, readabilityNote: r.readabilityNote, events: r.events, truth: r.truth });
+  const v = verdict({ snapshots: r.snapshots, mismatches: r.mismatches, timing: r.timing, readability: r.readability, readabilityNote: r.readabilityNote, events: r.events, truth: r.truth, checks: r.checks });
   if (v.pass && r.leftoverSandboxes.length) Object.assign(v, { pass: false, reason: `sandboxes not confirmed gone: ${r.leftoverSandboxes.join("; ")}` });
   Object.assign(r, v);
   r.summary = `${summaryLine(r)} · rechecked`;
@@ -176,6 +177,9 @@ if (!boatKey) missing.push("BOAT_E2E_API_KEY or BOAT_API_KEY");
 const ghToken = env.GH_TOKEN || env.GITHUB_TOKEN;
 if (!ghToken) missing.push("GH_TOKEN");
 const boatGhToken = env.E2E_BOAT_GITHUB_TOKEN || ghToken;
+// A strict run gives boats nothing but launch-scoped keys, proxied model keys and a GitHub token limited to the sample repo.
+if (script.strict && !aiProxyOn) missing.push("--ai-proxy on (a strict run keeps model keys behind Boat's AI proxy; it needs a personal Boat admin key)");
+if (script.strict && !env.E2E_BOAT_GITHUB_TOKEN) missing.push(`E2E_BOAT_GITHUB_TOKEN (a strict run's boats get only a fine-grained GitHub token limited to ${repo})`);
 if (values.network !== "allow") warnings.push("Boats ran with open outbound network (--network open), since flotilla's allow-list needs a Boat key with network.write.");
 warnings.push(
   `Boat key: ${boatKeyName}. ` +
@@ -333,8 +337,49 @@ const ctx: RunContext = {
   },
   note: (d) => log.add("note", d),
   sleep,
+  check: (name, result) => {
+    checks.push({ name, ok: result.ok, detail: result.detail, at: Date.now() });
+    log.add("check", `${result.ok ? "PASS" : "FAIL"} ${name}: ${result.detail}`, { ok: result.ok });
+  },
+  launchAtUnpushedCommit: async () => {
+    const boatName = "unpushed";
+    log.add("note", `launching ${namePrefix}${boatName} from a copy of flotilla one commit ahead of GitHub; it must be refused`);
+    const r = await launchAtUnpushedCommit(serverEnv, runDir, boatName, "tree");
+    // A refusal after the sandbox was made must still have removed it: Boat is read a few seconds on.
+    await sleep(5000);
+    const left = boatOpts ? (await readBoatRetrying(boatOpts).catch(() => [])).filter((s) => s.name === `${namePrefix}${boatName}` && !GONE.has(s.state)).map((s) => `${s.name} (${s.state})`) : [];
+    return judgeUnpushed(r, left);
+  },
+  scanKeys: async () => {
+    if (!boatOpts) return;
+    const live = (await readBoatRetrying(boatOpts).catch(() => [] as TruthSandbox[])).filter((s) => isAlive(s) && !keyScans.has(s.name));
+    for (const s of live) {
+      try {
+        const r = await boatExec(boatOpts, s.id, KEY_SCAN, 60);
+        if (r.exitCode !== 0) throw new Error(`exit ${r.exitCode}: ${scrub(r.stderr).slice(0, 200)}`);
+        keyScans.set(s.name, { name: s.name, fingerprints: r.stdout.split("\n").map((l) => l.trim()).filter(Boolean) });
+        log.add("note", `scanned ${s.name} for the run's keys (${keyScans.get(s.name)!.fingerprints.length} fingerprints)`);
+      } catch (e) {
+        keyScans.set(s.name, { name: s.name, fingerprints: [], error: (e as Error).message });
+        log.add("note", `could not scan ${s.name} for the run's keys: ${(e as Error).message}`);
+      }
+    }
+  },
+  judgeKeys: (children) =>
+    judgeKeys(
+      [...keyScans.values()],
+      [
+        { label: "the full Boat key", value: boatKey },
+        { label: "the Anthropic key", value: env.ANTHROPIC_API_KEY },
+        // The run's own GitHub login, when boats were given a narrower one.
+        { label: "the run's own GitHub login", value: ghToken && ghToken !== boatGhToken ? ghToken : undefined },
+      ],
+      children,
+    ),
 };
 
+const checks: RunCheck[] = [];
+const keyScans = new Map<string, KeyScan>();
 const seen = new Map<string, string>();
 const machineUsd = new Map<string, number>();
 let flotillaModelUsd: number | null = null;
@@ -500,7 +545,7 @@ function finish(): Promise<void> {
     const events = log.events;
     const mismatches = accuracy(snapshots, truth);
     const tim = timing(snapshots, truth, events);
-    const v = verdict({ snapshots, mismatches, timing: tim, readability, readabilityNote, events, truth });
+    const v = verdict({ snapshots, mismatches, timing: tim, readability, readabilityNote, events, truth, checks });
     // Every sandbox the run made must be gone; a run that leaves one fails, whatever the tree did.
     if (v.pass && leftovers.length) Object.assign(v, { pass: false, reason: `sandboxes not confirmed gone: ${leftovers.join("; ")}` });
     const boatMachine = machineUsd.size ? [...machineUsd.values()].reduce((a, b) => a + b, 0) : null;
@@ -544,6 +589,7 @@ function finish(): Promise<void> {
       spend,
       leftoverSandboxes: leftovers,
       launchKeys: { seen: launchKeysSeen, revoked: launchKeysRevoked },
+      ...(checks.length || script.strict ? { checks } : {}),
       warnings,
       recording: recField,
       rerun,

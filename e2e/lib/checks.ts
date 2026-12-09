@@ -1,7 +1,8 @@
 // Accuracy, timing and readability scoring. Pure functions over the run's records, so
 // they are unit-tested on recorded fixtures and run the same way on a live run.
+import { createHash } from "node:crypto";
 import { isAlive } from "./truth.ts";
-import type { TruthPr, DriverEvent, Mismatch, ReadabilityAnswer, TimingResult, TreeItem, TreeSnapshot, TruthReading } from "./types.ts";
+import type { TruthPr, DriverEvent, Mismatch, ReadabilityAnswer, RunCheck, TimingResult, TreeItem, TreeSnapshot, TruthReading } from "./types.ts";
 
 export const TIMING_WINDOW_SECONDS = 60;
 
@@ -408,7 +409,11 @@ export function verdict(input: {
   readabilityNote?: string;
   events: DriverEvent[];
   truth: TruthReading[];
+  checks?: RunCheck[];
 }): { pass: boolean; reason: string } {
+  // A run's own checks are what it is for: one that failed is the reason, whatever the tree did.
+  const failed = (input.checks ?? []).filter((c) => !c.ok);
+  if (failed.length) return { pass: false, reason: `${failed.length} check(s) failed; first: ${failed[0].name}: ${failed[0].detail}` };
   const noTree = input.snapshots.length > 0 && input.snapshots.every((s) => s.status !== 200 || !treeOwners(s.body));
   if (!input.snapshots.length) return { pass: false, reason: "no snapshots were taken" };
   if (noTree) {
@@ -430,4 +435,80 @@ export function verdict(input: {
     return { pass: false, reason: "the truth recorder could not read GitHub or Boat" };
   }
   return { pass: true, reason: "pass" };
+}
+
+// ---------- Strict delegation ----------
+
+/**
+ * A short fingerprint of a secret. A boat's key scan prints these and the driver compares them with
+ * the run's own secrets, so no secret is ever sent to a boat, printed or written down.
+ */
+export function fingerprint(secret: string): string {
+  return createHash("sha256").update(secret).digest("hex").slice(0, 16);
+}
+
+/**
+ * The key scan run on each boat of a strict run: the fingerprint of every environment value, and of
+ * every word of 16 characters or more in the files flotilla writes there (the boat's flotilla config
+ * and its shell env file). Its text holds no secret, since Boat keeps command text.
+ */
+export const KEY_SCAN = [
+  "node -e '",
+  'const f=require("fs"),c=require("crypto"),h=(s)=>c.createHash("sha256").update(s).digest("hex").slice(0,16),o=new Set();',
+  "for(const v of Object.values(process.env))if(v&&v.length>=16)o.add(h(v));",
+  'for(const p of [".config/flotilla/config.json",".flotilla/env.sh"]){let t="";try{t=f.readFileSync(process.env.HOME+"/"+p,"utf8")}catch{}',
+  'for(const w of t.split(/[^A-Za-z0-9_.+:\\/-]+/))if(w.length>=16)o.add(h(w))}',
+  'console.log([...o].join("\\n"))',
+  "'",
+].join("");
+
+/** One boat's key scan: its name and the fingerprints it printed, or why it could not be scanned. */
+export interface KeyScan {
+  name: string;
+  fingerprints: string[];
+  error?: string;
+}
+
+/** Which of the run's secrets each scanned boat holds. A secret that is unset is not looked for. */
+export function keyHolders(scans: KeyScan[], secrets: { label: string; value: string | undefined }[]): { name: string; holds: string[] }[] {
+  const wanted = secrets.filter((s): s is { label: string; value: string } => Boolean(s.value)).map((s) => ({ label: s.label, print: fingerprint(s.value) }));
+  return scans
+    .map((scan) => ({ name: scan.name, holds: wanted.filter((w) => scan.fingerprints.includes(w.print)).map((w) => w.label) }))
+    .filter((h) => h.holds.length);
+}
+
+/**
+ * The key check of a strict delegation run: every boat was scanned, the launching boat and at least one
+ * boat it launched among them, and none holds the full Boat key, a model key or the run's own GitHub login.
+ */
+export function judgeKeys(scans: KeyScan[], secrets: { label: string; value: string | undefined }[], children: string[]): { ok: boolean; detail: string } {
+  const failed = scans.filter((s) => s.error);
+  const held = keyHolders(scans.filter((s) => !s.error), secrets);
+  if (held.length) return { ok: false, detail: held.map((h) => `${h.name} holds ${h.holds.join(" and ")}`).join("; ") };
+  if (failed.length) return { ok: false, detail: `could not scan ${failed.map((s) => `${s.name} (${s.error})`).join(", ")}` };
+  const scannedChild = scans.some((s) => children.includes(s.name));
+  if (scans.length < 2 || !scannedChild) return { ok: false, detail: `scanned ${scans.map((s) => s.name).join(", ") || "no boat"}: a launching boat and a boat it launched are both needed` };
+  const looked = secrets.filter((s) => s.value).map((s) => s.label);
+  return { ok: true, detail: `${scans.length} boats scanned (${scans.map((s) => s.name).join(", ")}); none holds ${looked.join(", ")}` };
+}
+
+/**
+ * Whether a boat launched by a boat (one Boat labels with a parent) was on Boat before the run's first
+ * pull request was opened, as GitHub and Boat recorded it.
+ */
+export function childBeforePr(readings: TruthReading[]): { ok: boolean; detail: string } {
+  let child: { name: string; parent: string; at: number } | undefined;
+  for (const r of [...readings].sort((a, b) => a.at - b.at)) {
+    const s = r.boat.sandboxes.find((x) => x.parent && x.role !== "coordinator");
+    if (s) {
+      child = { name: s.name, parent: s.parent!, at: s.createdAt ? Date.parse(s.createdAt) : r.at };
+      break;
+    }
+  }
+  const prs = readings.flatMap((r) => r.github.prs);
+  const first = prs.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))[0];
+  if (!child) return { ok: false, detail: "no boat launched by a boat was ever on Boat" };
+  if (!first) return { ok: false, detail: `${child.name} was launched, but no pull request was opened` };
+  if (Date.parse(first.createdAt) < child.at) return { ok: false, detail: `PR #${first.number} was opened before any boat launched by a boat (${child.name}) was on Boat` };
+  return { ok: true, detail: `${child.name}, launched by ${child.parent}, was on Boat before PR #${first.number} was opened` };
 }

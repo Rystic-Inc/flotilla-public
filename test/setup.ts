@@ -6,3 +6,9 @@ import { join } from "node:path";
 
 process.env.FLOTILLA_AUDIT_DIR ??= mkdtempSync(join(tmpdir(), "flotilla-test-audit-"));
 process.env.FLOTILLA_WORK ??= join(mkdtempSync(join(tmpdir(), "flotilla-test-work-")), "work.json");
+
+// No test reaches a git remote or GitHub from a launch: a commit's place is unknown and no GitHub token
+// is limited. Imported only now, so the paths above are set before flotilla's modules read them.
+const { fleetDefaults } = await import("../src/fleet.ts");
+fleetDefaults.commitCheck = async () => "unknown";
+fleetDefaults.githubReach = async () => ({ why: "was not checked (tests never ask GitHub)" });

@@ -2,7 +2,7 @@
 // from outside (pull requests merged or closed through gh, sandboxes killed through
 // the Boat API, the server stopped and started). Every action goes into the event log.
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { createWriteStream, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, readFileSync, writeFileSync, copyFileSync, type WriteStream } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, readFileSync, symlinkSync, writeFileSync, copyFileSync, type WriteStream } from "node:fs";
 import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
@@ -149,6 +149,43 @@ export async function ghPr(action: "merge" | "close", repo: string, n: number, e
     }
   }
   return { ok: false, out: scrub(failures.join(" · ")) };
+}
+
+// ---------- a launch at a commit GitHub does not have ----------
+
+/**
+ * Launches a boat that may launch boats from a copy of this checkout one commit ahead of anything
+ * pushed, the way a person would run flotilla before pushing. Flotilla must refuse: a boat would
+ * otherwise install a different flotilla from GitHub. Returns the command's exit code and output.
+ */
+export async function launchAtUnpushedCommit(env: NodeJS.ProcessEnv, runDir: string, boat: string, pack: string): Promise<{ code: number; out: string; commit: string; source: string }> {
+  const dir = join(runDir, "unpushed-flotilla");
+  rmSync(dir, { recursive: true, force: true });
+  const source = (await run("git", ["-C", REPO_ROOT, "remote", "get-url", "origin"])).stdout.trim();
+  await run("git", ["clone", "-q", REPO_ROOT, dir]);
+  // Its origin is GitHub, as in the checkout it was copied from; the commit below goes nowhere.
+  await run("git", ["-C", dir, "remote", "set-url", "origin", source]);
+  await run("git", ["-C", dir, "-c", "user.name=flotilla-e2e", "-c", "user.email=flotilla-e2e@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "e2e: a commit that is not on GitHub"]);
+  const commit = (await run("git", ["-C", dir, "rev-parse", "HEAD"])).stdout.trim();
+  if (existsSync(join(REPO_ROOT, "node_modules"))) symlinkSync(join(REPO_ROOT, "node_modules"), join(dir, "node_modules"));
+  try {
+    const r = await run(process.execPath, [join(dir, "bin/flotilla.mjs"), "launch", boat, "--agent", "claude", "--pack", pack, "--task", "Say hello and stop."], { env, cwd: runDir, timeout: 15 * 60_000 });
+    return { code: 0, out: scrub(`${r.stdout}${r.stderr}`), commit, source };
+  } catch (e) {
+    const err = e as { code?: number; stdout?: string; stderr?: string; message: string };
+    return { code: typeof err.code === "number" ? err.code : 1, out: scrub(`${err.stdout ?? ""}${err.stderr ?? ""}`.trim() || err.message), commit, source };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Whether a launch at an unpushed commit failed the way it must: non-zero, naming the commit and that it is not on GitHub. */
+export function judgeUnpushed(r: { code: number; out: string; commit: string }, leftOnBoat: string[]): { ok: boolean; detail: string } {
+  const said = r.out.trim().split("\n").filter(Boolean).at(-1)?.slice(0, 300) ?? "";
+  if (r.code === 0) return { ok: false, detail: `flotilla launched a boat at ${r.commit.slice(0, 12)}, a commit GitHub does not have: ${said}` };
+  if (!r.out.includes(r.commit.slice(0, 12)) || !/is not on/.test(r.out)) return { ok: false, detail: `the launch failed, but not saying the commit is not on GitHub: ${said}` };
+  if (leftOnBoat.length) return { ok: false, detail: `the launch failed loudly, but left ${leftOnBoat.join(", ")} on Boat` };
+  return { ok: true, detail: `refused with exit ${r.code}: ${said}` };
 }
 
 // ---------- flotilla's config and server ----------

@@ -159,6 +159,19 @@ export async function boatRevokeKey(o: BoatOpts, keyId: string): Promise<boolean
   }
 }
 
+/** Runs one command on a sandbox through the Boat API (`POST /sandboxes/{id}/commands`). Never send a secret in `command`: Boat keeps command text. */
+export async function boatExec(o: BoatOpts, id: string, command: string, timeoutSeconds = 60): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const f = o.fetch ?? fetch;
+  const res = await f(`${(o.apiUrl ?? "https://boat.dev/api/v1").replace(/\/$/, "")}/sandboxes/${id}/commands`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${o.apiKey}`, "content-type": "application/json" },
+    body: JSON.stringify({ command, timeoutSeconds }),
+  });
+  if (!res.ok) throw new Error(`Boat POST /sandboxes/${id}/commands: ${res.status} ${(await res.text()).slice(0, 200)}`);
+  const d = (await res.json()) as { exitCode?: number; stdout?: string; stderr?: string };
+  return { exitCode: Number(d.exitCode ?? -1), stdout: String(d.stdout ?? ""), stderr: String(d.stderr ?? "") };
+}
+
 /** States after which a sandbox no longer exists for the run's purposes. */
 export const GONE = new Set(["deleted", "archived"]);
 

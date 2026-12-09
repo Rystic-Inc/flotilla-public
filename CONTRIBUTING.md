@@ -31,6 +31,7 @@ node bin/flotilla.mjs help
 - `src/` — TypeScript source:
   - `cli.ts`, `setup.ts`, `config.ts`, `accounts.ts`, `catalog.ts`, `packs.ts`, `env.ts` — CLI, configuration, account storage, model catalog, and boat packs
   - `boat.ts`, `fleet.ts`, `tools.ts`, `mcp.ts` — Boat API client, fleet lifecycle, coordinator tools, and MCP stdio server
+  - `github-reach.ts` — asks GitHub which repositories a token reaches, so a boat that launches boats holds only a token limited to its pack's repositories
   - `coordinator.ts`, `checkin.ts`, `notify.ts`, `slack-setup.ts` — coordinators, periodic check-ins, and Slack notifications
   - `work.ts`, `work-tracker.ts` — work items (`work.json`) and how they move from Boat and GitHub
   - `tree.ts`, `ls.ts` — the work tree (`/tree`, `flotilla tree`) and the `flotilla ls` table

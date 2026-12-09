@@ -324,6 +324,9 @@ export async function checkBoatKey(
     const list = await client.list("flotilla=1");
     boats = list.length;
   } catch (e) {
+    if (e instanceof BoatError && e.permission) {
+      return { ok: false, profiles: [], detail: `Boat refused to list boats with this key: it needs the Boat permission ${e.permission.action}, which ${e.permission.key} has.` };
+    }
     if (e instanceof BoatError && (e.status === 401 || e.status === 403)) {
       return { ok: false, profiles: [], detail: `Boat rejected this key (HTTP ${e.status}). Check that you copied the full boat_… API key.` };
     }

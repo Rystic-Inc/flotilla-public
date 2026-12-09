@@ -197,13 +197,83 @@ export type AgentEvent =
   | { kind: "lost"; message: string }
   | { kind: "other"; id: string; at: number; type: string };
 
+/** A Boat API key action, and the kind of key that has it. */
+export interface BoatPermission {
+  action: string;
+  key: string;
+}
+
+/** The keys that hold each kind of action, in the words a refusal names them. */
+const ADMIN_KEY = "a personal Boat admin key (`boat api-key create --preset admin`, made outside any organization's scope); an organization key never has it";
+const SANDBOX_KEY = "a Boat key made with the full-sandbox or admin preset (a launch-scoped key has it too)";
+const READ_KEY = "any Boat key made with the read-only, full-sandbox or admin preset";
+
+/**
+ * The Boat permission one API call needs, and the kind of key that has it, so a refusal can name both.
+ * Boat's own answer names neither for some calls (resume, api-key create and rotate among them).
+ */
+export function boatPermission(method: string, path: string, body?: unknown): BoatPermission {
+  const p = path.split("?")[0];
+  const b = (body ?? {}) as { network?: NetworkPolicy | null };
+  const widens = Boolean(b.network && b.network.mode !== "open");
+  if (p === "/ai-proxy" || p.startsWith("/credential-profiles") || p.startsWith("/api-keys")) return { action: "account.admin", key: ADMIN_KEY };
+  if (p.startsWith("/environments")) {
+    if (method === "GET") return { action: "environment.read", key: ADMIN_KEY };
+    return { action: widens || b.network === null ? "environment.write and network.write" : "environment.write", key: ADMIN_KEY };
+  }
+  if (/^\/sandboxes\/[^/]+\/network$/.test(p) && method !== "GET") return { action: "network.write", key: ADMIN_KEY };
+  if (p === "/sandboxes" && method === "POST") return widens ? { action: "sandbox.create and network.write", key: ADMIN_KEY } : { action: "sandbox.create", key: SANDBOX_KEY };
+  if (/^\/sandboxes\/[^/]+\/(prompt|steer|interrupt)$/.test(p)) return { action: "agent.prompt", key: SANDBOX_KEY };
+  if (/^\/sandboxes\/[^/]+\/(commands|files\/upload-url)$/.test(p)) return { action: "exec", key: SANDBOX_KEY };
+  if (/^\/sandboxes\/[^/]+\/host$/.test(p)) return { action: "host", key: "a Boat key made with the admin preset, or a scoped key granted host" };
+  if (p.startsWith("/saved-snapshots")) {
+    return method === "GET" ? { action: "snapshot.read", key: SANDBOX_KEY } : { action: "snapshot.create", key: "a Boat key made with the full-sandbox or admin preset" };
+  }
+  if (method === "DELETE" && /^\/sandboxes\/[^/]+$/.test(p)) {
+    return { action: "sandbox.delete", key: `${SANDBOX_KEY.replace(" (a launch-scoped key has it too)", "")}; a launch-scoped key deletes only the boats it made (sandbox.delete-own)` };
+  }
+  if (method === "GET") return { action: "sandbox.read", key: READ_KEY };
+  // PATCH (labels, TTL), stop, resume and the desktop.
+  return { action: "sandbox.update", key: SANDBOX_KEY };
+}
+
+/** Whether a Boat answer is a refusal for lack of rights (a 401 is a key Boat does not know, not a missing right). */
+export function isPermissionRefusal(status: number, body: string): boolean {
+  return status === 403 && !/sandbox_bound/i.test(body);
+}
+
+/** The action a Boat refusal names itself, when it does: a field of its own, or "cannot perform <action>". */
+export function refusedAction(body: string): string | undefined {
+  try {
+    const d = JSON.parse(body) as Record<string, unknown>;
+    for (const k of ["action", "requiredAction", "missingAction", "required", "missing"]) {
+      const v = d[k] ?? (d.error as Record<string, unknown> | undefined)?.[k];
+      if (typeof v === "string" && /^[a-z][a-z-]*(\.[a-z-]+)*$/.test(v)) return v;
+      if (Array.isArray(v) && v.length && v.every((x) => typeof x === "string")) return v.join(" and ");
+    }
+  } catch {
+    // Not JSON: read the text.
+  }
+  return /cannot perform ([a-z][a-z-]*(?:\.[a-z-]+)+)/i.exec(body)?.[1];
+}
+
 export class BoatError extends Error {
   status: number;
   body: string;
-  constructor(status: number, body: string, what: string) {
-    super(`${what}: HTTP ${status} ${body.slice(0, 300)}`);
+  /** For a refusal: the permission the call needed and the kind of key that has it. */
+  permission?: BoatPermission;
+  constructor(status: number, body: string, what: string, need?: BoatPermission) {
+    const permission = need && isPermissionRefusal(status, body) ? { ...need, action: refusedAction(body) ?? need.action } : undefined;
+    const orgKey = /api_key_org_forbidden/i.test(body);
+    const why = permission
+      ? orgKey
+        ? `. An organization Boat key cannot do this: it needs ${permission.action}, which only ${permission.key.replace(/; an organization key never has it$/, "")} has`
+        : `. It needs the Boat permission ${permission.action}, which this key lacks; ${permission.key} has it`
+      : "";
+    super(`${what}: HTTP ${status} ${body.slice(0, 300)}${why}`);
     this.status = status;
     this.body = body;
+    if (permission) this.permission = permission;
   }
 }
 
@@ -369,6 +439,9 @@ export function parseStreamLine(line: string): { event: AgentEvent | null; curso
   }
 }
 
+/** The header that puts one Boat call in an account's scope (`boat --org <id>` sends it). */
+export const BOAT_ORG_HEADER = "x-boat-org";
+
 export class BoatClient {
   private apiUrl: string;
   private apiKey: string;
@@ -422,7 +495,7 @@ export class BoatClient {
     } finally {
       if (audited) audited.record(boatCallEvent(method, path, body, res.status, parsed));
     }
-    if (!res.ok) throw new BoatError(res.status, text, what);
+    if (!res.ok) throw new BoatError(res.status, text, what, boatPermission(method, path, body));
     return parsed;
   }
 
@@ -509,15 +582,18 @@ export class BoatClient {
     await this.call("DELETE", `/sandboxes/${id}`, undefined, `delete boat ${id}`, { "x-ascii-confirm-delete": id });
   }
 
-  /** Whether Boat's account-wide AI credentials proxy is on (needs `account.admin`). */
-  async getAiProxy(): Promise<AiProxyState> {
-    const d = await this.call("GET", "/ai-proxy", undefined, "read AI proxy status");
+  /**
+   * Whether Boat's AI credentials proxy is on (needs `account.admin`): for the account the key acts for,
+   * or for the account `org` names (an organization's id, as `boat ai proxy --org` sends it).
+   */
+  async getAiProxy(org?: string): Promise<AiProxyState> {
+    const d = await this.call("GET", "/ai-proxy", undefined, `read AI proxy status${org ? ` of ${org}` : ""}`, org ? { [BOAT_ORG_HEADER]: org } : {});
     return { enabled: Boolean(d.enabled ?? d.aiProxy?.enabled) };
   }
 
-  /** Turn Boat's account-wide AI credentials proxy on or off (needs `account.admin`). */
-  async setAiProxy(enabled: boolean): Promise<AiProxyState> {
-    const d = await this.call("PUT", "/ai-proxy", { enabled }, `${enabled ? "enable" : "disable"} AI proxy`);
+  /** Turn Boat's AI credentials proxy on or off (needs `account.admin`), for the key's account or the one `org` names. */
+  async setAiProxy(enabled: boolean, org?: string): Promise<AiProxyState> {
+    const d = await this.call("PUT", "/ai-proxy", { enabled }, `${enabled ? "enable" : "disable"} AI proxy${org ? ` for ${org}` : ""}`, org ? { [BOAT_ORG_HEADER]: org } : {});
     return { enabled: Boolean(d.enabled ?? d.aiProxy?.enabled ?? enabled) };
   }
 

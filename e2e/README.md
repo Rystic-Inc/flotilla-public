@@ -13,9 +13,10 @@ Its Boat key is `BOAT_E2E_API_KEY` when set, an admin key kept for harness runs,
 `--ai-proxy on` lets flotilla turn on Boat's AI proxy and mint launch-scoped keys for
 boats that may launch, in strict launch mode. The delegation run needs this. It works
 only with a **personal** Boat admin key: flotilla refuses an organization key ("Your Boat
-organization key cannot configure Boat's AI proxy"). Teardown revokes the launch keys,
-and the report counts them. The default is `--ai-proxy off`, where model keys go to boats
-directly.
+organization key cannot configure Boat's AI proxy"). A personal key in an organization is
+fine: flotilla turns the proxy on for whichever account owns the credential profile.
+Teardown revokes the launch keys, and the report counts them. The default is
+`--ai-proxy off`, where model keys go to boats directly.
 It also needs `ANTHROPIC_API_KEY` and `GH_TOKEN` (or `GITHUB_TOKEN`),
 from the environment or `~/.config/flotilla/e2e.env` (`--env-file` names another file).
 Boats get `E2E_BOAT_GITHUB_TOKEN` when it is set, ideally a fine-grained token for
@@ -44,7 +45,7 @@ teardown.
 | `bad-ends` | Adds a third part (a survey) that opens no PR and is left for the person to read, closes the first PR unmerged, deletes a boat mid-turn through the Boat API. Its script expects 1 item waiting on the person (the survey), plus the PRs left open and the closed-unmerged parts. |
 | `needs-person` | Gives a task that waits on a decision only the person can make, and never answers. The coordinator is told to plan two items, the decision (waits on the person) and "Slugify implemented" (not started), so the script expects 1 waiting and 1 not started. The run is meant to stop before any launch: no sandbox and 0/0 timing are expected, and its report says so. |
 | `restart` | The normal task, but stops `flotilla ui` for 30 s once the first PR is open, then starts it again. It merges by part like normal, and fails the same way. |
-| `delegation` | One boat that may launch boats, told to have a child boat open the PR. |
+| `delegation` | Strict launch mode (needs `--ai-proxy on` and `E2E_BOAT_GITHUB_TOKEN`). First, a launch from a copy of this checkout one commit ahead of GitHub must fail loudly and leave no sandbox. Then one boat that may launch boats is told to have a child boat open the PR. The child gets its GitHub login from the lead boat, which holds only the sample repo's token. See "Run checks" below. |
 | `mac-cli` | One part (slugify), one boat. Once its PR is open, a second flotilla CLI stands in for the person's Mac: its own HOME and work items, no Boat key, and a config whose home box is the run's page (the default target). It runs `flotilla work ls --json` to find the part's item, `flotilla work set <item> --note …` and reads the note back, then `flotilla stop <boat>`, logged as a boat-kill, and waits for Boat to show the boat gone. Then it merges the PR. Any of those that does not take fails the run; the timing check judges the stop like any kill. |
 
 `normal` is the main run. The other five are still being tuned
@@ -140,6 +141,27 @@ running, what has not started, and what the goal is. The answers are scored as f
     from GitHub for the final reading, or its head branch when the files are unknown.
 - Not started: the run script's count. The goal's own end step is allowed here.
 - Goal: the answer must contain the run script's `Outcome:` text.
+
+**Run checks.** A run script can record checks of its own. One that fails
+fails the run before anything else is judged, and the report lists each one.
+The strict `delegation` run records three:
+
+- *A launch at a commit GitHub does not have fails loudly.* The driver clones
+  this checkout, adds an empty commit that it never pushes, and runs
+  `flotilla launch` there with the run's config. It must exit non-zero, name
+  the commit and say it is not on GitHub, and leave no sandbox of that name on
+  Boat.
+- *A boat launched by a boat opened the pull request.* A sandbox that Boat
+  labels with a parent must be on Boat before GitHub's `created_at` for the
+  run's first PR.
+- *No boat holds the full Boat key, a model key or the run's own GitHub login.*
+  When the child appears, and again when the PR opens, the driver runs a scan
+  on every live boat of the run (`POST /sandboxes/{id}/commands`). The scan
+  prints the SHA-256 fingerprint of every environment value, and of every long
+  word in the boat's flotilla config and shell env file. The driver compares
+  these with fingerprints of the run's Boat key, `ANTHROPIC_API_KEY` and
+  `GH_TOKEN`, so no secret is sent to a boat or printed. The lead boat and at
+  least one child must be scanned.
 
 **Spend.** The report writes it per run, in three parts:
 

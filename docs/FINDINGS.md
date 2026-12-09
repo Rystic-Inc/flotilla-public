@@ -10,6 +10,22 @@ Relay, the Claude Agent SDK, and per-agent usage logs.
   `POST /sandboxes/{id}/prompt` runs the harness with them. This lets Flotilla
   give each boat its own account without Boat's credential profiles, which
   require an `account.admin` key.
+- **The AI proxy belongs to an account.** Boat swaps a credential profile's
+  keys for placeholders only when the proxy is on for the profile's owner
+  (`owner.aiProxyEnabled` in `GET /credential-profiles`). The account
+  `/ai-proxy` answers for is the one the key acts for, which a personal key in
+  an organization may not share with the profiles it makes. That mismatch
+  fails launches with `ai_proxy_off`. `X-Boat-Org: <id>` puts one call in
+  another account's scope, as `boat --org` does. Flotilla turns the proxy on
+  for the profile's owner and reads the owner back to confirm it.
+- **Refusals do not always name the permission.** A scoped key's
+  `403 api_key_action_forbidden` for `resume` or `api-keys` creation and
+  rotation says only that the action is not allowed. Flotilla maps each call
+  to the action it needs (`account.admin`, `environment.write`,
+  `network.write`, `sandbox.create`, `sandbox.update`, `agent.prompt`, `exec`,
+  …) and names it, and the kind of key that holds it, in the error. An
+  organization key's `api_key_org_forbidden` is told apart: no organization key
+  has `account.admin`.
 - **Prompt, steer, events.** A prompt returns a `promptId` and a
   `conversationId`. `POST …/steer` adds a message to a running turn and returns
   `409 no_running_turn` when no turn is running. `GET …/events` lists a
