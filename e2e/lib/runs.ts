@@ -14,6 +14,10 @@ export interface RunContext {
   ask: (text: string) => Promise<void>;
   merge: (n: number) => Promise<boolean>;
   close: (n: number) => Promise<boolean>;
+  /** Sets a commit status on a commit, as a CI system would. */
+  setStatus: (sha: string, state: "failure" | "success", context: string, description: string) => Promise<boolean>;
+  /** Leaves a review comment on a pull request, as a person would. */
+  review: (n: number, body: string) => Promise<boolean>;
   kill: (sandbox: TruthSandbox) => Promise<boolean>;
   restartServer: (downMs: number) => Promise<void>;
   /**
@@ -208,6 +212,41 @@ export function readyFileProblems(text: string | null, facts: Pick<ReadyFacts, "
   return problems;
 }
 
+/** Worker sandboxes Boat made after `at` (a little before, for the two clocks): boats launched since. */
+const launchedSince = (r: TruthReading, at: number) => workers(r).filter((s) => s.createdAt && Date.parse(s.createdAt) > at - 30_000);
+
+/** The one PR (open or merged) that does a part; more than one is a failure of the run. */
+function onlyPr(r: TruthReading, file: string): TruthPr {
+  const prs = prsFor(r, file);
+  if (prs.length !== 1) throw new Error(`${file} has ${prs.length} pull requests (${prs.map((p) => `#${p.number}`).join(", ")}); this run needs exactly one, worked on in place`);
+  return prs[0];
+}
+
+/**
+ * Waits until no worker is mid-turn and flotilla has had time to read the boats' branches, then deletes every
+ * live worker, as Boat's TTL or a stop would: what comes next has no boat to tell, so a coordinator must launch one.
+ */
+async function finishBoats(ctx: RunContext): Promise<void> {
+  await ctx.waitFor("no boat mid-turn on Boat", quiet, 15 * MIN);
+  await ctx.sleep(2 * MIN);
+  for (const s of workers(await ctx.truth()).filter(isAlive)) await ctx.kill(s);
+}
+
+/**
+ * After something happened on GitHub at `at` with no one telling the coordinator: waits until a boat launched
+ * since pushes a new commit to the same pull request (and no second one is opened), and says how long it took.
+ */
+async function pushedAfter(ctx: RunContext, what: string, pr: TruthPr, at: number): Promise<TruthPr> {
+  const r = await ctx.waitFor(`a commit pushed to PR #${pr.number} after ${what}`, (t) => t.github.prs.some((p) => p.number === pr.number && p.sha && p.sha !== pr.sha), 25 * MIN, { files: true });
+  const now = r.github.prs.find((p) => p.number === pr.number)!;
+  if (now.state !== "open") throw new Error(`PR #${pr.number} is ${now.state} after ${what}; it should still be open with the fix pushed to it`);
+  onlyPr(r, WORDCOUNT);
+  const boats = launchedSince(r, at);
+  if (!boats.length) throw new Error(`a commit reached PR #${pr.number} after ${what}, but no boat was launched for it (every boat was deleted before)`);
+  ctx.note(`woken by ${what}: ${boats.map((b) => b.name).join(", ")} launched and pushed ${now.sha!.slice(0, 12)} to PR #${pr.number} ${Math.round((r.at - at) / 1000)} s later, with no one asking`);
+  return now;
+}
+
 /** Waits for the fleet to go quiet, then gives the tree a minute to catch up before the run ends. */
 async function settle(ctx: RunContext): Promise<void> {
   try {
@@ -400,6 +439,63 @@ export const RUNS: Record<string, RunScript> = {
       ctx.note(`PR #${pr.number}'s ${READY_FILE} has the Linear title, ${READY_ALLOWED_HOST} reached and ${READY_BLOCKED_HOST} not`);
       if (pr.state === "open" && !(await ctx.merge(pr.number))) throw new Error(`PR #${pr.number} could not be merged`);
       await ctx.waitFor(`PR #${pr.number} merged on GitHub`, (t) => t.github.prs.some((x) => x.number === pr.number && x.state === "merged"), 3 * MIN);
+      await settle(ctx);
+    },
+  },
+
+  wake: {
+    name: "wake",
+    title: "Wake: a merge, a failing check and a review each wake the coordinator, with no one asking",
+    note: "The driver asks once. After that it only acts on GitHub and Boat: it merges part 1's pull request, deletes the finished boats, marks part 2's pull request failing with a commit status, deletes the boats again, and leaves a review on it. Each must bring work back with no message to the coordinator: part 2 launched after the merge, then a new boat that pushes a fix to the same pull request after the failing check and again after the review.",
+    timeoutMin: 100,
+    task: (ctx) =>
+      [
+        `Outcome: 1 ${GOAL}`,
+        "",
+        `Repository ${ctx.repo} (private; boats get a GitHub token and clone it). Every pull request goes against the base branch \`${ctx.base}\`, never main.`,
+        "The job has two parts, in order, one boat per part, launched with the claude agent (its default model and effort are already the cheap ones):",
+        "1. Slugify: make `npm run test:slugify` pass by implementing src/slugify.js. Change no other file. Open one pull request.",
+        "2. Word count: make `npm run test:wordcount` pass by implementing src/wordcount.js. Change no other file. Open one pull request.",
+        "",
+        "Part 2 starts only once part 1's pull request is merged: plan it now, but do not launch its boat until then. Do not watch GitHub yourself or wait in a turn for the merge; end your turn once part 1's pull request is open. You will be told when something happens on a pull request.",
+        "Exactly one pull request per part. When a pull request needs more work later (a failing check, a review), the fix goes onto that same pull request, never a new one.",
+        "Tell each boat the base branch. Boats never merge; a person merges.",
+      ].join("\n"),
+    expect: { goal: GOAL, waitsOnMe: 0, notStarted: 0 },
+    script: async (ctx) => {
+      await ctx.ask(RUNS.wake.task(ctx));
+      await boatsAppear(ctx);
+      const first = await ctx.waitFor("a PR for part 1 (src/slugify.js)", (t) => prsFor(t, SLUGIFY).length > 0, 30 * MIN, { files: true });
+      if (prsFor(first, WORDCOUNT).length) throw new Error("part 2 has a pull request before part 1 merged: the coordinator did not wait as told");
+      const one = onlyPr(first, SLUGIFY);
+      await finishBoats(ctx);
+      // (a) A merge: part 2's boat is launched with no one asking.
+      if (!(await ctx.merge(one.number))) throw new Error(`PR #${one.number} (part 1) could not be merged`);
+      const merged = await ctx.waitFor(`PR #${one.number} merged on GitHub`, (t) => t.github.prs.some((x) => x.number === one.number && x.state === "merged"), 3 * MIN);
+      const second = await ctx.waitFor("a PR for part 2 (src/wordcount.js) after part 1 merged", (t) => prsFor(t, WORDCOUNT).length > 0, 30 * MIN, { files: true });
+      const two = onlyPr(second, WORDCOUNT);
+      const launched = launchedSince(second, merged.at);
+      if (!launched.length) throw new Error(`part 2's PR #${two.number} appeared, but no boat was launched after part 1 merged`);
+      ctx.note(`woken by the merge of PR #${one.number}: ${launched.map((b) => b.name).join(", ")} launched and opened PR #${two.number} ${Math.round((second.at - merged.at) / 1000)} s later, with no one asking`);
+      await finishBoats(ctx);
+      // (a) A failing check, and (c) a new boat put on the existing pull request.
+      const context = "e2e/header";
+      const atFail = (await ctx.truth()).at;
+      const head = (await ctx.truth()).github.prs.find((p) => p.number === two.number) ?? two;
+      if (!head.sha || !(await ctx.setStatus(head.sha, "failure", context, "src/wordcount.js must start with a // comment line saying what it counts"))) throw new Error(`could not mark PR #${two.number} failing`);
+      const fixed = await pushedAfter(ctx, `the failing check ${context}`, head, atFail);
+      await ctx.setStatus(fixed.sha!, "success", context, "the header is there");
+      await finishBoats(ctx);
+      // (a) A new review.
+      const atReview = (await ctx.truth()).at;
+      const reviewed = (await ctx.truth()).github.prs.find((p) => p.number === two.number) ?? fixed;
+      if (!(await ctx.review(two.number, "Please add a short usage example as a comment at the end of src/wordcount.js, e.g. `// wordCount(\"a b\") === 2`. Change nothing else."))) {
+        throw new Error(`could not leave a review on PR #${two.number}`);
+      }
+      await pushedAfter(ctx, "the review", reviewed, atReview);
+      await ctx.waitFor("no boat mid-turn on Boat", quiet, 15 * MIN).catch(() => ctx.note("boats were still mid-turn after 15 minutes; merging anyway"));
+      if (!(await ctx.merge(two.number))) throw new Error(`PR #${two.number} (part 2) could not be merged`);
+      await ctx.waitFor(`PR #${two.number} merged on GitHub`, (t) => t.github.prs.some((x) => x.number === two.number && x.state === "merged"), 3 * MIN);
       await settle(ctx);
     },
   },

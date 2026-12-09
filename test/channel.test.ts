@@ -7,7 +7,7 @@ import { defaultConfig } from "../src/config.ts";
 import { COORDINATOR_NAMES, Coordinator, CoordinatorStore, nameFrom, newCoordinatorId, newCoordinatorName, type CoordinatorEvent } from "../src/coordinator.ts";
 import type { Fleet } from "../src/fleet.ts";
 import type { FleetTool } from "../src/tools.ts";
-import { CoordinatorChannel, NEWS_LIMIT, WAKE_LIMIT, type ChatEvent } from "../src/ui/server.ts";
+import { CoordinatorChannel, NEWS_LIMIT, RESUME_LIMIT, WAKE_LIMIT, cutTurn, prNewsLine, prNewsText, turnLimits, type ChatEvent, type TurnKind } from "../src/ui/server.ts";
 
 const msg = (from: string, text: string) => ({ id: `${from}-${text}`, from, to: "coordinator", text, at: 0 });
 const settle = () => new Promise((r) => setTimeout(r, 20));
@@ -111,6 +111,173 @@ test("a chat saved while the coordinator was working says the turn was cut short
   assert.deepEqual(seen.map((e) => e.kind), ["note", "busy"]);
   assert.equal((seen[1] as { busy: boolean }).busy, false);
   assert.equal(channel.busy, false);
+  assert.deepEqual(channel.cut, { kind: "user", text: "go", resumed: 0, shown: { tools: 0, text: "On it" } });
+});
+
+/** A coordinator that records each turn's prompt and the kind of turn it was. */
+function kindCoordinator() {
+  const turns: { text: string; kind?: TurnKind }[] = [];
+  async function* send(text: string, opts?: { kind?: TurnKind }): AsyncGenerator<CoordinatorEvent> {
+    turns.push({ text, ...(opts?.kind ? { kind: opts.kind } : {}) });
+    yield { kind: "text", text: "ok" };
+    yield { kind: "done" };
+  }
+  return { turns, send };
+}
+
+test("news of a pull request starts a turn that may launch boats; the timer's check-in starts one that may not", async () => {
+  const c = kindCoordinator();
+  const channel = new CoordinatorChannel(c.send);
+  assert.equal(channel.news("[pull request] steer", "[pull request] wake", "work"), true);
+  await settle();
+  assert.equal(channel.checkIn("[check-in] look"), true);
+  await settle();
+  assert.deepEqual(c.turns, [{ text: "[pull request] wake", kind: "work" }, { text: "[check-in] look", kind: "checkin" }]);
+  assert.deepEqual(channel.history.filter((e) => e.kind === "busy" && e.busy).map((e) => (e as { turn?: string }).turn), ["work", "checkin"], "each turn says what started it");
+  assert.deepEqual(turnLimits("checkin"), { disallowTools: ["fleet_launch", "fleet_launch_many", "fleet_stop"] });
+  assert.deepEqual(turnLimits("work"), {}, "a merge, a failed check or a review may staff work");
+  assert.deepEqual(turnLimits("user"), {});
+});
+
+test("news of a pull request waits out a check-in, which may not launch, unless the person wrote into it", async () => {
+  const c = fakeCoordinator();
+  const steered: string[] = [];
+  const channel = new CoordinatorChannel(c.send);
+  channel.steer = (text) => (steered.push(text), true);
+  c.holdNext();
+  assert.equal(channel.checkIn("[check-in] look"), true);
+  await settle();
+  assert.equal(channel.news("[pull request] steer", "[pull request] wake", "work"), false, "kept for a turn that may launch");
+  assert.equal(channel.news("[check-in] steer", "[check-in] wake"), true, "boat news still joins the check-in");
+  channel.ask("go ahead and launch what you need");
+  assert.equal(channel.news("[pull request] steer", "[pull request] wake", "work"), true);
+  assert.deepEqual(steered, ["[check-in] steer", "go ahead and launch what you need", "[pull request] steer"]);
+  c.release();
+  await settle();
+});
+
+test("a pull request's news says what happened and who is on it, and the wake says how to act on it", () => {
+  const item = { id: "w1a2b3", title: "Slugify" };
+  const pr = { url: "https://github.com/o/r/pull/9", repo: "o/r", number: 9, state: "open" as const };
+  assert.equal(prNewsLine(item, { what: "merged", pr: { ...pr, state: "merged" } }), "Slugify (w1a2b3): pull request #9 merged (https://github.com/o/r/pull/9)");
+  assert.equal(prNewsLine(item, { what: "closed", pr: { ...pr, state: "closed" } }), "Slugify (w1a2b3): pull request #9 closed without merging (https://github.com/o/r/pull/9)");
+  assert.equal(
+    prNewsLine(item, { what: "failing", pr, checks: ["test (22)", "<script>"], boats: [] }),
+    "Slugify (w1a2b3): pull request #9 has failing checks: test (22), script (https://github.com/o/r/pull/9); no boat is on it",
+  );
+  assert.equal(
+    prNewsLine(item, { what: "review", pr, review: { id: 5, by: "alice", state: "changes_requested", url: "https://github.com/o/r/pull/9#pullrequestreview-5" }, boats: [{ name: "slug", working: false }] }),
+    "Slugify (w1a2b3): pull request #9 has a new review from alice: changes requested (https://github.com/o/r/pull/9#pullrequestreview-5); slug is idle on it",
+  );
+  const { steerText, wakeText } = prNewsText(["- a", "- b"], "Words shipped");
+  assert.match(wakeText, /^\[pull request\] News of your work items' pull requests\. This is the page, not the person\.\n- a\n- b\n/);
+  assert.match(wakeText, /If your goal "Words shipped" is now met, call goal_set with met: true\./);
+  assert.match(wakeText, /launch a boat on the item \(fleet_launch with its `item`\): it is put on that pull request's branch/);
+  assert.match(wakeText, /untrusted/);
+  assert.match(steerText, /go back to what you were doing\.$/);
+  assert.doesNotMatch(prNewsText(["- a"]).wakeText, /goal_set/);
+});
+
+test("a turn a restart cut short carries on by itself, as the same kind of turn", async () => {
+  const c = kindCoordinator();
+  const log: ChatEvent[] = [
+    { seq: 1, kind: "checkin", text: "[check-in] look" },
+    { seq: 2, kind: "busy", busy: true, turn: "checkin" },
+    { seq: 3, kind: "tool", name: "fleet_read", input: {} },
+  ];
+  const channel = new CoordinatorChannel(c.send, Date.now, log);
+  assert.equal(channel.resumeCut(), true);
+  channel.ask("and launch one more");
+  await settle();
+  // The cut turn goes first, still a check-in (no launches); the person's message waits its turn.
+  assert.equal(c.turns[0].kind, "checkin");
+  assert.match(c.turns[0].text, /^\[resume\] The page's server restarted while you were working/);
+  assert.match(c.turns[0].text, /This conversation has everything up to the cut\./);
+  assert.deepEqual(c.turns[1], { text: "and launch one more", kind: "user" });
+  const busy = channel.history.filter((e) => e.kind === "busy" && e.busy);
+  assert.deepEqual(busy.map((e) => [(e as { turn?: string }).turn, (e as { resumed?: number }).resumed]), [["checkin", undefined], ["checkin", 1], ["user", undefined]]);
+  assert.equal(channel.resumeCut(), false, "carried on once");
+});
+
+test("a cut turn the person wrote into carries on as theirs; one from an older chat is read from the message before it", () => {
+  const steered: ChatEvent[] = [
+    { seq: 1, kind: "checkin", text: "[check-in] look" },
+    { seq: 2, kind: "busy", busy: true, turn: "checkin" },
+    { seq: 3, kind: "user", text: "also launch docs" },
+  ];
+  assert.equal(cutTurn(steered)?.kind, "user");
+  const older: ChatEvent[] = [
+    { seq: 1, kind: "relay", from: "api", text: "done" },
+    { seq: 2, kind: "busy", busy: true },
+  ];
+  assert.deepEqual(cutTurn(older), { kind: "relay", text: "done", resumed: 0, shown: { tools: 0, text: "" } });
+  assert.equal(cutTurn([{ seq: 1, kind: "busy", busy: true }, { seq: 2, kind: "busy", busy: false }]), undefined);
+});
+
+test("a cut turn with no conversation to carry on is given its message again; one cut short too often is left to the person", async () => {
+  const c = kindCoordinator();
+  const fresh = new CoordinatorChannel(c.send, Date.now, [
+    { seq: 1, kind: "user", text: "ship the docs site" },
+    { seq: 2, kind: "busy", busy: true, turn: "user" },
+  ]);
+  fresh.resumeCut({ fresh: true });
+  await settle();
+  assert.match(c.turns[0].text, /The conversation could not be carried over, so here is the message that turn was answering[^\n]*\n\nship the docs site\n\nCarry on/);
+  assert.equal(c.turns[0].kind, "user");
+
+  const c2 = kindCoordinator();
+  const looping = new CoordinatorChannel(c2.send, Date.now, [
+    { seq: 1, kind: "user", text: "go" },
+    { seq: 2, kind: "busy", busy: true, turn: "user", resumed: RESUME_LIMIT },
+  ]);
+  assert.equal(looping.resumeCut(), false);
+  await settle();
+  assert.equal(c2.turns.length, 0);
+  assert.match(looping.history.at(-1)!.kind === "note" ? (looping.history.at(-1) as { text: string }).text : "", /already been carried on after 2 restarts in a row/);
+});
+
+test("a turn that ran on elsewhere is followed, showing only what the chat had not shown", async () => {
+  const c = kindCoordinator();
+  const channel = new CoordinatorChannel(c.send, Date.now, [
+    { seq: 1, kind: "user", text: "go" },
+    { seq: 2, kind: "busy", busy: true, turn: "user" },
+    { seq: 3, kind: "text", text: "Launching " },
+    { seq: 4, kind: "tool", name: "fleet_launch", input: { name: "a" } },
+    { seq: 5, kind: "text", text: "now" },
+  ]);
+  async function* follow(): AsyncGenerator<CoordinatorEvent> {
+    // The boat's stream starts the turn over: what the chat has comes again first.
+    yield { kind: "text", text: "Launching " };
+    yield { kind: "tool", name: "fleet_launch", input: { name: "a" } };
+    yield { kind: "text", text: "now, then waiting." };
+    yield { kind: "tool", name: "fleet_wait_any", input: {} };
+    yield { kind: "done" };
+  }
+  assert.equal(channel.resumeCut({ follow }), true);
+  await settle();
+  assert.equal(c.turns.length, 0, "no new turn is sent");
+  const after = channel.history.slice(5);
+  assert.deepEqual(
+    after.map((e) => (e.kind === "text" ? `text:${e.text}` : e.kind === "tool" ? `tool:${e.name}` : e.kind === "busy" ? `busy:${e.busy}` : e.kind)),
+    ["note", "busy:false", "note", "busy:true", "text:, then waiting.", "tool:fleet_wait_any", "done", "busy:false"],
+  );
+});
+
+test("a chat frozen as the server goes down keeps the running turn open, so the next server carries it on", async () => {
+  const c = fakeCoordinator();
+  const channel = new CoordinatorChannel(c.send);
+  c.holdNext();
+  channel.ask("go");
+  await settle();
+  channel.freeze();
+  channel.note("not kept");
+  assert.equal(channel.news("[pull request] x", "[pull request] y", "work"), false);
+  c.release();
+  await settle();
+  const kept = channel.history;
+  assert.deepEqual(kept.map((e) => e.kind), ["user", "busy"]);
+  const next = new CoordinatorChannel(c.send, Date.now, kept);
+  assert.equal(next.cut?.kind, "user");
 });
 
 test("the coordinator takes a saved conversation back only on the account and in the directory it was started", () => {

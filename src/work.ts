@@ -32,6 +32,12 @@ export interface PullRequest {
   automerge?: boolean;
   /** Its head commit's checks, while it is open: any failing, any still running, or all passed. */
   checks?: "pending" | "green" | "failing";
+  /** The names of its head commit's failing checks, while it is open and some fail. */
+  failing?: string[];
+  /** Who opened it, as GitHub names them. */
+  author?: string;
+  /** Its newest review, while it is open: a reply its author made to a review comment does not count. */
+  review?: PrReview;
   mergedAt?: string;
   closedAt?: string;
   /** When it was opened, as GitHub reports it. */
@@ -40,6 +46,16 @@ export interface PullRequest {
   checkedAt?: number;
   /** The commit its head branch points at. */
   head?: string;
+}
+
+/** A review left on a pull request, as GitHub reports it. */
+export interface PrReview {
+  id: number;
+  /** Who left it, as GitHub names them. */
+  by: string;
+  state: "approved" | "changes_requested" | "commented";
+  at?: string;
+  url?: string;
 }
 
 export interface StateChange {

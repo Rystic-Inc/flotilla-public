@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { quietly } from "./audit.ts";
 import { glanceFleet, type Glance } from "./checkin.ts";
 import type { BoatInfo, Fleet } from "./fleet.ts";
-import type { PullRequest, WorkItem, WorkState, WorkStore } from "./work.ts";
+import type { PrReview, PullRequest, WorkItem, WorkState, WorkStore } from "./work.ts";
 
 /** How often the page moves items, by default. */
 export const WORK_SYNC_SECONDS = 15;
@@ -151,6 +151,7 @@ type GhPull = {
   head?: { ref?: string; sha?: string };
   auto_merge?: unknown;
   labels?: { name?: string }[];
+  user?: { login?: string };
 };
 
 const AUTOMERGE_LABEL_RE = /(^|[-_ ])auto-?merge$/i;
@@ -162,18 +163,62 @@ export function mergesItself(p: Pick<GhPull, "auto_merge" | "labels">): boolean 
   if (names.some((n) => OPT_OUT_LABEL_RE.test(n))) return false;
   return Boolean(p.auto_merge) || names.some((n) => AUTOMERGE_LABEL_RE.test(n));
 }
-type GhCheckRuns = { check_runs?: { status: string; conclusion: string | null }[] };
-type GhStatus = { state?: string; statuses?: unknown[] };
+type GhCheckRuns = { check_runs?: { status: string; conclusion: string | null; name?: string }[] };
+type GhStatus = { state?: string; statuses?: { context?: string; state?: string }[] };
+type GhReview = { id: number; user?: { login?: string } | null; state?: string; body?: string | null; submitted_at?: string; html_url?: string };
+type GhReviewComment = { in_reply_to_id?: number | null };
+
+const BAD_CONCLUSIONS = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
 
 /** One word for a commit's checks and statuses: failing if any failed, pending if any still run, green if all passed; none at all is undefined. */
 export function checksOf(runs: GhCheckRuns | undefined, status: GhStatus | undefined): PullRequest["checks"] {
   const list = runs?.check_runs ?? [];
   const hasStatuses = Boolean(status?.statuses?.length);
   if (!list.length && !hasStatuses) return undefined;
-  const bad = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
-  if (list.some((r) => r.conclusion && bad.has(r.conclusion)) || (hasStatuses && (status!.state === "failure" || status!.state === "error"))) return "failing";
+  if (list.some((r) => r.conclusion && BAD_CONCLUSIONS.has(r.conclusion)) || (hasStatuses && (status!.state === "failure" || status!.state === "error"))) return "failing";
   if (list.some((r) => r.status !== "completed") || (hasStatuses && status!.state === "pending")) return "pending";
   return "green";
+}
+
+/** The names of a commit's failing checks and statuses, each once, at most eight. */
+export function failingChecks(runs: GhCheckRuns | undefined, status: GhStatus | undefined): string[] {
+  const names = [
+    ...(runs?.check_runs ?? []).filter((r) => r.conclusion && BAD_CONCLUSIONS.has(r.conclusion)).map((r) => r.name ?? "a check"),
+    ...(status?.statuses ?? []).filter((x) => x.state === "failure" || x.state === "error").map((x) => x.context ?? "a status"),
+  ].map(checkName);
+  return [...new Set(names)].slice(0, 8);
+}
+
+/** A check's name as a line can hold it: no control characters, at most 80 characters. */
+function checkName(s: string): string {
+  const one = s.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  return one.length > 80 ? `${one.slice(0, 79)}…` : one || "a check";
+}
+
+const REVIEW_STATES: Record<string, PrReview["state"]> = { APPROVED: "approved", CHANGES_REQUESTED: "changes_requested", COMMENTED: "commented" };
+/** How far back the newest review is looked for among the author's own replies. */
+const OWN_REVIEWS_LOOKED_AT = 5;
+
+/**
+ * The newest review that counts, from GitHub's list (oldest first). A review its author left on their
+ * own pull request counts only when it says something new: a body, or a comment that is not a reply
+ * (answering a review comment makes a review of its own). Boats push as the person, so the person's own
+ * review of a boat's pull request is the author's too.
+ */
+export async function newestReview(reviews: GhReview[], author: string | undefined, comments: (id: number) => Promise<GhReviewComment[] | undefined>): Promise<PrReview | undefined> {
+  let own = 0;
+  for (const r of [...reviews].reverse()) {
+    const state = REVIEW_STATES[r.state ?? ""];
+    if (!state || typeof r.id !== "number") continue;
+    const by = (r.user?.login ?? "").replace(/[^A-Za-z0-9_.\[\]-]/g, "").slice(0, 60) || "someone";
+    if (author && r.user?.login === author && !r.body?.trim()) {
+      if (++own > OWN_REVIEWS_LOOKED_AT) return undefined;
+      const list = await comments(r.id).catch(() => undefined);
+      if (!list?.some((c) => !c.in_reply_to_id)) continue;
+    }
+    return { id: r.id, by, state, ...(r.submitted_at ? { at: r.submitted_at } : {}), ...(r.html_url ? { url: r.html_url } : {}) };
+  }
+  return undefined;
 }
 
 function toPull(repo: string, p: GhPull, now: number): PullRequest {
@@ -184,6 +229,7 @@ function toPull(repo: string, p: GhPull, now: number): PullRequest {
     state: p.merged_at ? "merged" : p.state === "closed" ? "closed" : "open",
     ...(p.head?.ref ? { branch: p.head.ref } : {}),
     ...(p.head?.sha ? { head: p.head.sha } : {}),
+    ...(p.user?.login ? { author: p.user.login } : {}),
     ...(p.draft ? { draft: true } : {}),
     ...(!p.merged_at && p.state !== "closed" && !p.draft && mergesItself(p) ? { automerge: true } : {}),
     ...(p.created_at ? { createdAt: p.created_at } : {}),
@@ -235,17 +281,22 @@ export function githubReader(token: TokenSource, fetchImpl: typeof fetch = fetch
     if (etag) cache.set(path, { etag, body });
     return body;
   };
-  // An open pull request's checks are read with it; a finished one's no longer matter.
+  // An open pull request's checks and reviews are read with it; a finished one's no longer matter.
   const withChecks = async (repo: string, p: GhPull | undefined): Promise<PullRequest | undefined> => {
     if (!p) return undefined;
     const pr = toPull(repo, p, now());
-    if (pr.state !== "open" || !p.head?.sha) return pr;
-    const [runs, status] = await Promise.all([
-      get(`/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=100`).catch(() => undefined) as Promise<GhCheckRuns | undefined>,
-      get(`/repos/${repo}/commits/${p.head.sha}/status`).catch(() => undefined) as Promise<GhStatus | undefined>,
+    if (pr.state !== "open") return pr;
+    const [runs, status, reviews] = await Promise.all([
+      p.head?.sha ? (get(`/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=100`).catch(() => undefined) as Promise<GhCheckRuns | undefined>) : undefined,
+      p.head?.sha ? (get(`/repos/${repo}/commits/${p.head.sha}/status`).catch(() => undefined) as Promise<GhStatus | undefined>) : undefined,
+      get(`/repos/${repo}/pulls/${p.number}/reviews?per_page=100`).catch(() => undefined) as Promise<GhReview[] | undefined>,
     ]);
     const checks = checksOf(runs, status);
-    return checks ? { ...pr, checks } : pr;
+    const failing = checks === "failing" ? failingChecks(runs, status) : [];
+    const review = Array.isArray(reviews)
+      ? await newestReview(reviews, p.user?.login, (id) => get(`/repos/${repo}/pulls/${p.number}/reviews/${id}/comments?per_page=100`) as Promise<GhReviewComment[] | undefined>)
+      : undefined;
+    return { ...pr, ...(checks ? { checks } : {}), ...(failing.length ? { failing } : {}), ...(review ? { review } : {}) };
   };
   return {
     async pull(repo, number) {
@@ -381,7 +432,19 @@ export interface WorkTrackerOptions {
   now?: () => number;
   /** A pull request of an item was merged or closed (or first found so): the page tells the item's coordinator. */
   onPrFinished?: (item: WorkItem, pr: PullRequest) => void;
+  /** Something happened on a pull request of an item (merged, closed, a check failed, a new review): the page wakes the item's coordinator with it. */
+  onPrNews?: (item: WorkItem, news: PrNews) => void;
 }
+
+/** What happened on a pull request of an item, and which of the item's boats are there to act on it. */
+export type PrNews = (
+  | { what: "merged" | "closed"; pr: PullRequest }
+  | { what: "failing"; pr: PullRequest; checks: string[] }
+  | { what: "review"; pr: PullRequest; review: PrReview }
+) & {
+  /** The item's boats that still exist, and whether each has a turn running; unknown when not given. */
+  boats?: { name: string; working: boolean }[];
+};
 
 /** Keeps items in step with Boat and GitHub. */
 export class WorkTracker {
@@ -391,6 +454,7 @@ export class WorkTracker {
   private launching: () => string[];
   private log: (line: string) => void;
   private onPrFinished: (item: WorkItem, pr: PullRequest) => void;
+  private onPrNews: (item: WorkItem, news: PrNews) => void;
   private now: () => number;
   private inflight: Promise<void> | undefined;
   private disposed = false;
@@ -402,6 +466,8 @@ export class WorkTracker {
   /** Pull request links a boat gave that belong to other work, per item. */
   private notOurs = new Map<string, Set<string>>();
   private warned = new Set<string>();
+  /** Each open pull request's head commit whose failing checks were told (or were already known when this tracker started). */
+  private failTold = new Map<string, string>();
 
   constructor(fleet: Fleet, opts: WorkTrackerOptions = {}) {
     this.fleet = fleet;
@@ -411,6 +477,7 @@ export class WorkTracker {
     this.log = opts.log ?? (() => {});
     this.now = opts.now ?? Date.now;
     this.onPrFinished = opts.onPrFinished ?? (() => {});
+    this.onPrNews = opts.onPrNews ?? (() => {});
     // Before a boat is deleted its branch and pull request go on its item; the hooks already there still run.
     const before = fleet.hooks.beforeStop;
     fleet.hooks.beforeStop = async (name) => {
@@ -469,7 +536,8 @@ export class WorkTracker {
     const pr = added ? decidingPr(added) : item.pr;
     // The item's branch is the one its pull request came from; a branch name alone may be another's.
     const after = this.store.update(item.id, { branch: item.branch ?? pr?.branch, repo: item.repo ?? pr?.repo ?? branches[0].repo, ...(added ? { prs: added, pr } : {}) }, "flotilla");
-    this.tellFinished(prs, after);
+    // The boat's turn has ended (or it is about to stop), so it is not working on what it found.
+    this.tellNews(prs, after, [{ name: boat.name, working: false }]);
   }
 
   private async readGit(boat: BoatInfo): Promise<BoatGit> {
@@ -612,7 +680,8 @@ export class WorkTracker {
       derived?.why,
       { derived: moved || restate, restate },
     );
-    this.tellFinished(prsOfItem(current), after);
+    // A boat still being launched onto the item will find what its pull request needs on its own.
+    this.tellNews(prsOfItem(current), after, live.map((l) => ({ name: l.boat.name, working: Boolean(l.glance?.working) || l.boat.state === "launching" })));
     // A turn that ended is a moment to read the boat's branches, for pull requests its history does not name; the next pass uses what it finds.
     for (const l of live) {
       const g = l.glance;
@@ -625,19 +694,52 @@ export class WorkTracker {
     }
   }
 
-  /** Each pull request the write merged or closed, or put on the item already so, goes to `onPrFinished` once. */
-  private tellFinished(before: PullRequest[], after: WorkItem): void {
-    for (const p of prsOfItem(after)) {
-      if (p.state === "open") continue;
-      const was = before.find((b) => b.url === p.url);
-      if (was && was.state !== "open") continue;
+  /**
+   * What the write changed on the item's pull requests, told once each: one merged or closed (or put on
+   * the item already so) goes to `onPrFinished` and `onPrNews`; an open one whose checks fail on a head
+   * commit not told yet, or with a review newer than the one the item had, goes to `onPrNews`. Failing
+   * checks wait while a boat of the item has a turn running, since that boat may be fixing them; checks
+   * the item already had failing on the same commit when this tracker started are not told again.
+   */
+  private tellNews(before: PullRequest[], after: WorkItem, boats: { name: string; working: boolean }[]): void {
+    const tell = (news: PrNews) => {
       try {
-        this.onPrFinished(after, p);
+        if (news.what === "merged" || news.what === "closed") this.onPrFinished(after, news.pr);
+        this.onPrNews(after, { ...news, boats });
       } catch (e) {
         this.warn(`telling ${after.id}'s coordinator`, e);
       }
+    };
+    for (const p of prsOfItem(after)) {
+      const was = before.find((b) => b.url === p.url);
+      if (p.state !== "open") {
+        this.failTold.delete(p.url);
+        if (!was || was.state === "open") tell({ what: p.state, pr: p });
+        continue;
+      }
+      if (p.review && p.review.id !== was?.review?.id) tell({ what: "review", pr: p, review: p.review });
+      if (p.checks !== "failing") {
+        this.failTold.delete(p.url);
+        continue;
+      }
+      const head = p.head ?? "";
+      if (this.failTold.get(p.url) === head) continue;
+      // Known failing from before this tracker started: told then.
+      if (!this.failTold.has(p.url) && was?.checks === "failing" && (was.head ?? "") === head && !this.seenPr.has(p.url)) {
+        this.failTold.set(p.url, head);
+        this.seenPr.add(p.url);
+        continue;
+      }
+      this.seenPr.add(p.url);
+      if (boats.some((b) => b.working)) continue;
+      this.failTold.set(p.url, head);
+      tell({ what: "failing", pr: p, checks: p.failing ?? [] });
     }
+    for (const p of prsOfItem(after)) this.seenPr.add(p.url);
   }
+
+  /** Pull requests this tracker has looked at, so one already failing when it started is told from one that just failed. */
+  private seenPr = new Set<string>();
 
   /** Boats seen on Boat for each item, so one that is gone is not taken for one still being made. */
   private listedBoats = new Map<string, Set<string>>();

@@ -1400,7 +1400,7 @@ export function cloudStatusLines(s: CloudStatusResult): string[] {
   ];
 }
 
-/** CLI handler for `flotilla cloud <up|status|down|open|use|move>`. */
+/** CLI handler for `flotilla cloud <up|status|down|open|use|move|update>`. */
 export async function cloudCommand(
   fleet: Fleet,
   args: string[],
@@ -1488,13 +1488,27 @@ export async function cloudCommand(
       if (r.started === false) throw new Error(`flotilla did not start again on ${r.to.name}; its coordinators and work items are there, and ${r.from.name}'s flotilla stays stopped`);
       return;
     }
+    case "update": {
+      const { cloudUpdate, cloudUpdateReport } = await import("./cloud-update.ts");
+      const r = await cloudUpdate(fleet, rest[0], {
+        ...(values.ref !== undefined ? { ref: String(values.ref) } : {}),
+        ...(values.source !== undefined ? { source: String(values.source) } : {}),
+        dryRun: Boolean(values["dry-run"]),
+        force: Boolean(values.force),
+        log: err,
+      });
+      for (const w of r.warnings) err(`warning: ${w}`);
+      if (values.json) return out(JSON.stringify(r, null, 2));
+      for (const line of cloudUpdateReport(r)) out(line);
+      return;
+    }
     case "use": {
       out(cloudUse(fleet.config, rest[0]));
       saveConfig(fleet.config);
       return;
     }
     default:
-      throw new Error("usage: flotilla cloud <up|status|down|open|use|move>");
+      throw new Error("usage: flotilla cloud <up|status|down|open|use|move|update>");
   }
 }
 

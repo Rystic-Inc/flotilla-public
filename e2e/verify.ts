@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { parseArgs } from "node:util";
 import { accuracy, judgeKeys, keyScan, parseReply, scanSalt, scoreReadability, timing, verdict, type KeyScan } from "./lib/checks.ts";
-import { createBaseBranch, ensureSampleRepo, EventLog, exportTreeHtml, FlotillaServer, ghPr, githubFile, judgeUnpushed, launchAtUnpushedCommit, linearTitle, REPO_ROOT, runConfig, sleep } from "./lib/driver.ts";
+import { createBaseBranch, ensureSampleRepo, EventLog, exportTreeHtml, FlotillaServer, ghPr, ghReview, ghStatus, githubFile, judgeUnpushed, launchAtUnpushedCommit, linearTitle, REPO_ROOT, runConfig, sleep } from "./lib/driver.ts";
 import { DEFAULT_ENV_FILE, loadEnvFile, scrub } from "./lib/env.ts";
 import { askReadability } from "./lib/readability.ts";
 import { startRecording } from "./lib/record.ts";
@@ -327,6 +327,16 @@ const ctx: RunContext = {
   close: async (n) => {
     const r = await ghPr("close", repo, n, { ...env, GH_TOKEN: ghToken });
     log.add("pr-close", `gh pr close ${n}: ${r.out || (r.ok ? "closed" : "failed")}`, { target: String(n), ok: r.ok });
+    return r.ok;
+  },
+  setStatus: async (sha, state, context, description) => {
+    const r = await ghStatus(ghToken!, repo, sha, state, context, description);
+    log.add("pr-check", `commit status ${r.out}${r.ok ? `: ${description}` : ""}`, { target: sha.slice(0, 12), ok: r.ok });
+    return r.ok;
+  },
+  review: async (n, body) => {
+    const r = await ghReview(ghToken!, repo, n, body);
+    log.add("pr-review", `${r.out}${r.ok ? `: ${body}` : ""}`, { target: String(n), ok: r.ok });
     return r.ok;
   },
   kill: async (s) => {

@@ -8,6 +8,8 @@ export interface TruthPr {
   /** open, merged or closed (closed without a merge). */
   state: "open" | "merged" | "closed";
   head: string;
+  /** The head commit; a commit pushed to the pull request changes it. */
+  sha?: string;
   base: string;
   createdAt: string;
   mergedAt: string | null;
@@ -64,6 +66,8 @@ export interface DriverEvent {
     | "wait"
     | "pr-merge"
     | "pr-close"
+    | "pr-check"
+    | "pr-review"
     | "boat-kill"
     | "cli"
     | "note"
@@ -74,7 +78,7 @@ export interface DriverEvent {
   detail: string;
   /** The pull request number or sandbox id the event acts on. */
   target?: string;
-  /** For pr-merge, pr-close and boat-kill: whether the action took (GitHub or Boat said so). */
+  /** For pr-merge, pr-close, pr-check, pr-review and boat-kill: whether the action took (GitHub or Boat said so). */
   ok?: boolean;
 }
 
