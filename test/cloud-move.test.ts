@@ -887,3 +887,64 @@ test("BoatClient.uploadUrl gives an absolute URL with its method and headers", a
   });
   assert.deepEqual(await boat.uploadUrl("bx_1", "/home/user/f"), { url: "https://boat.test/uploads/abc?sig=s", method: "POST", headers: { "x-one": "1" } });
 });
+
+test("cloud move carries the old box's packs, the accounts they name with their secret files, the default pack and the person, keeping what the new box has", async () => {
+  const s = standard();
+  const secret = (acct: string, v: string) => ({ fromFile: `~/${FL}/secrets/${acct}.${v}` });
+  s.from[`${FL}/config.json`] = JSON.stringify({
+    home: "hfrom1",
+    person: "zach@example.com",
+    defaultPack: "web",
+    accounts: {
+      anthropic: { vendor: "anthropic", env: {} },
+      github: { vendor: "github", env: { GH_TOKEN: secret("github", "GH_TOKEN"), GITHUB_TOKEN: secret("github", "GITHUB_TOKEN") } },
+      linear: { vendor: "linear", env: { LINEAR_API_KEY: secret("linear", "LINEAR_API_KEY") } },
+      // Read from a variable on the old box, not a file: it cannot be carried.
+      sentry: { vendor: "sentry", env: { SENTRY_AUTH_TOKEN: { fromEnv: "SENTRY_AUTH_TOKEN" } } },
+    },
+    packs: {
+      web: { repos: ["org/web"], accounts: ["anthropic", "github", "linear"], networkAllow: ["cdn.sheetjs.com"], envFiles: ["~/.env"] },
+      data: { repos: ["org/data"], accounts: ["github", "sentry"], networkAllow: ["*.amazonaws.com"] },
+    },
+  });
+  s.from[`${FL}/secrets/github.GH_TOKEN`] = "ghp_from_box\n";
+  s.from[`${FL}/secrets/github.GITHUB_TOKEN`] = "ghp_from_box\n";
+  s.from[`${FL}/secrets/linear.LINEAR_API_KEY`] = "lin_from_box\n";
+  // zach-home has its own web pack and its own Linear key; no default pack and no person.
+  s.to[`${FL}/config.json`] = JSON.stringify({
+    home: "hto1",
+    accounts: { anthropic: { vendor: "anthropic", env: {} }, linear: { vendor: "linear", env: { LINEAR_API_KEY: secret("linear", "LINEAR_API_KEY") } } },
+    packs: { web: { repos: ["org/web"], rules: "zach's rules", accounts: ["anthropic"], networkAllow: ["registry.rystic.ai"] } },
+  });
+  s.to[`${FL}/secrets/linear.LINEAR_API_KEY`] = "lin_zach_own\n";
+  const t = await world({ ...s, cloud: () => ({ sandboxId: "bx_from", name: "rystic-home" }) });
+  try {
+    const r = await t.move("rystic-home", "zach-home");
+    assert.equal(r.action, "moved");
+    const cfg = readJson(join(t.to, FL, "config.json")) as Config;
+    // The pack zach-home had keeps its own settings and takes the old box's accounts and hosts.
+    assert.equal(cfg.packs.web.rules, "zach's rules");
+    assert.deepEqual(cfg.packs.web.accounts, ["anthropic", "github", "linear"]);
+    assert.deepEqual(cfg.packs.web.networkAllow, ["registry.rystic.ai", "cdn.sheetjs.com"]);
+    // The pack it lacked comes whole, without env files, naming only accounts it holds now.
+    assert.deepEqual(cfg.packs.data, { repos: ["org/data"], accounts: ["github"], networkAllow: ["*.amazonaws.com"] });
+    assert.equal("envFiles" in cfg.packs.web, false);
+    // GitHub came with its secret files (0600); zach-home's own Linear key is left as it was.
+    assert.deepEqual(cfg.accounts.github.env.GH_TOKEN, secret("github", "GH_TOKEN"));
+    assert.equal(readFileSync(join(t.to, FL, "secrets/github.GH_TOKEN"), "utf8"), "ghp_from_box\n");
+    assert.equal(statSync(join(t.to, FL, "secrets/github.GITHUB_TOKEN")).mode & 0o777, 0o600);
+    assert.equal(readFileSync(join(t.to, FL, "secrets/linear.LINEAR_API_KEY"), "utf8"), "lin_zach_own\n");
+    assert.equal(cfg.accounts.sentry, undefined);
+    assert.equal(cfg.defaultPack, "web");
+    assert.equal(cfg.person, "zach@example.com");
+    assert.equal(cfg.home, "hto1");
+    assert.deepEqual(r.carried, { packs: ["data"], joined: ["web"], accounts: ["github"], dropped: { data: ["sentry"] }, defaultPack: "web", person: "zach@example.com" });
+    assert.ok(r.warnings.some((w) => /pack data on rystic-home names sentry, which zach-home does not hold/.test(w)), r.warnings.join("\n"));
+    assert.ok(cloudMoveReport(r).some((l) => /config: +1 pack added \(data\); web took rystic-home's accounts and hosts; 1 account added with its secrets \(github\); default pack web; person zach@example\.com/.test(l)));
+    // Nothing of it is left in the staging area or beside the old box's files.
+    assert.equal(existsSync(join(t.from, `.flotilla/move-${STAMP}.carry.json`)), false);
+    assert.deepEqual(readdirSync(join(t.to, ".flotilla")).filter((f) => f.startsWith("move-")), []);
+  } finally {
+    t.cleanup();
+  }
+});

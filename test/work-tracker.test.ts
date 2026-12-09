@@ -6,7 +6,7 @@ import { test } from "node:test";
 import type { Glance } from "../src/checkin.ts";
 import type { BoatInfo, Fleet } from "../src/fleet.ts";
 import { WorkStore, type PullRequest } from "../src/work.ts";
-import { WorkTracker, boatBranches, readBoatGit, checksOf, deriveState, mergesItself, githubReader, parseBoatBranches, parsePrUrl, repoOfRemote } from "../src/work-tracker.ts";
+import { DEFAULT_MAX_LIFETIME_SECONDS, KEEP_ALIVE_BY_MS, WorkTracker, boatBranches, keepAlivePlan, readBoatGit, checksOf, deriveState, mergesItself, githubReader, parseBoatBranches, parsePrUrl, repoOfRemote } from "../src/work-tracker.ts";
 
 const boat = (name: string, item?: string, extra: Partial<BoatInfo> = {}): BoatInfo => ({ id: `bx_${name}`, name, state: "ready", harness: "claude", accounts: [], ...(item ? { item } : {}), ...extra });
 const glance = (name: string, g: Partial<Glance>): Glance => ({ name, events: 3, working: false, failed: false, ...g });
@@ -631,4 +631,68 @@ test("the page moves items on its timer while it runs, and stops when it closes"
   const after = lists;
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(lists, after, "no pass after close");
+});
+
+test("a boat whose item is in progress is given more time near its end, up to its ceiling; one whose item is not in progress is not", () => {
+  const now = Date.parse("2026-12-09T12:00:00Z");
+  const at = (min: number) => new Date(now + min * 60_000).toISOString();
+  const H = 3600_000;
+  const b = (createdMin: number, endsMin: number, state = "running") => ({ state, createdAt: at(createdMin), expiresAt: at(endsMin) });
+  // Ten minutes left on a boat started 50 minutes ago, its item being worked: it now ends an hour from now.
+  assert.deepEqual(keepAlivePlan(b(-50, 10), "now", now, 12 * H), { ttlSeconds: 3600, until: now + KEEP_ALIVE_BY_MS });
+  // Already past its end, but still listed alive: given the same hour.
+  assert.equal(keepAlivePlan(b(-70, -1), "now", now, 12 * H)?.ttlSeconds, 3600);
+  // Plenty of time left, or an item waiting on the person, finished or not started: nothing.
+  assert.equal(keepAlivePlan(b(-50, 45), "now", now, 12 * H), undefined);
+  for (const s of ["you", "done", "left", undefined] as const) assert.equal(keepAlivePlan(b(-50, 10), s, now, 12 * H), undefined, String(s));
+  // A boat that is stopped, or has no end, or does not say when it started: nothing.
+  assert.equal(keepAlivePlan(b(-50, 10, "archived"), "now", now, 12 * H), undefined);
+  assert.equal(keepAlivePlan({ state: "running", createdAt: at(-50) }, "now", now, 12 * H), undefined);
+  assert.equal(keepAlivePlan({ state: "running", expiresAt: at(10) }, "now", now, 12 * H), undefined);
+  // Near the ceiling it gets only what is left of it, and at the ceiling nothing more.
+  assert.deepEqual(keepAlivePlan(b(-11 * 60 - 30, 10), "now", now, 12 * H), { ttlSeconds: 30 * 60, until: now + 30 * 60_000 });
+  assert.equal(keepAlivePlan(b(-12 * 60 + 10, 10), "now", now, 12 * H), undefined);
+  // 0 turns it off.
+  assert.equal(keepAlivePlan(b(-50, 10), "now", now, 0), undefined);
+  assert.equal(DEFAULT_MAX_LIFETIME_SECONDS, 12 * 3600);
+});
+
+test("the page keeps a boat on while its item is in progress, says so once, and leaves it alone once the item waits on the person", async () => {
+  const w = world();
+  const logs: string[] = [];
+  const extended: { id: string; ttl: number | null }[] = [];
+  const fleet = Object.assign(w.fleet, {
+    config: { accounts: {}, boat: { maxLifetimeSeconds: 4 * 3600 } },
+    boat: { extend: async (id: string, ttl: number | null) => void extended.push({ id, ttl }) },
+  });
+  const tracker = new WorkTracker(fleet as unknown as Fleet, { github: { pull: async () => undefined, pullForBranch: async () => undefined }, glance: async (bs) => bs.map((b) => glance(b.name, w.glances.get(b.name) ?? {})), log: (l) => logs.push(l) });
+  const [item] = w.work.add([{ title: "Ready", coordinator: "c1" }], "c1");
+  w.work.update(item.id, { boats: ["ready"] }, "c1");
+  const ready = boat("ready", item.id, { state: "running", createdAt: ago(55 * 60_000), expiresAt: new Date(Date.now() + 5 * 60_000).toISOString() });
+  w.boats.push(ready);
+  w.glances.set("ready", { working: true, promptId: "p1" });
+  await tracker.sync();
+  assert.equal(w.work.get(item.id)?.state, "now");
+  assert.equal(extended.length, 1);
+  assert.equal(extended[0].id, "bx_ready");
+  assert.ok(Math.abs(extended[0].ttl! - 3600) <= 2, String(extended[0].ttl));
+  assert.ok(logs.some((l) => /ready is kept on until .*: item .* is in progress \(boats are kept on for at most 4 h/.test(l)), logs.join("\n"));
+  // Boat now reports the new end: nothing more to do.
+  ready.expiresAt = new Date(Date.now() + 3600_000).toISOString();
+  await tracker.sync();
+  assert.equal(extended.length, 1);
+  // Boat did not take it: said once, not asked again every pass.
+  ready.expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
+  await tracker.sync();
+  await tracker.sync();
+  assert.equal(extended.length, 1);
+  assert.equal(logs.filter((l) => /Boat still says it ends at/.test(l)).length, 1);
+  // Its turn ends and its item waits on the person: it keeps the end it has.
+  const [other] = w.work.add([{ title: "Done soon", coordinator: "c1" }], "c1");
+  w.work.update(other.id, { boats: ["idle"] }, "c1");
+  w.boats.push(boat("idle", other.id, { state: "idle", createdAt: ago(55 * 60_000), expiresAt: new Date(Date.now() + 5 * 60_000).toISOString() }));
+  w.glances.set("idle", { status: "done", promptId: "p2" });
+  await tracker.sync();
+  assert.equal(w.work.get(other.id)?.state, "you");
+  assert.ok(!extended.some((e) => e.id === "bx_idle"));
 });

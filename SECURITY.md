@@ -24,3 +24,4 @@ Key trust boundaries:
 - The loopback UI trusts any local process that sends its `x-flotilla` header.
 - A read-only tree link (`flotilla cloud open --read-only`) shows the work tree to anyone who has it: goals, coordinator and item names, branches and pull request links, redacted as on the page. It changes nothing and reads nothing else, and it lasts until the home boat's access token is replaced.
 - A home boat keeps the scoped Boat keys `cloud up` replaced (so it can delete the boats they made) until they expire or `cloud down --delete` revokes them.
+- A home boat's scoped Boat key can also set its boats' outbound network (`network.write`), so a coordinator on it can launch a boat with any allow-list, or with open network. Boats it launches that may launch boats get keys without `network.write`.

@@ -93,12 +93,21 @@ Each home boat's tokens are kept in your secret store under its own name (`cloud
 
 The read-only link carries a token made from the access token (so the page needs no new secret, and a new access token makes a new link). It signs a browser in to `/tree`, `/api/tree` and its stream only; every other page and API call answers 403. The access-token link from `flotilla cloud open` stays a full-control password.
 
+Boats the home box launches start as ready as boats launched from your machine. Every `flotilla cloud up` (new box or existing) carries to it, from this machine's config:
+
+- your packs: a pack the box lacks is added; a pack it has keeps its own settings and takes this machine's accounts and extra network hosts (`networkAllow`) for it as well. The default pack goes too, when the box has none. So a coordinator's `fleet_launch` with no `accounts` gets the model's account plus the pack's GitHub, Linear and other service accounts, and the pack's repositories.
+- your service accounts (GitHub, Linear, Sentry, custom variables) with their secrets, in `0600` files on the box.
+- the person who starts its boats and coordinators (`person`, or your `git config user.email` when the box records no one), so they show who started them instead of `unknown`.
+- a scoped Boat key that may also set each boat's network (`network.write`), so every boat the box launches gets its own allow-list: flotilla's built-in hosts, its pack's `networkAllow`, its accounts' hosts (`api.linear.app` for Linear). A box made before this gets the new key on its next `cloud up`. If Boat refuses to set a boat's network, the launch stops and says why. A box whose key cannot set networks still launches, and each launch says the boat runs with what its Boat environment allows and which hosts that may lack.
+
 To move to another home box, run `flotilla cloud move <from> <to>`, naming each box as `flotilla cloud up` named it (or by its sandbox id). Add `--dry-run` first to see the plan without changing anything. Both boxes must be running. The move:
 
 1. stops flotilla on `<from>` and keeps it from starting at boot, then stops it on `<to>` while the state goes in. In-flight coordinator turns end, as on any restart.
 2. sends `<from>`'s coordinators, work items, coordinator conversations and usage ledger straight to `<to>` (the ledger is kept there as `usage-<from>.json`). A coordinator or work item whose id `<to>` already uses gets a new id, and one whose name `<to>` already uses becomes "<name> 2". One that `<to>` already holds (the same id, created at the same time, for example after a move by hand) is left as `<to>` has it.
 3. labels the moved coordinators' and items' boats with `<to>`'s install id (`flotilla.home`), keeping every other label, so `<to>` lists them and `<from>` no longer does. A boat that launches boats gets `<to>`'s id in its own config too.
 4. moves `<from>`'s copy aside to `~/.config/flotilla/moved/` on that box, so the coordinators run in one place only, and starts flotilla on `<to>`.
+
+With the state goes what the moved coordinators' boats need from `<from>`'s config: its packs (a pack `<to>` lacks is added; one it has takes `<from>`'s accounts and hosts as well), the accounts those packs name with their secret files (only accounts `<to>` lacks; its own stay as they are), the default pack and the person when `<to>` has none. A pack account that `<from>` cannot hand over (one not kept in a secret file there) is left off and the report says so: run `flotilla cloud up` for `<to>` from a machine that has it.
 
 The command refuses when either box is unknown or both are the same box. If anything fails before `<to>` has taken the state in, `<to>` is left as it was and both services go back to how they were. If it is not known whether `<to>` took the state in (the connection broke at that moment), flotilla stays stopped on both boxes and the command says so: run the same move again. Running it again is safe at any point, because `<to>` keeps a record of what it took in (`~/.config/flotilla/moved-in.json`) and adds nothing twice; a second run also relabels boats Boat refused the first time and finishes moving `<from>`'s copy aside. The report lists what moved, and the boats of `<from>` that work for nothing that moved, which stay with `<from>`.
 
@@ -349,7 +358,17 @@ Every boat and coordinator also records who started it: the config's `person`
 (for example your email), or `git config user.email` when that is unset. A boat
 carries it in its `flotilla.by` label, a coordinator in its record. `flotilla ls`
 shows it in a `by` column, and the tree shows it under each coordinator and beside
-each boat row. Boats and coordinators from before this show `unknown`.
+each boat row. Boats and coordinators from before this show `unknown`. A home box
+records the person `flotilla cloud up` carries to it.
+
+### Boats stay on while their work item is in progress
+
+A boat stops when its TTL ends (`--ttl`, `boat.ttlSeconds`, two hours by default).
+While its work item is in progress (a turn running on it), the page (on your
+machine or a home box) keeps it on: when less than 20 minutes are left, its end
+moves to an hour from then, up to `boat.maxLifetimeSeconds` after it started
+(12 hours by default; `0` turns this off). The page's log says each time. A boat
+whose item waits on you, is finished or has not started keeps the end it has.
 
 The config holds no secrets, only where each one is, so a team can pass one
 around. What stays local is the prefix, anything kept in a machine's secret
@@ -726,7 +745,10 @@ today's figure.
   prompting, exec'ing, and deleting only sandboxes it created (never admin,
   billing, or network policy changes), revoked when the boat stops, and zero
   account secrets, apart from a GitHub token limited to its pack's repositories
-  (see `canLaunch` above). Its child boats also get their model keys through
+  (see `canLaunch` above). A cloud home box's own key has those actions plus
+  `network.write`, so it can give each boat it launches its own allow-list; it
+  is never admin, and the boats it lets launch boats get the launch-scoped key
+  above, without `network.write`. Its child boats also get their model keys through
   Boat's AI proxy environments. Flotilla turns the proxy on for the account
   that owns the credential profile it uses, which need not be the account
   your key acts for (a personal key in an organization), and fails saying
@@ -833,8 +855,10 @@ such as `api.linear.app` for a Linear API key (`flotilla account add linear`).
 Set `hosts` on an account in the config to name its hosts yourself.
 To add extra hosts, set `networkAllow`, `boat.networkAllow` (or
 `boat.network.allow`), or `packs.<name>.networkAllow` (or
-`packs.<name>.network.allow`) in the config, or pass `--allow-host <host>` /
-MCP `network_allow` per launch (up to 100 entries total). To give
+`packs.<name>.network.allow`) in the config (`flotilla pack add <name> --allow-host <host>`,
+or the page's **Starter workspaces** dialog, for a pack), or pass `--allow-host <host>` /
+MCP `network_allow` per launch (up to 100 entries total). Every boat launched with a
+pack gets its hosts, from your machine or a home box. To give
 a boat unrestricted outbound internet on purpose, choose **open** in the page's
 **New boat → More options → Network** menu, click **Open network** on a running boat, or pass
 `--network open` / `flotilla network <name> open`. Note that Boat binds

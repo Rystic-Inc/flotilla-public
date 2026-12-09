@@ -533,3 +533,94 @@ test("the delegation run is strict: it may launch, and it records its three chec
     "no boat holds the full Boat key, a model key or the run's own GitHub login",
   ]);
 });
+
+test("the ready run's config names the person, gives the pack Linear and its extra host, and keeps boats on for their item", async () => {
+  const { runConfig } = await import("../e2e/lib/driver.ts");
+  const base = { namePrefix: "flt-e2e-abcdef-", repo: "o/r", workerModel: "haiku-5-5", coordinatorModel: "claude-haiku-5-5", githubEnv: "X", maxBoats: 4, ttlSeconds: 600, canLaunch: false, dailyUsd: 10, network: "allow" as const, aiProxy: false };
+  const c = runConfig({ ...base, person: "flt-e2e-abcdef@example.com", linearEnv: "FLOTILLA_E2E_LINEAR_KEY", packHosts: ["example.com"], maxLifetimeSeconds: 7200 }) as any;
+  assert.equal(c.person, "flt-e2e-abcdef@example.com");
+  assert.deepEqual(c.accounts.linear, { vendor: "linear", env: { LINEAR_API_KEY: { fromEnv: "FLOTILLA_E2E_LINEAR_KEY" } } });
+  assert.deepEqual(c.packs.tree.accounts, ["github", "linear"]);
+  assert.deepEqual(c.packs.tree.networkAllow, ["example.com"]);
+  assert.equal(c.defaultPack, "tree");
+  assert.equal(c.boat.ttlSeconds, 600);
+  assert.equal(c.boat.maxLifetimeSeconds, 7200);
+  assert.deepEqual(c.boat.network, { mode: "allow" });
+  // The other runs are as they were.
+  const plain = runConfig(base) as any;
+  assert.equal(plain.person, undefined);
+  assert.equal(plain.accounts.linear, undefined);
+  assert.deepEqual(plain.packs.tree.accounts, ["github"]);
+  assert.equal(plain.packs.tree.networkAllow, undefined);
+});
+
+test("the ready run's checks: the boat's person, pack and accounts on Boat, alive past its first TTL, and its READY.md against Linear", async () => {
+  const { pastFirstTtl, readyBoatProblems, readyFileProblems } = await import("../e2e/lib/runs.ts");
+  const facts = { person: "flt-e2e-abcdef@example.com", linearIssue: "RYS-1", linearTitle: "Boats start ready", allowedHost: "example.com", blockedHost: "example.org" };
+  const ready = { ...box("r1", "busy"), createdAt: new Date(T0).toISOString(), labels: { "flotilla.by": facts.person, "flotilla.pack": "tree", "flotilla.accounts": "anthropic,github,linear" } };
+  assert.deepEqual(readyBoatProblems(ready, facts), []);
+  assert.deepEqual(readyBoatProblems({ ...ready, labels: { "flotilla.accounts": "anthropic" } }, facts), [
+    `${ready.name} shows no person as who started it, not "${facts.person}"`,
+    `${ready.name} was launched without the github account (it has anthropic)`,
+    `${ready.name} was launched without the linear account (it has anthropic)`,
+    `${ready.name} was launched without a pack`,
+  ]);
+  // A 10 minute TTL: alive and working at 11 min 30 s counts, at 10 min 30 s (within a minute of it), idle or stopped does not.
+  assert.equal(pastFirstTtl(reading(T0 + 690_000, [], [ready]), 600).length, 1);
+  assert.equal(pastFirstTtl(reading(T0 + 630_000, [], [ready]), 600).length, 0);
+  assert.equal(pastFirstTtl(reading(T0 + 690_000, [], [{ ...ready, agent: "idle" }]), 600).length, 0);
+  assert.equal(pastFirstTtl(reading(T0 + 690_000, [], [{ ...ready, state: "archived" }]), 600).length, 0);
+  assert.equal(pastFirstTtl(reading(T0 + 690_000, [], [{ ...ready, role: "coordinator" }]), 600).length, 0);
+
+  assert.deepEqual(readyFileProblems("linear: Boats start ready\nallowed: 200\nblocked: 000\n", facts), []);
+  assert.deepEqual(readyFileProblems("Linear: `boats  start READY`\n allowed : 301\nblocked: 000", facts), [], "case, spacing and backticks aside");
+  assert.deepEqual(readyFileProblems(null, facts), ["the pull request has no READY.md"]);
+  const wrong = readyFileProblems("linear: null\nallowed: 000\nblocked: 200\n", facts);
+  assert.equal(wrong.length, 3);
+  assert.match(wrong[0], /did not read Linear/);
+  assert.match(wrong[1], /did not reach example\.com, its pack's host/);
+  assert.match(wrong[2], /reached example\.org, which no list allows, so its allow-list was not in force/);
+  assert.match(readyFileProblems("linear: Boats start ready\nallowed: 200\n", facts)[0], /blocked: is missing/);
+});
+
+test("the ready run asks for a boat with no accounts, checks it from outside, and merges its pull request", async () => {
+  const { RUNS } = await import("../e2e/lib/runs.ts");
+  const facts = { person: "flt-e2e-abcdef@example.com", ttlSeconds: 600, allowedHost: "example.com", blockedHost: "example.org", linearIssue: "RYS-1", linearTitle: "Boats start ready" };
+  const sb = { ...box("r1", "busy"), createdAt: new Date(T0).toISOString(), labels: { "flotilla.by": facts.person, "flotilla.pack": "tree", "flotilla.accounts": "anthropic,github,linear" } };
+  const states = new Map<number, TruthPr["state"]>();
+  const asked: string[] = [];
+  const done: string[] = [];
+  const ctx = (file: string, label = sb.labels) => ({
+    repo: "o/r",
+    base: "run/x",
+    ready: facts,
+    truth: async () => reading(T0 + 60_000, [], [{ ...sb, labels: label }]),
+    waitFor: async (l: string, pred: (r: TruthReading) => boolean) => {
+      const r = reading(T0 + 700_000, [pr(9, states.get(9) ?? "open", { head: "ready" })], [{ ...sb, labels: label }]);
+      assert.ok(pred(r), l);
+      return r;
+    },
+    ask: async (t: string) => void asked.push(t),
+    merge: async (n: number) => (done.push(`merge ${n}`), states.set(n, "merged"), true),
+    close: async () => true,
+    kill: async () => true,
+    restartServer: async () => {},
+    cli: async () => ({ code: 1, stdout: "", stderr: "not in this run" }),
+    stopFromCli: async () => true,
+    note: () => {},
+    sleep: async () => {},
+    check: () => {},
+    launchAtUnpushedCommit: async () => ({ ok: true, detail: "" }),
+    scanKeys: async () => {},
+    judgeKeys: () => ({ ok: true, detail: "" }),
+    fileAt: async (ref: string, path: string) => (ref === "ready" && path === "READY.md" ? file : null),
+  });
+  await RUNS.ready.script(ctx("linear: Boats start ready\nallowed: 200\nblocked: 000\n"));
+  assert.deepEqual(done, ["merge 9"]);
+  assert.match(asked[0], /Do not name accounts, a pack or a network/);
+  assert.match(asked[0], /issue\(id: \\"RYS-1\\"\)/);
+  assert.match(asked[0], /^Outcome: 1 Ready check shipped/);
+  states.clear();
+  await assert.rejects(RUNS.ready.script(ctx("linear: something else\nallowed: 200\nblocked: 200\n")), /PR #9: linear: .*did not read Linear.*allow-list was not in force/);
+  await assert.rejects(RUNS.ready.script(ctx("", { ...sb.labels, "flotilla.by": "" })), /shows no person/);
+});

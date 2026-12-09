@@ -650,3 +650,32 @@ test("fleet_launch names its item, or makes one named after the boat, and the it
   const [other] = f.work.add([{ title: "theirs", coordinator: "c2" }], "c2");
   await assert.rejects(tool.run(f, { name: "x", agent: "claude", item: other.id }, { coordinator: "c1" }), /another coordinator's work item/);
 });
+
+test("fleet_launch with no accounts, or an empty list, gets the model's account and the default pack's accounts and hosts", async () => {
+  const { fake, fleet: f } = fleet(undefined, { GH: "ghp_x", LIN: "lin_x" });
+  f.config.accounts.github = { vendor: "github", env: { GH_TOKEN: { fromEnv: "GH" } } };
+  f.config.accounts.linear = { vendor: "linear", env: { LINEAR_API_KEY: { fromEnv: "LIN" } } };
+  f.config.packs.work = { repos: ["org/repo"], accounts: ["github", "linear"], networkAllow: ["cdn.sheetjs.com"] };
+  f.config.defaultPack = "work";
+  const tool = fleetTools.find((t) => t.name === "fleet_launch")!;
+  for (const [name, accounts] of [["none", undefined], ["empty", []]] as const) {
+    const r = (await tool.run(f, { name, agent: "claude", ...(accounts ? { accounts } : {}) }, { coordinator: "c1" })) as any;
+    assert.deepEqual([...r.accounts].sort(), ["anthropic", "github", "linear"], name);
+    const create = fake.calls.find((c) => c.method === "POST" && c.path === "/sandboxes" && c.body.name === `me-${name}`)!.body;
+    assert.equal(create.env.GH_TOKEN, "ghp_x", name);
+    assert.equal(create.env.LINEAR_API_KEY, "lin_x", name);
+    for (const h of ["cdn.sheetjs.com", "api.linear.app"]) assert.ok(create.network.allow.includes(h), `${name}: ${h}`);
+  }
+});
+
+test("a boat a home box lets launch gets no networkWrite: its launch-scoped key cannot set a network, so its boats use their environment's", () => {
+  const { fleet: f } = fleet();
+  const home = cloudHomeConfig(f.config, { proxiedEnvs: { anthropic: { environment: "flotilla-anthropic" } }, networkWrite: true });
+  assert.equal(home.boat.networkWrite, true);
+  assert.equal(home.boat.scopedKey, true);
+  const kit = boatConfig(home, ["anthropic"], { anthropic: { environment: "flotilla-anthropic" } }, [], true);
+  assert.equal(kit.boat.networkWrite, undefined);
+  assert.equal(kit.boat.scopedKey, true);
+  // A home box whose key cannot set networks says nothing it cannot do.
+  assert.equal(cloudHomeConfig(f.config, { proxiedEnvs: {} }).boat.networkWrite, undefined);
+});

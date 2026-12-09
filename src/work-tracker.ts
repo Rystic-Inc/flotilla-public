@@ -11,6 +11,37 @@ import type { PullRequest, WorkItem, WorkState, WorkStore } from "./work.ts";
 /** How often the page moves items, by default. */
 export const WORK_SYNC_SECONDS = 15;
 
+/** A boat whose work item is in progress gets more time once it has less than this left. */
+export const KEEP_ALIVE_WHEN_LEFT_MS = 20 * 60_000;
+/** Each time it gets more, its end moves to this long from now (never past its ceiling). */
+export const KEEP_ALIVE_BY_MS = 60 * 60_000;
+/** The default `boat.maxLifetimeSeconds`: a boat is kept on for its item for at most this long after it started. */
+export const DEFAULT_MAX_LIFETIME_SECONDS = 12 * 3600;
+/** Boat states a boat answers in, and so can be given more time in. */
+const KEEP_ALIVE_STATES = new Set(["ready", "idle", "running"]);
+
+/**
+ * How much more time a boat gets for its work item, if any: only while the item is in progress (`now`), the
+ * boat is live and its end is less than `KEEP_ALIVE_WHEN_LEFT_MS` away. Its end moves to `KEEP_ALIVE_BY_MS` from
+ * now, but never past `ceilingMs` after it started. `ttlSeconds` is what is asked of Boat: time left from now.
+ */
+export function keepAlivePlan(
+  boat: Pick<BoatInfo, "state" | "createdAt" | "expiresAt">,
+  itemState: WorkState | undefined,
+  now: number,
+  ceilingMs: number,
+): { ttlSeconds: number; until: number } | undefined {
+  if (itemState !== "now" || !KEEP_ALIVE_STATES.has(boat.state) || !(ceilingMs > 0)) return undefined;
+  const ends = boat.expiresAt ? Date.parse(boat.expiresAt) : NaN;
+  const started = boat.createdAt ? Date.parse(boat.createdAt) : NaN;
+  // A boat with no end (no auto-stop) needs nothing; one that does not say when it started has no ceiling to keep to.
+  if (!Number.isFinite(ends) || !Number.isFinite(started) || ends - now > KEEP_ALIVE_WHEN_LEFT_MS) return undefined;
+  const until = Math.min(now + KEEP_ALIVE_BY_MS, started + ceilingMs);
+  // At its ceiling (or as good as): it ends when it ends.
+  if (until - Math.max(ends, now) < 60_000) return undefined;
+  return { ttlSeconds: Math.ceil((until - now) / 1000), until };
+}
+
 /** What a pull request is, from GitHub. */
 export interface GitHubReader {
   pull(repo: string, number: number): Promise<PullRequest | undefined>;
@@ -486,6 +517,42 @@ export class WorkTracker {
     }
     // Items are looked at side by side, so a slow boat or a slow GitHub holds back only its own.
     await Promise.all(items.map((item) => this.passItem(item, now, onItems, listed, launching, glances, claims).catch((e) => this.warn(`item ${item.id}`, e))));
+    await this.keepAlive(onItems, now);
+  }
+
+  /** Boats given more time, by id, and the end they were given: a boat Boat did not move is said once. */
+  private extended = new Map<string, number>();
+
+  /**
+   * Gives more time to each live boat whose work item is still in progress and whose end is near, up to
+   * `boat.maxLifetimeSeconds` after it started (see `keepAlivePlan`), so a boat is not stopped in the middle of
+   * its work. A boat whose item waits on the person, is finished or not started keeps the end it has.
+   */
+  private async keepAlive(boats: BoatInfo[], now: number): Promise<void> {
+    if (this.disposed) return;
+    const ceilingSeconds = this.fleet.config.boat?.maxLifetimeSeconds ?? DEFAULT_MAX_LIFETIME_SECONDS;
+    if (!(ceilingSeconds > 0)) return;
+    await Promise.all(
+      boats.map(async (b) => {
+        const plan = keepAlivePlan(b, this.store.get(b.item!)?.state, now, ceilingSeconds * 1000);
+        if (!plan) return;
+        // Asked already, and Boat still reports an end well before the one asked for: say so once rather than ask every pass.
+        const asked = this.extended.get(b.id);
+        if (asked !== undefined && asked > now && Date.parse(b.expiresAt!) < asked - 60_000) {
+          this.warn(`keeping ${b.name} on`, new Error(`Boat still says it ends at ${b.expiresAt} after being asked to keep it until ${new Date(asked).toISOString()}`));
+          return;
+        }
+        try {
+          await this.fleet.boat.extend(b.id, plan.ttlSeconds);
+          this.extended.set(b.id, plan.until);
+          this.log(
+            `work items: ${b.name} is kept on until ${new Date(plan.until).toISOString()}: item ${b.item} is in progress (boats are kept on for at most ${Math.round(ceilingSeconds / 360) / 10} h after they start; boat.maxLifetimeSeconds)`,
+          );
+        } catch (e) {
+          this.warn(`keeping ${b.name} on`, e);
+        }
+      }),
+    );
   }
 
   private async passItem(item: WorkItem, now: number, onItems: BoatInfo[], listed: Set<string>, launching: Set<string>, glances: Map<string, Glance>, claims: Claims): Promise<void> {

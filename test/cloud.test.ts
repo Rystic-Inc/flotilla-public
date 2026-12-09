@@ -602,7 +602,12 @@ test("cloudUp creates, reuses, resumes across cloudDown (snapshot), and cleans u
     assert.ok(createdReq.environment.startsWith("flotilla-cloud-home-"));
     assert.equal(JSON.stringify(createdReq.files).includes("sk-ant-real-key"), false, "raw Anthropic key must never enter home boat");
     assert.equal(JSON.stringify(createdReq.files).includes("boat_admin_key"), false, "admin Boat key must never enter home boat");
-    assert.deepEqual(scopedKeys.get(up1.sandboxId ? config.cloud!.keyId! : "")?.actions, [...LAUNCH_KEY_ACTIONS]);
+    // The home boat's key launches boats and sets each one's network (network.write), so its boats get their own allow-list.
+    assert.deepEqual(scopedKeys.get(up1.sandboxId ? config.cloud!.keyId! : "")?.actions, [...LAUNCH_KEY_ACTIONS, "network.write"]);
+    assert.deepEqual(config.cloud?.keyActions, [...LAUNCH_KEY_ACTIONS, "network.write"]);
+    const homeCfg = JSON.parse(createdReq.files.find((f: any) => f.path === ".config/flotilla/config.json").content);
+    assert.equal(homeCfg.boat.scopedKey, true);
+    assert.equal(homeCfg.boat.networkWrite, true);
     assert.match(cloudSystemdUnit(), /Restart=always/);
 
     // Stored locally in SecretStore, never raw token in config.cloud.
