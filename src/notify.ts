@@ -55,13 +55,17 @@ export class Notifier {
     this.now = now;
   }
 
-  async send(text: string): Promise<SendResult> {
+  /**
+   * Sends one message. `repeat` is for a reminder the person is owed again (a ruling that still waits): it is
+   * sent even when the same text went out within the hour, though the burst cap still holds.
+   */
+  async send(text: string, opts: { repeat?: boolean } = {}): Promise<SendResult> {
     const body = text.trim();
     if (!body) return { sent: false, why: "empty message" };
     const t = this.now();
     this.sent = this.sent.filter((s) => t - s.at < NOTIFY_WINDOW_MS);
     const key = body.toLowerCase().replace(/\s+/g, " ");
-    if (this.sent.some((s) => s.key === key)) return { sent: false, why: "the same message was sent within the hour" };
+    if (!opts.repeat && this.sent.some((s) => s.key === key)) return { sent: false, why: "the same message was sent within the hour" };
     if (this.sent.length >= NOTIFY_LIMIT) return { sent: false, why: `${NOTIFY_LIMIT} messages were sent in the last hour; tell the person in your reply instead` };
     await this.deliver(`:rotating_light: *Flotilla needs you*\n${body}${this.footer ? `\n${this.footer}` : ""}`);
     this.sent.push({ at: t, key });

@@ -17,6 +17,8 @@ import {
   type CoordinatorEvent,
 } from "../src/coordinator.ts";
 import { FLOTILLA_BUNDLE_FILE, Fleet, STUCK_NOTE, flotillaMcpConfigScript } from "../src/fleet.ts";
+import { Notifier } from "../src/notify.ts";
+import { OpenStore, openIdOf } from "../src/open.ts";
 import { fleetToolsFor } from "../src/tools.ts";
 import { serveUi } from "../src/ui/server.ts";
 
@@ -153,7 +155,7 @@ function fakeCloudBoat(opts: FakeBoatOptions = {}) {
   return { boxes, createdRequests, commands, prompts, steers, interrupts, deleted, fetchImpl };
 }
 
-async function openUi(fake: ReturnType<typeof fakeCloudBoat>, opts: { aiProxy?: boolean; coordinators?: string } = {}) {
+async function openUi(fake: ReturnType<typeof fakeCloudBoat>, opts: { aiProxy?: boolean; coordinators?: string; open?: OpenStore; notifier?: Notifier } = {}) {
   const config = defaultConfig("me-");
   config.boat.aiProxy = opts.aiProxy ?? false;
   config.coordinator = { apiKey: { fromCommand: "echo k" } };
@@ -161,7 +163,8 @@ async function openUi(fake: ReturnType<typeof fakeCloudBoat>, opts: { aiProxy?: 
   fleet.boatKey = "boat_full_secret";
   fleet.pollMs = 1;
   const dir = opts.coordinators ?? join(mkdtempSync(join(tmpdir(), "flotilla-cc-")), "coordinators");
-  const ui = await serveUi(fleet, { port: 0, saveConfig: () => {}, coordinators: dir });
+  if (opts.open) fleet.openItems = opts.open;
+  const ui = await serveUi(fleet, { port: 0, saveConfig: () => {}, coordinators: dir, ...(opts.open ? { open: opts.open } : {}), ...(opts.notifier ? { notifier: opts.notifier } : {}) });
   const post = async (path: string, body: unknown = {}) => {
     const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) });
     return { status: res.status, body: (await res.json()) as any };
@@ -675,6 +678,56 @@ test("a cloud coordinator's goal_set, read from its turn's stream, is its goal o
     const saved = JSON.parse(readFileSync(join(p.dir, `${cc.id}.json`), "utf8"));
     assert.equal(saved.info.goal.text, "Checkout shipped");
     assert.equal(saved.info.goal.met, true);
+  } finally {
+    await p.ui.close();
+  }
+});
+
+test("a cloud coordinator's open_add and open_resolve, read from its turn, are recorded in the home box's open queue under the same ids", async () => {
+  const response = (id: string, cid: string, tools: unknown[]) =>
+    JSON.stringify({ type: "event", cursor: id, event: { id, type: "response", timestamp: Date.now(), conversationId: cid, data: { content: "", model: "opus-5-5", tools } } });
+  const ruling = { kind: "ruling", title: "Drop the v1 API?", recommendation: "Drop it after the 1 March deprecation date" };
+  const follow = { kind: "followup", title: "The v1 docs are stale", recommendation: "Have a boat delete the v1 docs pages" };
+  const fake = fakeCloudBoat({
+    streamLines: (text, pid, cid) => [
+      text.startsWith("wrap up")
+        ? response("r2", cid, [
+            { use: { name: "flotilla.open_resolve", input: { id: openIdOf(currentId, "followup", follow.title), status: "done", resolution: "docs deleted" } } },
+            { use: { name: "mcp__flotilla__open_resolve", input: { id: openIdOf(currentId, "ruling", ruling.title), status: "done", resolution: "I decided" } } },
+          ])
+        : response("r1", cid, [
+            { use: { name: "mcp__flotilla__open_add", input: ruling } },
+            { use: { name: "mcp__flotilla__open_add", input: follow } },
+          ]),
+      JSON.stringify({ type: "done", promptRun: { status: "finished", promptId: pid, conversationId: cid } }),
+    ],
+  });
+  let currentId = "";
+  const open = new OpenStore(join(mkdtempSync(join(tmpdir(), "flotilla-cc-open-")), "open.json"));
+  const sent: string[] = [];
+  const p = await openUi(fake, { open, notifier: new Notifier(async (t) => void sent.push(t)) });
+  try {
+    const cc = (await p.post("/api/coordinators", { mode: "cloud", sync: true })).body.created;
+    currentId = cc.id;
+    await p.post(`/api/coordinators/${cc.id}/ask`, { text: "plan the v1 removal" });
+    for (let i = 0; i < 100 && open.list().length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+    const items = open.list();
+    assert.deepEqual(items.map((i) => [i.id, i.kind, i.coordinator]), [
+      [openIdOf(cc.id, "ruling", ruling.title), "ruling", cc.id],
+      [openIdOf(cc.id, "followup", follow.title), "followup", cc.id],
+    ]);
+    assert.equal(sent.length, 1, "the ruling messages the person from the home box");
+    assert.match(sent[0], /Ruling needed \(o[0-9a-f]{6}\): Drop the v1 API\?/);
+    const coord = async () => (await p.get("/api/coordinators")).body.coordinators.find((c: any) => c.id === cc.id);
+    for (let i = 0; i < 50 && (await coord()).busy; i++) await new Promise((r) => setTimeout(r, 20));
+    // Its open_resolve calls close the items here too (under another harness's tool name as well).
+    await p.post(`/api/coordinators/${cc.id}/ask`, { text: "wrap up" });
+    for (let i = 0; i < 100 && open.get(items[1].id)!.status === "open"; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(open.get(items[1].id)!.status, "done");
+    assert.equal(open.get(items[1].id)!.resolution, "docs deleted");
+    // The person's own message started that turn, so the ruling is settled in it too.
+    for (let i = 0; i < 100 && open.get(items[0].id)!.status === "open"; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(open.get(items[0].id)!.status, "done");
   } finally {
     await p.ui.close();
   }

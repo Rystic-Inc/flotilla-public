@@ -15,6 +15,7 @@ import { normalizeRepo } from "./packs.ts";
 import { githubTokenReach, reachWithin, type GitHubReach } from "./github-reach.ts";
 import { launchedSandboxIds, openAuditLog, quietly } from "./audit.ts";
 import { WorkStore, isItemId } from "./work.ts";
+import { OpenStore } from "./open.ts";
 import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
 import {
   FLOTILLA_SIMS_LABEL,
@@ -978,6 +979,7 @@ export class Fleet {
   readonly catalog: () => Promise<Catalog>;
   hooks: FleetHooks = {};
   private workStore: WorkStore | undefined;
+  private openStore: OpenStore | undefined;
   /** Boats taken as this install's in this process though their home label could not be written; tried again next start. */
   private ownIds = new Set<string>();
   /** A backfill of home labels under way: the fleet is listed once it ends, so no boat of this install is missed. */
@@ -1011,6 +1013,14 @@ export class Fleet {
   }
   set work(store: WorkStore) {
     this.workStore = store;
+  }
+
+  /** The open queue on this machine (`~/.config/flotilla/open.json`, or `FLOTILLA_OPEN`): rulings and follow-ups for the person. */
+  get openItems(): OpenStore {
+    return (this.openStore ??= new OpenStore());
+  }
+  set openItems(store: OpenStore) {
+    this.openStore = store;
   }
 
   constructor(config: Config, boat: BoatClient, env: Record<string, string>, catalog: () => Promise<Catalog> = () => loadCatalog()) {
