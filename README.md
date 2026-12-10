@@ -418,6 +418,14 @@ with an interrupt and sends the messages again as a new turn. The boat's
 coordinator is told when that happens. Any prompt to a conversation stuck this
 way also resets it first and tells the agent that its last turn was cut off.
 
+So that two agents cannot loop, the bridge hands one boat at most 20 relay
+messages in ten minutes. Past that, messages for it wait, in order, and go out
+as older ones age out of the ten minutes. The sender is told its message waits,
+and the boat's coordinator is told that two agents may be looping. At most 20
+messages wait for one boat. Past that, a message is refused, and both the
+sender and the coordinator are told; the coordinator can still read it with
+`relay_messages`. Stopping the bridge hands over whatever is still waiting.
+
 A cloud coordinator's turns run on the same agent server, so the page treats it
 the same way. It puts its own messages (relay messages and news of the boats)
 into the coordinator's running turn at most once every ten seconds; a message

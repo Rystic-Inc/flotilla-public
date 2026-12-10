@@ -28,9 +28,12 @@ export interface Relay {
   recordSent?(to: string, text: string): void;
 }
 
-/** At most this many bridged boat-to-boat messages delivered to one recipient in BRIDGE_WINDOW_MS. */
+/** At most this many bridged boat-to-boat messages delivered to one recipient in BRIDGE_WINDOW_MS; more wait their turn. */
 export const BRIDGE_LIMIT = 20;
 export const BRIDGE_WINDOW_MS = 10 * 60_000;
+/** At most this many messages wait for one recipient past BRIDGE_LIMIT; more are refused, and the sender and coordinator told. */
+export const BRIDGE_HOLD_LIMIT = 20;
+const WINDOW_MINUTES = Math.round(BRIDGE_WINDOW_MS / 60_000);
 const RELAY_LOG_CLIP = 2000;
 /** How many times the bridge sends again what Boat's agent server dropped, before it gives up and says so. */
 export const RESEND_LIMIT = 2;
@@ -71,6 +74,17 @@ export interface Sent {
 /** One recipient's queue: what waits, what is out, and the watch on its turn. */
 interface Lane {
   waiting: RelayMessage[];
+  /** Flotilla's own notes for this boat, which go out with its next delivery. */
+  notes: string[];
+  /** Past the rate limit: what waits for the window to free up, oldest first, at most BRIDGE_HOLD_LIMIT. */
+  held: RelayMessage[];
+  /** True from when a message is first held until the held queue drains. */
+  holding: boolean;
+  /** Senders told, while holding, that a message of theirs waits. */
+  heldFrom: Set<string>;
+  /** How many messages each sender had refused while holding; the first is reported, the rest counted. */
+  refused: Map<string, number>;
+  release?: NodeJS.Timeout;
   sent: Sent[];
   lastAt: number;
   timer?: NodeJS.Timeout;
@@ -102,6 +116,11 @@ export function undelivered(sent: Sent[], events: AgentEvent[], stuck: boolean):
   });
 }
 
+const minutes = (ms: number) => {
+  const n = Math.max(1, Math.ceil(ms / 60_000));
+  return `${n} minute${n === 1 ? "" : "s"}`;
+};
+
 /** The text that puts what Boat's agent server dropped back in front of the agent. */
 function resendNote(stuck: boolean, lost: number): string {
   if (stuck) {
@@ -121,7 +140,7 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
   let stopped = true;
   const lane = (to: string): Lane => {
     let l = lanes.get(to);
-    if (!l) lanes.set(to, (l = { waiting: [], sent: [], lastAt: -Infinity, watchUntil: 0, work: Promise.resolve() }));
+    if (!l) lanes.set(to, (l = { waiting: [], notes: [], held: [], holding: false, heldFrom: new Set(), refused: new Map(), sent: [], lastAt: -Infinity, watchUntil: 0, work: Promise.resolve() }));
     return l;
   };
   // One thing at a time per boat, so its messages keep their order and a check never races a delivery.
@@ -149,13 +168,13 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
     return { running: false, lost, stuck: state.stuck, checked: true };
   };
 
-  /** Sends the batch, with what the last turn dropped put back in front of it; the last turn's record is cleared once this is out. */
-  const send = async (to: string, batch: RelayMessage[], ended: Settled) => {
+  /** Sends the batch and Flotilla's notes, with what the last turn dropped put back in front of them; the last turn's record is cleared once this is out. */
+  const send = async (to: string, batch: RelayMessage[], ended: Settled, notes: string[] = []) => {
     const l = lane(to);
     const carried = ended.lost.flatMap((s) => s.items).map((i) => ({ ...i, tries: i.tries + 1 }));
     const resend = carried.filter((i) => i.tries <= RESEND_LIMIT);
     const given = carried.length - resend.length;
-    const fresh = batch.length ? [{ text: batch.length === 1 ? relayDelivery(batch[0]) : relayBatchDelivery(batch), tries: 0 }] : [];
+    const fresh = [...notes, ...(batch.length ? [batch.length === 1 ? relayDelivery(batch[0]) : relayBatchDelivery(batch)] : [])].map((text) => ({ text, tries: 0 }));
     const items = [...resend, ...fresh];
     const parts = [...(resend.length || ended.stuck ? [resendNote(ended.stuck, resend.length)] : []), ...items.map((i) => i.text)];
     if (parts.length) {
@@ -166,6 +185,7 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
       if (ended.checked) l.sent = [];
       l.sent.push({ text, items, ...(r.how === "prompted" ? { promptId: r.promptId } : {}) });
       if (batch.length) log(`${prefix}: ${froms(batch)} -> ${to} (${r.how}${batch.length > 1 ? `, ${batch.length} messages in one` : ""})`);
+      else if (notes.length) log(`${prefix}: flotilla note -> ${to} (${r.how})`);
       if (resend.length || ended.stuck) {
         notice(
           to,
@@ -190,12 +210,13 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
         return;
       }
       const batch = l.waiting.splice(0);
-      if (!batch.length) return;
+      const notes = l.notes.splice(0);
+      if (!batch.length && !notes.length) return;
       const ended = await settle(to).catch((e): Settled => {
         log(`${prefix}: -> ${to}: could not check its turn: ${(e as Error).message}`);
         return { running: true, lost: [], stuck: false, checked: false };
       });
-      await send(to, batch, ended).catch((e) => log(`${prefix}: ${froms(batch)} -> ${to} not delivered: ${(e as Error).message}`));
+      await send(to, batch, ended, notes).catch((e) => log(`${prefix}: ${batch.length ? froms(batch) : "flotilla note"} -> ${to} not delivered: ${(e as Error).message}`));
     });
 
   /** Looks at the boat's turn until it ends, then puts back what it never took. */
@@ -230,6 +251,99 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
     (l.watch = setTimeout(tick, timing.checkMs)).unref?.();
   };
 
+  /** Has what waits for the boat go out once the spacing since its last delivery has passed. */
+  const schedule = (to: string) => {
+    const l = lane(to);
+    if (l.timer || stopped) return;
+    (l.timer = setTimeout(() => ((l.timer = undefined), flush(to)), Math.max(0, l.lastAt + timing.spacingMs - now()))).unref?.();
+  };
+
+  /** When each message handed on to `to` in the last BRIDGE_WINDOW_MS was, oldest first. */
+  const recentTo = (to: string, t: number): number[] => {
+    const recent = (delivered.get(to) ?? []).filter((at) => t - at < BRIDGE_WINDOW_MS);
+    delivered.set(to, recent);
+    return recent;
+  };
+  /** How long until the window has room for one more message to `to`. */
+  const roomIn = (to: string, t: number) => (delivered.get(to)?.[0] ?? t) + BRIDGE_WINDOW_MS - t;
+
+  /** A note from Flotilla for a sender, which goes with its next delivery; the coordinator hears through notices instead. */
+  const tellSender = (from: string, text: string) => {
+    if (from === COORDINATOR) return;
+    lane(from).notes.push(text);
+    schedule(from);
+  };
+
+  /** Hands on, oldest first, what waits past the rate limit and the window has room for; looks again when its oldest entry expires. */
+  const release = (to: string) => {
+    const l = lane(to);
+    clearTimeout(l.release);
+    l.release = undefined;
+    const t = now();
+    const recent = recentTo(to, t);
+    while (l.held.length && recent.length < BRIDGE_LIMIT) {
+      recent.push(t);
+      l.waiting.push(l.held.shift()!);
+    }
+    if (l.waiting.length) schedule(to);
+    if (l.held.length) {
+      if (!stopped) (l.release = setTimeout(() => release(to), Math.max(1, roomIn(to, t)))).unref?.();
+    } else if (l.holding) {
+      endHold(to);
+    }
+  };
+
+  /** The held queue drained: what was refused beyond the first from each sender, which the coordinator has not heard of, is counted for it. */
+  const endHold = (to: string) => {
+    const l = lane(to);
+    if ([...l.refused.values()].some((n) => n > 1)) {
+      const total = [...l.refused.values()].reduce((a, n) => a + n, 0);
+      const by = [...l.refused].map(([from, n]) => `${n} from ${from}`).join(", ");
+      notice(to, `its relay queue has room again; while it was full, ${total} relay messages to it were refused, not delivered (${by}); read them with relay_messages and pass on what matters`);
+    }
+    l.holding = false;
+    l.heldFrom.clear();
+    l.refused.clear();
+  };
+
+  /** `m` waits past the rate limit: the coordinator hears once per hold, and each sender once, that messages to `to` wait. */
+  const hold = (to: string, m: RelayMessage) => {
+    const l = lane(to);
+    const next = minutes(roomIn(to, now()));
+    log(`${prefix}: ${m.from} -> ${to} held (rate limit: ${BRIDGE_LIMIT} messages in ${WINDOW_MINUTES}m; ${l.held.length} waiting)`);
+    if (!l.holding) {
+      l.holding = true;
+      notice(
+        to,
+        `${BRIDGE_LIMIT} relay messages reached it in ${WINDOW_MINUTES} minutes, the most Flotilla hands one agent (two agents may be looping); more for it wait and go out in order as that frees up, the next in about ${next}. Past ${BRIDGE_HOLD_LIMIT} waiting, messages to it are refused and their senders told`,
+      );
+    }
+    if (l.heldFrom.has(m.from)) return;
+    l.heldFrom.add(m.from);
+    tellSender(
+      m.from,
+      `[flotilla] Your relay message to ${to} has not reached it yet. ${to} has had ${BRIDGE_LIMIT} relay messages in the last ${WINDOW_MINUTES} minutes, the most Flotilla hands one agent, so messages to it wait and go out in order as that frees up, the next in about ${next}. Do not send it again. Up to ${BRIDGE_HOLD_LIMIT} can wait; past that, messages to ${to} are refused.`,
+    );
+  };
+
+  /** The held queue for `to` is full, so `m` is refused: the sender and the coordinator hear of the first from each sender, and the rest are counted. */
+  const refuse = (to: string, m: RelayMessage) => {
+    const l = lane(to);
+    const n = (l.refused.get(m.from) ?? 0) + 1;
+    l.refused.set(m.from, n);
+    log(`${prefix}: ${m.from} -> ${to} refused (rate limit: ${BRIDGE_LIMIT} messages in ${WINDOW_MINUTES}m and ${BRIDGE_HOLD_LIMIT} waiting)`);
+    if (n > 1) return;
+    const next = minutes(roomIn(to, now()));
+    tellSender(
+      m.from,
+      `[flotilla] Your relay message to ${to} was not delivered. ${to} has had ${BRIDGE_LIMIT} relay messages in the last ${WINDOW_MINUTES} minutes and ${BRIDGE_HOLD_LIMIT} more wait for it, so Flotilla refused yours, and refuses any more until one of those goes out, in about ${next}. Send again then only what still matters; if it cannot wait, tell ${COORDINATOR}.`,
+    );
+    notice(
+      to,
+      `a relay message from ${m.from} to it was refused, not delivered: ${BRIDGE_HOLD_LIMIT} already wait past the rate limit (${BRIDGE_LIMIT} in ${WINDOW_MINUTES} minutes)${m.from === COORDINATOR ? "" : `; ${m.from} was told`}. Read it with relay_messages and pass on what matters`,
+    );
+  };
+
   const deliver = (m: RelayMessage) => {
     for (const raw of m.to.split(",")) {
       const to = raw.trim();
@@ -238,38 +352,44 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
         inbox.push(m);
         log(`${prefix}: ${m.from} -> coordinator`);
       } else if (!to.startsWith("#")) {
-        const t = now();
-        const recent = (delivered.get(to) ?? []).filter((at) => t - at < BRIDGE_WINDOW_MS);
-        if (recent.length >= BRIDGE_LIMIT) {
-          delivered.set(to, recent);
-          log(`${prefix}: ${m.from} -> ${to} dropped (rate limit: ${BRIDGE_LIMIT} messages in ${Math.round(BRIDGE_WINDOW_MS / 60_000)}m)`);
-          continue;
-        }
-        recent.push(t);
-        delivered.set(to, recent);
+        // Loop protection: at most BRIDGE_LIMIT a window go on to one boat; the rest wait, in order, in a bounded queue.
         // A burst becomes one delivery: what arrives before the boat may be told again waits and goes with it.
         const l = lane(to);
-        l.waiting.push(m);
-        if (l.timer || stopped) continue;
-        (l.timer = setTimeout(() => ((l.timer = undefined), flush(to)), Math.max(0, l.lastAt + timing.spacingMs - t))).unref?.();
+        release(to);
+        if (l.held.length >= BRIDGE_HOLD_LIMIT) {
+          refuse(to, m);
+          continue;
+        }
+        l.held.push(m);
+        release(to);
+        if (l.held.length) hold(to, m);
       }
     }
   };
-  /** Stops pacing and watching; what is still waiting is handed over now rather than lost. */
+  /** Stops pacing and watching; what is still waiting, the rate limit's queue too, is handed over now rather than lost. */
   const stop = () => {
     stopped = true;
     for (const [to, l] of lanes) {
       clearTimeout(l.timer);
       clearTimeout(l.watch);
-      l.timer = l.watch = undefined;
-      if (l.waiting.length) flush(to);
+      clearTimeout(l.release);
+      l.timer = l.watch = l.release = undefined;
+      if (l.held.length) {
+        log(`${prefix}: -> ${to}: the bridge is stopping, so the ${l.held.length} held by the rate limit go now`);
+        const t = now();
+        recentTo(to, t).push(...l.held.map(() => t));
+        l.waiting.push(...l.held.splice(0));
+        endHold(to);
+      }
+      if (l.waiting.length || l.notes.length) flush(to);
     }
   };
   const start = (logTo: (line: string) => void) => {
     log = logTo;
     stopped = false;
     for (const [to, l] of lanes) {
-      if (l.waiting.length) flush(to);
+      if (l.held.length) release(to);
+      if (l.waiting.length || l.notes.length) flush(to);
       if (l.sent.length) watch(to);
     }
   };
