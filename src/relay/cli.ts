@@ -1,8 +1,8 @@
 import type { Fleet } from "../fleet.ts";
 import { attachRelay } from "./bridge.ts";
-import { HOSTED_URL, Relaycast, clearRelayState, coordinatorDelivery, loadRelayState, saveRelayState, type RelayState } from "./relaycast.ts";
+import { HOSTED_URL, Relaycast, clearRelayState, coordinatorDelivery, loadRelayState, saveRelayState, type RelayMembership, type RelayState } from "./relaycast.ts";
 
-export async function relayCommand(fleet: Fleet, args: string[], state: RelayState | null = loadRelayState() ?? null): Promise<void> {
+export async function relayCommand(fleet: Fleet, args: string[], state: RelayState | RelayMembership | null = loadRelayState() ?? null): Promise<void> {
   const [verb, ...rest] = args;
   const out = (s: string) => void process.stdout.write(s + "\n");
   if (verb === "up") {
@@ -22,6 +22,7 @@ export async function relayCommand(fleet: Fleet, args: string[], state: RelaySta
     case "status":
       return out(JSON.stringify(await relay.hub.status(), null, 2));
     case "bridge":
+      if (relay.mode === "relay" && !relay.cast) throw new Error("this flotilla holds no relay workspace key, so it cannot bridge; the bridge runs where `flotilla relay up` was run");
       relay.startBridge((line) => process.stderr.write(line + "\n"));
       out(`${relay.mode === "mailbox" ? "mailbox " : ""}bridge running; Ctrl+C to stop`);
       await new Promise(() => {});

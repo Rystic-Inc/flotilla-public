@@ -263,13 +263,14 @@ test("a failure that would only happen again (no such boat) is not tried again",
   assert.deepEqual(disk.last.pending, []);
 });
 
-test("a boat that launches boats gets the relay without the coordinator's token or any pending message", async () => {
+test("a boat that launches boats gets the relay without its workspace key, the coordinator's token or any pending message", async () => {
   const message = { id: "m9", from: "alpha", to: "lead", text: "private", at: 0 };
   const state: RelayState = { ...STATE, since: 9, pending: [{ to: "lead", message }], delivered: ["lead m8"] };
   const fleet = { hooks: {} } as unknown as Fleet;
   attachRelay(fleet, state, fakeRelay().fetchImpl, () => {}, 1, Date.now, TIMING, memoryAgentIds());
   const a = await fleet.hooks.onLaunch!("beta");
-  assert.deepEqual(JSON.parse(a.fleetFiles![0].content), { url: STATE.url, workspaceId: "w", workspaceKey: "wk", coordinatorToken: "", since: 0 });
+  // Where the relay is, and nothing more (issue #10): the bridge here registers the boats it launches.
+  assert.deepEqual(JSON.parse(a.fleetFiles![0].content), { url: STATE.url, workspaceId: "w" });
 });
 
 test("the relay state is saved whole, readable only by its owner, with nothing left beside it", () => {
