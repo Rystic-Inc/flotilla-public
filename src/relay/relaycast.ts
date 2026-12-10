@@ -1,7 +1,7 @@
 // Agent Relay's messaging service (Relaycast) over its REST API: one workspace
 // per fleet, one agent identity per boat, and the workspace event log as the
 // source of every message. The hosted service has no WebSocket, so this polls.
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expandHome } from "../env.ts";
 import { withFileLock } from "../file-lock.ts";
@@ -87,22 +87,44 @@ export function fileAgentIds(workspaceId: string, path = AGENT_IDS_PATH): AgentI
   };
 }
 
+/** A relay message the bridge has read from the log and not yet got to the boat it is for. */
+export interface PendingDelivery {
+  /** The boat it is for. */
+  to: string;
+  message: RelayMessage;
+  /** The text of a send of it that failed or was cut short. Boat may have taken it anyway, so the boat's events are read for it before it is sent again. */
+  tried?: string;
+}
+
 export interface RelayState {
   url: string;
   workspaceId: string;
   workspaceKey: string;
   coordinatorToken: string;
-  /** The last event the bridge delivered, so a restart delivers nothing twice. */
+  /** The last event the bridge read: every message up to it was delivered or is in `pending`, saved in the same write. */
   since: number;
+  /** Messages read up to `since` and not yet delivered, so a failed send or a restart does not lose them. */
+  pending?: PendingDelivery[];
+  /** `<recipient> <message id>` of the latest messages delivered (or given up on), so none is delivered twice. */
+  delivered?: string[];
 }
 
 export function loadRelayState(path = STATE_PATH): RelayState | undefined {
   return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as RelayState) : undefined;
 }
 
+/** Writes the state whole and then renames it into place, so a crash mid-write leaves the last state, never a cursor without its pending deliveries. */
 export function saveRelayState(state: RelayState, path = STATE_PATH): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileSync(path, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+  const tmp = `${path}.${process.pid}.tmp`;
+  const fd = openSync(tmp, "w", 0o600);
+  try {
+    writeSync(fd, JSON.stringify(state, null, 2) + "\n");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, path);
 }
 
 export function clearRelayState(path = STATE_PATH): void {
