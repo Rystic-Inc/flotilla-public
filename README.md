@@ -646,10 +646,15 @@ on it, its git branch and pull request, notes, and a history of its states:
 - **left**: planned, no boat has started it
 - **now**: a boat on it is running a turn (a boat still being set up leaves
   the item as it was)
+- **waiting**: it stopped and nothing asks for you: its boats ended with no
+  pull request, or its open pull request has a failing check. Its coordinator
+  moves it on. An item can name the items it waits for (`after` in `work_add`
+  and `work_update`), and then says so. On an item no coordinator has, the
+  same is **you**
 - **you**: it waits on you: a boat needs you (or the coordinator's
-  `notify_person` named it), its pull request is open for review, its pull
-  requests were all closed without merging (redo it, or set it done to drop
-  it), or its boats ended with no pull request
+  `notify_person` named it), a boat failed, its pull request is open for
+  review, or its pull requests were all closed without merging (redo it, or
+  set it done to drop it)
 - **done**: none of its pull requests is open and one was merged
 
 An item keeps every pull request its boats opened. The newest open one decides its state, and while any is open the item is not done.
@@ -694,7 +699,7 @@ With a home boat, add `--remote` (or run `flotilla cloud use remote`) and these 
 
 The tree draws the whole fleet in black and white: you, each goal, the coordinators that
 serve it (one goal box for all of them; a coordinator with no goal hangs straight off you),
-the states (Done, Now, On you, Left), the branches of its plan, each item and its pull request.
+the states (Done, Now, Waiting, On you, Left), the branches of its plan, each item and its pull request.
 Who started each coordinator is written under its box, and who started each row's boat is in
 a last column, "Started by" (`unknown` for ones from before that was recorded).
 Running work has moving dashes, what waits on you is black with a ring, and a box that

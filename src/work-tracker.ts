@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { quietly } from "./audit.ts";
 import { glanceFleet, type Glance } from "./checkin.ts";
 import type { BoatInfo, Fleet } from "./fleet.ts";
-import { decidingPr, prsOfItem, waitsOnNoOne, type BoatBranchRecord, type PrReview, type PullRequest, type WorkItem, type WorkState, type WorkStore } from "./work.ts";
+import { asRead, decidingPr, prsOfItem, waitsOnCoordinator, waitsOnNoOne, type BoatBranchRecord, type PrReview, type PullRequest, type WorkItem, type WorkState, type WorkStore } from "./work.ts";
 
 export { decidingPr, prsOfItem } from "./work.ts";
 
@@ -401,6 +401,8 @@ export interface ItemEvidence {
   /** Every pull request of the item; `pr` alone is the same as a list of one. */
   prs?: PullRequest[];
   pr?: PullRequest;
+  /** The titles of the work items it waits for (`after`) that are not done. */
+  waitsFor?: string[];
   /** The moment it was seen (ms); the default is now. */
   now?: number;
 }
@@ -421,15 +423,18 @@ const MAX_LINKED = 3;
  * turn is `now` (as Boat has it: a conversation mid-turn). An open pull request that
  * is a draft, or that merges itself with no check failing, is `now` whatever its boats
  * say as they end: its boat or coordinator finishes a draft, and GitHub, not the person,
- * merges the other. A boat that needs the person, an open pull request no boat is
- * working on, pull requests all closed without merging, and boats that ended without
- * a pull request are `you`. An item no boat has run on is
- * `left`. A boat still being set up, or one that could not be read, says
+ * merges the other. A boat that needs the person, a boat that failed, an open pull
+ * request no boat is working on and pull requests all closed without merging are `you`.
+ * An item a coordinator has whose boats ended without a pull request, or whose open pull
+ * request has a failing check, is `waiting`: nothing there asks for the person, and its
+ * coordinator moves it on (it is told of the check, and of each boat's end). The same on
+ * an item no coordinator has is `you`: the person is the only one to move it. An item no
+ * boat has run on is `left`. A boat still being set up, or one that could not be read, says
  * nothing yet: the item holds its state (undefined). `firm` evidence (a pull
  * request's state, a turn running) overrides a state a person or coordinator
  * set; the rest only moves an item when it changes.
  */
-export function deriveState(item: Pick<WorkItem, "boats">, e: ItemEvidence): DerivedState | undefined {
+export function deriveState(item: Pick<WorkItem, "boats" | "coordinator">, e: ItemEvidence): DerivedState | undefined {
   const prs = e.prs ?? (e.pr ? [e.pr] : []);
   const open = prs.filter((p) => p.state === "open");
   const pr = decidingPr(prs);
@@ -443,14 +448,17 @@ export function deriveState(item: Pick<WorkItem, "boats">, e: ItemEvidence): Der
   if (needs) return { state: "you", why: `${needs.boat.name} needs you${needs.glance?.reason ? `: ${needs.glance.reason}` : ""}`, firm: false };
   const young = (b: BoatInfo) => !b.createdAt || (e.now ?? Date.now()) - Date.parse(b.createdAt) < QUIET_BOAT_MS;
   if (e.live.some((l) => l.boat.state === "launching" || !l.glance || (!l.glance.events && l.glance.status !== "failed" && young(l.boat)))) return undefined;
+  if (pr && waitsOnCoordinator(item, pr)) return { state: "waiting", why: `pull request #${pr.number} has a failing check`, firm: true };
   if (pr?.state === "open") return { state: "you", why: `pull request #${pr.number} is open for review`, firm: true };
   // Closed without merging is not finished: the person redoes it or drops it, and a `done` they set then stays.
   if (pr?.state === "closed") return { state: "you", why: `pull request #${pr.number} closed without merging`, firm: true, unlessDone: true };
-  if (e.live.length) {
-    const failed = e.live.find((l) => l.glance?.status === "failed");
-    return { state: "you", why: failed ? `${failed.boat.name} failed${failed.glance?.reason ? `: ${failed.glance.reason}` : ""}` : `${e.live.map((l) => l.boat.name).join(", ")} stopped working with no pull request`, firm: false };
-  }
-  if (item.boats.length) return { state: "you", why: `${item.boats.at(-1)} is gone with no pull request`, firm: false };
+  const failed = e.live.find((l) => l.glance?.status === "failed");
+  if (failed) return { state: "you", why: `${failed.boat.name} failed${failed.glance?.reason ? `: ${failed.glance.reason}` : ""}`, firm: false };
+  // Its boats ended and none asked for the person: its coordinator's to move on, or the person's own when it has none.
+  const stopped: WorkState = item.coordinator ? "waiting" : "you";
+  const waits = e.waitsFor?.length ? `; it waits for ${e.waitsFor.join(", ")}` : "";
+  if (e.live.length) return { state: stopped, why: `${e.live.map((l) => l.boat.name).join(", ")} stopped working with no pull request${waits}`, firm: false };
+  if (item.boats.length) return { state: stopped, why: `${item.boats.at(-1)} is gone with no pull request${waits}`, firm: false };
   return { state: "left", why: "not started", firm: false };
 }
 
@@ -663,7 +671,7 @@ export class WorkTracker {
   /**
    * Gives more time to each live boat whose work item is still in progress and whose end is near, up to
    * `boat.maxLifetimeSeconds` after it started (see `keepAlivePlan`), so a boat is not stopped in the middle of
-   * its work. A boat whose item waits on the person, is finished or not started keeps the end it has.
+   * its work. A boat whose item waits (on the person or on its coordinator), is finished or not started keeps the end it has.
    */
   private async keepAlive(boats: BoatInfo[], now: number): Promise<void> {
     if (this.disposed) return;
@@ -728,7 +736,11 @@ export class WorkTracker {
     // A boat whose turn ended is read for its branches before what it left is judged: until that read is done, an
     // item does not read as stopped with no pull request (or as needing the person) when the read may find one.
     const unread = live.some((l) => l.glance && !l.glance.working && ((l.glance.promptId && this.branchReadDone.get(l.boat.name) !== l.glance.promptId) || this.reading.has(l.boat.name)));
-    const seen = deriveState({ boats: [...current.boats, ...fresh] }, { live, prs, now });
+    const waitsFor = (current.after ?? []).flatMap((id) => {
+      const a = this.store.get(id);
+      return a && asRead(a).state !== "done" ? [a.title] : [];
+    });
+    const seen = deriveState({ boats: [...current.boats, ...fresh], coordinator: current.coordinator }, { live, prs, now, waitsFor });
     const derived = seen && !seen.firm && unread ? undefined : seen;
     // When GitHub was asked is not news: the item is written only when a pull request itself changed.
     const bare = (list: PullRequest[]) => JSON.stringify(list.map((p) => ({ ...p, checkedAt: 0 })));

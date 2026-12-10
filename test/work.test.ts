@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fleetToolsFor } from "../src/tools.ts";
-import { WorkStore, guardItem } from "../src/work.ts";
+import { WorkStore, asRead, guardItem, prTruth } from "../src/work.ts";
 import type { Fleet } from "../src/fleet.ts";
 
 const freshPath = () => join(mkdtempSync(join(tmpdir(), "flotilla-work-")), "work.json");
@@ -118,4 +118,32 @@ test("the page lists, adds, changes and removes work items", async () => {
   } finally {
     await ui.close();
   }
+});
+
+test("an item names the items it waits for; one that is not there, or itself, is refused", () => {
+  const store = new WorkStore(freshPath());
+  const [a] = store.add([{ title: "Nightly diff" }]);
+  const [b] = store.add([{ title: "Validated end to end", after: [a.id, a.id] }]);
+  assert.deepEqual(b.after, [a.id], "each once");
+  assert.equal(a.after, undefined);
+  assert.throws(() => store.add([{ title: "x", after: ["wnope00"] }]), /after names no work item wnope00/);
+  assert.throws(() => store.update(b.id, { after: [b.id] }), /cannot wait for itself/);
+  assert.deepEqual(store.update(b.id, { after: [] }).after, []);
+  assert.deepEqual(new WorkStore(store.path).get(b.id)!.after, []);
+  assert.equal(store.update(a.id, { state: "waiting" }, "c1", "parked").state, "waiting");
+});
+
+test("as read: a failing check on an item a coordinator has is waiting; ready for review moves a waiting item to the person", () => {
+  const pr = (extra = {}) => ({ url: "https://github.com/o/r/pull/4", repo: "o/r", number: 4, state: "open" as const, ...extra });
+  const item = (state: "left" | "now" | "waiting" | "you" | "done", p: ReturnType<typeof pr>, coordinator?: string) => ({ state, pr: p, ...(coordinator ? { coordinator } : {}) });
+  assert.deepEqual(prTruth(item("left", pr({ checks: "failing" }), "c1")), { state: "waiting", why: "pull request #4 has a failing check", at: undefined });
+  assert.equal(prTruth(item("left", pr({ checks: "failing" })))?.state, "you", "no coordinator to fix it");
+  assert.equal(prTruth(item("left", pr({ checks: "failing" }), "c1"), true)?.state, "now", "a boat is working on it");
+  assert.equal(prTruth(item("waiting", pr({ checks: "failing" }), "c1")), undefined);
+  assert.equal(prTruth(item("waiting", pr({ checks: "green" }), "c1"))?.state, "you");
+  assert.equal(prTruth(item("waiting", pr({ automerge: true, checks: "pending" }), "c1"))?.state, "now");
+  assert.equal(prTruth(item("you", pr({ checks: "failing" }), "c1")), undefined, "a boat's ask stays the person's");
+  const store = new WorkStore(freshPath());
+  const [w] = store.add([{ title: "Parked", coordinator: "c1", state: "waiting" }], "c1");
+  assert.equal(asRead(w).state, "waiting", "no pull request says nothing against it");
 });

@@ -838,10 +838,10 @@ async function workCommand(
       const items = remote ? await remote.work(filter) : store!.list(str("coordinator") ? { coordinator: str("coordinator") } : {}).map((i) => asRead(i)).filter((i) => !state || i.state === state);
       if (values.json) return out(items);
       if (!items.length) return void process.stdout.write(remote ? "no work items on the home boat.\n" : "no work items.\n");
-      process.stdout.write(`${"id".padEnd(9)} ${"state".padEnd(5)} ${"group".padEnd(18)} ${"title".padEnd(32)} ${"boats".padEnd(20)} pull request\n`);
+      process.stdout.write(`${"id".padEnd(9)} ${"state".padEnd(7)} ${"group".padEnd(18)} ${"title".padEnd(32)} ${"boats".padEnd(20)} pull request\n`);
       for (const i of items) {
         const pr = i.pr ? `${i.pr.url} (${i.pr.state})` : i.branch ? `branch ${i.branch}` : "";
-        process.stdout.write(`${i.id.padEnd(9)} ${i.state.padEnd(5)} ${i.group.slice(0, 18).padEnd(18)} ${i.title.slice(0, 32).padEnd(32)} ${i.boats.join(",").slice(0, 20).padEnd(20)} ${pr}\n`);
+        process.stdout.write(`${i.id.padEnd(9)} ${i.state.padEnd(7)} ${i.group.slice(0, 18).padEnd(18)} ${i.title.slice(0, 32).padEnd(32)} ${i.boats.join(",").slice(0, 20).padEnd(20)} ${pr}\n`);
       }
       return;
     }

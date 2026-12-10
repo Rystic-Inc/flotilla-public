@@ -534,6 +534,7 @@ const itemShape = {
   group: z.string().optional().describe("The branch of the plan it sits on, e.g. \"Checkout\" (defaults to its title)"),
   goal: z.string().optional().describe("The goal it serves"),
   notes: z.string().optional(),
+  after: z.array(z.string()).optional().describe("Ids of the work items it waits for; while one is not done and no boat works on it, it shows as waiting for them, not as waiting on the person"),
 };
 
 /** Work items as tools: the plan a coordinator records before it launches, and what came of each part. */
@@ -548,7 +549,7 @@ export const workTools: FleetTool[] = [
   {
     name: "work_list",
     description:
-      "List work items: your own and those no coordinator has (all: true for every coordinator's). Each has a state (left: not started, now: a boat is on it, you: waits on the person, done), its boats, git branch, pull request and history. States move on their own from Boat and GitHub.",
+      "List work items: your own and those no coordinator has (all: true for every coordinator's). Each has a state (left: not started, now: a boat is on it, waiting: stopped with nothing asked of the person and yours to move on, you: waits on the person, done), its boats, git branch, pull request and history. States move on their own from Boat and GitHub.",
     shape: { all: z.boolean().optional(), state: z.enum(WORK_STATES).optional() },
     run: async (fleet, a, ctx) => {
       const me = ctx?.coordinator;
@@ -563,13 +564,14 @@ export const workTools: FleetTool[] = [
   {
     name: "work_update",
     description:
-      "Change one of your work items: its title, group, goal, notes or state (left, now, you, done). A state you set holds until flotilla sees something new on Boat or GitHub. Use it to rewrite a plan as it changes, or to mark an item done that needs no pull request.",
+      "Change one of your work items: its title, group, goal, notes, the items it waits for (after) or state (left, now, waiting, you, done). A state you set holds until flotilla sees something new on Boat or GitHub. Use it to rewrite a plan as it changes, or to mark an item done that needs no pull request.",
     shape: {
       id: z.string(),
       title: z.string().optional(),
       group: z.string().optional(),
       goal: z.string().optional(),
       notes: z.string().optional(),
+      after: z.array(z.string()).optional().describe("Ids of the work items it waits for (replaces the list; empty for none)"),
       state: z.enum(WORK_STATES).optional(),
       why: z.string().optional().describe("Why the state changed, kept in its history"),
     },
