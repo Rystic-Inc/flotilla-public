@@ -182,19 +182,21 @@ test("fleet_wait clips unbounded boat output and relay bridge rate-limits boat-t
     }
     return new Response(JSON.stringify({ ok: true, data: {} }));
   }) as typeof fetch;
-  const told: string[] = [];
+  const told: { name: string; text: string }[] = [];
   const logs: string[] = [];
-  const relayFleet = { hooks: {}, list: async () => [], tell: async (_n: string, t: string) => (told.push(t), { how: "steered" as const }) } as unknown as Fleet;
+  const relayFleet = { hooks: {}, list: async () => [], tell: async (name: string, text: string) => (told.push({ name, text }), { how: "steered" as const }) } as unknown as Fleet;
   const state: RelayState = { url: "https://relay.test/v1", workspaceId: "w", workspaceKey: "wk", coordinatorToken: "tok", since: 0 };
   const relay = attachRelay(relayFleet, state, fetchImpl, () => {}, 1, () => 1000)!;
   relay.startBridge((l) => logs.push(l));
   await new Promise((r) => setTimeout(r, 50));
+  // What gets through arrives as one delivery; the rest waits for the window, and the sender is told.
+  const toBeta = told.filter((t) => t.name === "beta").map((t) => t.text);
+  assert.equal(toBeta.length, 1);
+  assert.match(toBeta[0], new RegExp(`^\\[relay\\] ${BRIDGE_LIMIT} messages from agents`));
+  assert.ok(toBeta[0].includes(`ping ${BRIDGE_LIMIT - 1}`) && !toBeta[0].includes(`ping ${BRIDGE_LIMIT}\n`));
+  assert.equal(logs.filter((l) => l.includes("held (rate limit")).length, 3);
+  assert.match(told.find((t) => t.name === "alpha")!.text, /^\[flotilla\] Your relay message to beta has not reached it yet/);
   relay.stop();
-  // What gets through arrives as one delivery; the rest is dropped.
-  assert.equal(told.length, 1);
-  assert.match(told[0], new RegExp(`^\\[relay\\] ${BRIDGE_LIMIT} messages from agents`));
-  assert.ok(told[0].includes(`ping ${BRIDGE_LIMIT - 1}`) && !told[0].includes(`ping ${BRIDGE_LIMIT}\n`));
-  assert.equal(logs.filter((l) => l.includes("dropped (rate limit")).length, 3);
 
   // relay_messages clips very long messages.
   const [, messages] = relayTools(relay);
