@@ -52,6 +52,16 @@ function fakeRelay() {
     if (method === "DELETE" && path.startsWith("/agents/")) {
       return held.delete(decodeURIComponent(path.slice("/agents/".length)).toLowerCase()) ? new Response("") : notFound();
     }
+    // Releases the agent only while it has the expected immutable id, as the relay does; otherwise it stays.
+    if (method === "POST" && path === "/agents/release-exact") {
+      if (!new Headers(init.headers).get("idempotency-key")) return new Response(JSON.stringify({ ok: false, error: { code: "idempotency_key_required", message: "Idempotency-Key is required" } }), { status: 400 });
+      const a = held.get(String(body.name).toLowerCase());
+      if (!a || a.name !== body.name || a.id !== body.expected_agent_id) {
+        return new Response(JSON.stringify({ ok: false, error: { code: "agent_identity_mismatch", message: "no longer matches the expected immutable identity" } }), { status: 409 });
+      }
+      held.delete(a.name.toLowerCase());
+      return new Response(JSON.stringify({ ok: true, data: { action_name: "release", input: body, status: "completed" } }), { status: 201 });
+    }
     if (method === "GET" && path.startsWith("/agents/")) {
       const a = held.get(decodeURIComponent(path.slice("/agents/".length)).toLowerCase());
       return a ? ok({ name: a.name, id: a.id }) : notFound();
@@ -62,6 +72,9 @@ function fakeRelay() {
   }) as typeof fetch;
   return { agents, calls, fetchImpl };
 }
+
+/** A request that would take an agent off the relay: a DELETE by name, or a release by id. */
+const removes = (c: { method: string; path: string }) => (c.method === "DELETE" && c.path.startsWith("/agents/")) || (c.method === "POST" && c.path === "/agents/release-exact");
 
 /** A Boat with sandboxes, scoped keys, commands and file uploads in memory. */
 function fakeBoat() {
@@ -231,7 +244,7 @@ test("a boat's boat never takes the coordinator's name or another agent's: the b
   assert.equal(relay.agents.get("reviewer"), "tok-outside-reviewer");
   assert.equal(relay.agents.get("lead"), leadToken);
   assert.equal(relay.agents.has("Bad,Name"), false);
-  assert.equal(relay.calls.some((c) => c.method === "DELETE"), false, "no agent was removed");
+  assert.equal(relay.calls.some(removes), false, "no agent was removed or released");
   assert.deepEqual(boat.uploads, [], "no token went to any of them");
   assert.deepEqual(home.notices.sort(), [
     "Bad,Name: not put on the relay: its name is not a boat name",
@@ -256,7 +269,7 @@ test("a name the bridge gave a boat that is gone goes to the next boat that asks
   await home.relay.enroll!();
   assert.equal(relay.agents.get("kid"), first);
   assert.deepEqual(home.saved.at(-1)!.enrolled, {});
-  assert.equal(relay.calls.some((c) => c.method === "DELETE"), false);
+  assert.equal(relay.calls.some(removes), false);
   const againId = boat.put("kid", { "flotilla.parent": "lead", "flotilla.relay": "join" });
   await home.relay.enroll!();
   assert.notEqual(relay.agents.get("kid"), first, "a fresh token for the new boat");
@@ -266,11 +279,12 @@ test("a name the bridge gave a boat that is gone goes to the next boat that asks
   boat.boxes.delete(againId);
   await home.fleet.launch({ name: "kid", agent: "claude", pack: "none" });
   const mine = relay.agents.get("kid")!;
-  const deletes = relay.calls.filter((c) => c.method === "DELETE").length;
+  const removals = relay.calls.filter(removes).length;
   await home.relay.enroll!();
   await home.relay.enroll!();
   assert.equal(relay.agents.get("kid"), mine);
-  assert.equal(relay.calls.filter((c) => c.method === "DELETE").length, deletes);
+  assert.equal(relay.calls.filter(removes).length, removals);
+  assert.equal(relay.calls.some((c) => c.method === "DELETE"), false, "an agent is only ever released by its id, never deleted by name");
   assert.deepEqual(home.saved.at(-1)!.enrolled, {});
 });
 
