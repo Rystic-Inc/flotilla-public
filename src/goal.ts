@@ -1,4 +1,5 @@
 // A coordinator's goal: the box in the work tree's Goal column, which the coordinator sets itself.
+import { asRead, type WorkItem } from "./work.ts";
 
 /** The most characters a coordinator's goal has: it is a box in the work tree's Goal column. */
 export const GOAL_MAX = 60;
@@ -45,4 +46,36 @@ export function nextGoal(prev: CoordinatorGoal | undefined, input: unknown, now:
 /** Whether a tool call a turn reports is goal_set, whatever prefix its harness gives MCP tools (`mcp__flotilla__goal_set`, `flotilla.goal_set`). */
 export function isGoalSet(name: string): boolean {
   return name.split(/__|[.:/]/).pop() === "goal_set";
+}
+
+/** The group of a coordinator's plan that holds its goal's end step. */
+export const GOAL_GROUP = "Goal";
+
+/**
+ * A coordinator's plan items that keep its goal from being met: those serving it (or no goal), the end step aside,
+ * that are not done as GitHub has them now (`asRead`), so an item set done by hand while its pull request is open still counts.
+ */
+export function openForGoal(plan: WorkItem[], goal: string): WorkItem[] {
+  const text = goal.replace(/\s+/g, " ").trim();
+  return plan.filter((i) => i.group !== GOAL_GROUP && (!i.goal || i.goal === text)).filter((i) => asRead(i).state !== "done");
+}
+
+/** What a goal_set with met: true is told while items are open. */
+export function goalNotMet(open: WorkItem[]): string {
+  const list = open.map((i) => {
+    const pr = i.pr ? ` (pull request #${i.pr.number} ${i.pr.state})` : "";
+    return `"${i.title}" is ${asRead(i).state}${pr}`;
+  });
+  return `the goal is not met yet: ${list.join("; ")}. Met means what it names exists, e.g. its pull requests are merged.`;
+}
+
+/** Where a coordinator's `flotilla mcp` keeps that its goal is set, in the home of the machine it runs on. */
+export function goalFile(coordinator: string, home: string): string {
+  return `${home.replace(/\/+$/, "")}/.flotilla/goal-${coordinator}`;
+}
+
+/** The shell command that ends a coordinator's goal on its own boat: its goal file goes, so its next launch waits for a new goal. */
+export function endGoalCommand(coordinator: string): string {
+  if (!/^[a-z0-9-]{1,40}$/.test(coordinator)) throw new Error(`coordinator ${JSON.stringify(coordinator)} is not a coordinator id`);
+  return `rm -f "$HOME/.flotilla/goal-${coordinator}"`;
 }

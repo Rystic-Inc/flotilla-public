@@ -358,6 +358,11 @@ test("normal merges one PR per part, closes a second PR for a part, and fails wh
     },
     setStatus: async () => true,
     review: async () => true,
+    label: async () => true,
+    draft: async () => true,
+    openDecoy: async () => ({ number: 900, url: "https://github.com/o/r/pull/900" }),
+    whileServerDown: async (during: () => Promise<void>) => during(),
+    boxCli: async () => ({ code: 1, stdout: "", stderr: "not used" }),
     kill: async () => true,
     restartServer: async () => {},
     cli: async () => ({ code: 0, stdout: "", stderr: "" }),
@@ -401,6 +406,11 @@ test("mac-cli finds the part's item through the Mac's CLI, sets it, reads it bac
     close: async () => true,
     setStatus: async () => true,
     review: async () => true,
+    label: async () => true,
+    draft: async () => true,
+    openDecoy: async () => ({ number: 900, url: "https://github.com/o/r/pull/900" }),
+    whileServerDown: async (during: () => Promise<void>) => during(),
+    boxCli: async () => ({ code: 1, stdout: "", stderr: "not used" }),
     kill: async () => true,
     restartServer: async () => {},
     cli: async (args: string[]) => {
@@ -519,6 +529,11 @@ test("the delegation run is strict: it may launch, and it records its three chec
     ask: async () => {},
     merge: async () => (merged = true),
     close: async () => true,
+    label: async () => true,
+    draft: async () => true,
+    openDecoy: async () => ({ number: 900, url: "https://github.com/o/r/pull/900" }),
+    whileServerDown: async (during: () => Promise<void>) => during(),
+    boxCli: async () => ({ code: 1, stdout: "", stderr: "not used" }),
     kill: async () => true,
     restartServer: async () => {},
     cli: async () => ({ code: 1, stdout: "", stderr: "not used" }),
@@ -611,6 +626,11 @@ test("the ready run asks for a boat with no accounts, checks it from outside, an
     close: async () => true,
     setStatus: async () => true,
     review: async () => true,
+    label: async () => true,
+    draft: async () => true,
+    openDecoy: async () => ({ number: 900, url: "https://github.com/o/r/pull/900" }),
+    whileServerDown: async (during: () => Promise<void>) => during(),
+    boxCli: async () => ({ code: 1, stdout: "", stderr: "not used" }),
     kill: async () => true,
     restartServer: async () => {},
     cli: async () => ({ code: 1, stdout: "", stderr: "not in this run" }),
@@ -694,6 +714,11 @@ function wakeWorld(deaf?: "merge" | "failure" | "review" | "second-pr") {
       if (deaf !== "review") launch(() => push(num));
       return true;
     },
+    label: async () => true,
+    draft: async () => true,
+    openDecoy: async () => ({ number: 900, url: "https://github.com/o/r/pull/900" }),
+    whileServerDown: async (during: () => Promise<void>) => during(),
+    boxCli: async () => ({ code: 1, stdout: "", stderr: "not used" }),
     kill: async (s: TruthSandbox) => {
       done.push(`kill ${s.id}`);
       boxes.find((b) => b.id === s.id)!.state = "deleted";
@@ -735,4 +760,126 @@ test("the wake run proves a merge, a failing check and a review each bring a new
   ] as const) {
     await assert.rejects(run.script(wakeWorld(deaf).ctx), why, deaf);
   }
+});
+
+// ---------- RYS-10039: the tree tells the truth ----------
+
+test("each wrong state seen in December is a mismatch: failing while queued, a draft or self-merging PR on you, no PR while one exists, a busy boat shown gone, a goal met while work is open, a PR from elsewhere", async () => {
+  const { checksFrom } = await import("../e2e/lib/truth.ts");
+  const at = T0 + 10 * 60_000;
+  const open = (extra: Partial<TruthPr>) => pr(4, "open", extra);
+  const one = (items: object[], prs: TruthPr[], boxes: TruthSandbox[] = [], goals = [{ label: "Words shipped", cls: "goal" }]) =>
+    compareSnapshot(snap(at, { meta: {}, owners: [{ id: "c1", label: "Coord", goals, branches: [{ label: "Wave 1", items }] }] }), reading(at, prs, boxes)).filter((m) => !m.inGrace);
+  const item = (r: string, s: string, t = "") => ({ l: "Slugify", r, t, lc: "agent", rc: "none", s });
+  assert.match(one([item("#4 failing", "now")], [open({ checks: "pending" })])[0].message, /PR #4's checks are pending on GitHub; "Slugify" says failing/);
+  assert.deepEqual(one([item("#4 failing", "now")], [open({ checks: "failing" })]), []);
+  assert.deepEqual(one([item("#4 checks", "now")], [open({ checks: "pending" })]), []);
+  assert.match(one([item("#4 green", "now")], [open({ checks: "failing" })])[0].message, /has a failing check on GitHub; "Slugify" says green/);
+  assert.match(one([item("your yes", "you", "Pull request #4 open: x")], [open({ draft: true })])[0].message, /PR #4 is a draft on GitHub; "Slugify" waits on the person/);
+  assert.equal(one([item("your yes", "you", "Pull request #4 open: x")], [open({ draft: true })]).length, 1);
+  assert.match(one([item("#4 green", "you")], [open({ automerge: true, checks: "green" })])[0].message, /set to merge itself/);
+  assert.deepEqual(one([item("#4 failing", "you")], [open({ automerge: true, checks: "failing" })]), [], "a failing check needs the person");
+  assert.deepEqual(one([item("#4 draft", "now")], [open({ draft: true })]), []);
+  // An item left "with no pull request" while its PR exists.
+  const noPr = item("your yes", "you", "Slugify\nWork item w1 · g\nWaits on you: a stopped working with no pull request\nyou since x: a stopped working with no pull request\nPull request #4 open: x");
+  assert.match(one([noPr], [open({})])[0].message, /"Slugify" says it was left with no pull request; PR #4 is open on GitHub/);
+  // A boat mid-turn on Boat listed as gone.
+  const busy = { ...box("b1", "busy"), labels: { "flotilla.name": "slug-boat" } };
+  assert.match(one([item("#4 green", "now", "Slugify\nBoats: slug-boat (gone)\nPull request #4 open: x")], [open({})], [busy])[0].message, /slug-boat is mid-turn on Boat; "Slugify" lists it as gone/);
+  assert.deepEqual(one([{ ...item("#4 green", "now", "Slugify\nBoats: slug-boat (working, started by me)\nPull request #4 open: x"), rc: "run" }], [open({})], [busy]), []);
+  // A goal shown met while an item serving it is open.
+  assert.match(one([item("#4 green", "now", "Pull request #4 open: x")], [open({})], [], [{ label: "Words shipped", cls: "goalmet" }])[0].message, /the goal "Words shipped" shows met while "Slugify" is now/);
+  // A PR from elsewhere named in a hover as the item's own.
+  assert.match(one([item("your yes", "you", "Slugify\nPull request #4 open: x\nAlso pull request #900 open: https://github.com/o/r/pull/900")], [open({})])[0].message, /the hover of "Slugify" names #900 as its pull request, but GitHub has no PR #900/);
+  // The recorder's own reading of checks: each check by its newest run; a status queued is pending.
+  assert.equal(checksFrom([{ id: 1, name: "t", status: "completed", conclusion: "cancelled" }, { id: 2, name: "t", status: "queued", conclusion: null }], null), "pending");
+  assert.equal(checksFrom([], { state: "pending", statuses: [{}] }), "pending");
+  assert.equal(checksFrom([], { state: "pending", statuses: [] }), null);
+  assert.equal(checksFrom([{ id: 1, name: "t", status: "completed", conclusion: "success" }], { state: "failure", statuses: [{}] }), "failing");
+  // A draft or self-merging PR left open does not wait on the person in the readability count.
+  assert.equal(openParts([pr(1, "open", { draft: true }), pr(2, "open", { automerge: true, checks: "green" }), pr(3, "open")]), 1);
+});
+
+test("what changes on GitHub without a timestamp (checks, draft, auto-merge) gets the timing window from the reading that saw it", () => {
+  const before = reading(T0, [pr(4, "open", { checks: "failing" })]);
+  const after = reading(T0 + 20_000, [pr(4, "open", { checks: "pending" })]);
+  const changes = truthChanges([before, after]);
+  assert.deepEqual(changes.get("pr:4:open"), [T0, T0 + 20_000]);
+  const tree = { meta: {}, owners: [{ id: "c1", label: "C", goals: [], branches: [{ label: "b", items: [{ l: "S", r: "#4 failing", t: "", lc: "agent", rc: "none", s: "now" }] }] }] };
+  assert.equal(compareSnapshot(snap(T0 + 30_000, tree), after, changes)[0].inGrace, true, "the tree has a minute to catch up");
+  assert.equal(compareSnapshot(snap(T0 + 90_000, tree), after, changes)[0].inGrace, false);
+});
+
+test("an event while the driver had the page stopped is timed from when the page came back", () => {
+  const merged = pr(4, "merged", { mergedAt: new Date(T0 + 10_000).toISOString() });
+  const shows = snap(T0 + 150_000, tree([{ l: "S", r: "✓ #4 merged", t: "", lc: "agent", rc: "agent", s: "done" }]));
+  const events = [
+    { at: T0, kind: "server-stop" as const, detail: "" },
+    { at: T0 + 120_000, kind: "server-start" as const, detail: "" },
+  ];
+  const t = timing([shows], [reading(T0 + 150_000, [merged])], events).find((x) => x.event === "PR #4 merged")!;
+  assert.deepEqual([t.ok, t.lagSeconds], [true, 30]);
+  const late = timing([shows], [reading(T0 + 150_000, [merged])], []).find((x) => x.event === "PR #4 merged")!;
+  assert.equal(late.ok, false, "with the page up all along, 140 s is late");
+});
+
+/** GitHub and Boat as the truth run sees them; `deaf` is a coordinator that never hears the merge flotilla stop records. */
+function truthWorld(deaf = false) {
+  const w = wakeWorld(deaf ? "merge" : undefined);
+  const done = w.done;
+  const asked: string[] = [];
+  const checks: { name: string; ok: boolean; detail: string }[] = [];
+  const ctx = {
+    ...w.ctx,
+    ask: async (text: string) => (asked.push(text), w.ctx.ask()),
+    setStatus: async (sha: string, state: string) => (done.push(`status ${sha} ${state}`), true),
+    label: async (n: number, label: string, on: boolean) => (done.push(`label ${n} ${label} ${on}`), true),
+    draft: async (n: number, draft: boolean) => (done.push(`draft ${n} ${draft}`), true),
+    openDecoy: async () => (done.push("decoy"), { number: 900, url: "https://github.com/o/r/pull/900" }),
+    whileServerDown: async (during: () => Promise<void>) => {
+      done.push("server down");
+      await during();
+      done.push("server up");
+    },
+    boxCli: async (args: string[]) => {
+      done.push(`box ${args.join(" ")}`);
+      if (args[0] === "stop") return { code: 0, stdout: `stopped ${args[1]}\n`, stderr: "" };
+      return { code: 0, stdout: JSON.stringify([{ id: "w1", prs: [{ number: 1, state: "merged" }] }]), stderr: "" };
+    },
+    check: (name: string, r: { ok: boolean; detail: string }) => checks.push({ name, ...r }),
+  };
+  return { ctx, done, asked, checks };
+}
+
+test("the truth run reads a decoy, queues a check, labels automerge, merges while the page is down with flotilla stop at the box, makes part 2 a draft, and merges it", async () => {
+  const run = RUNS.truth;
+  assert.match(run.task({ repo: "o/r", base: "run/x" }), /reads pull request #<decoy>/);
+  const w = truthWorld();
+  await run.script(w.ctx as never);
+  assert.match(w.asked[0], /reads pull request #900 in the same repository \(`gh pr view 900`\)/);
+  assert.deepEqual(w.done, [
+    "decoy",
+    "ask",
+    "status 1-0 pending",
+    "status 1-0 success",
+    "label 1 automerge true",
+    "label 1 automerge false",
+    "server down",
+    "merge 1",
+    "box stop flt-e2e-x-w1",
+    "box work ls --json",
+    "server up",
+    "draft 2 true",
+    "draft 2 false",
+    "merge 2",
+  ]);
+  assert.deepEqual(
+    w.checks.map((c) => [c.name, c.ok]),
+    [
+      ["flotilla stop at the box records the merge while the page is down", true],
+      ["the merge flotilla stop recorded reaches the coordinator as its merged check-in", true],
+    ],
+  );
+  // A coordinator that never hears of the merge never launches part 2: the run fails.
+  await assert.rejects(run.script(truthWorld(true).ctx as never), /timed out waiting for a PR for part 2 \(src\/wordcount\.js\) after part 1 merged/);
 });

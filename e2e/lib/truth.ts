@@ -25,6 +25,27 @@ export function prState(p: { state: string; merged_at: string | null }): TruthPr
   return p.state === "open" ? "open" : "closed";
 }
 
+const BAD = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
+
+/**
+ * An open PR's checks from GitHub's own answers: each check run by its newest run (a run cancelled because a
+ * newer one of the same check started does not count), and the combined commit status.
+ */
+export function checksFrom(runs: { id?: number; name?: string; status?: string; conclusion?: string | null }[], status: { state?: string; statuses?: unknown[] } | null): TruthPr["checks"] {
+  const newest = new Map<string, (typeof runs)[number]>();
+  runs.forEach((r, i) => {
+    const key = r.name ?? `#${i}`;
+    const was = newest.get(key);
+    if (!was || (r.id ?? 0) > (was.id ?? 0)) newest.set(key, r);
+  });
+  const list = [...newest.values()];
+  const hasStatuses = Boolean(status?.statuses?.length);
+  if (!list.length && !hasStatuses) return null;
+  if (list.some((r) => r.conclusion && BAD.has(r.conclusion)) || (hasStatuses && (status!.state === "failure" || status!.state === "error"))) return "failing";
+  if (list.some((r) => r.status !== "completed") || (hasStatuses && status!.state === "pending")) return "pending";
+  return "green";
+}
+
 export async function readGitHub(o: GitHubOpts): Promise<TruthPr[]> {
   const f = o.fetch ?? fetch;
   const api = o.api ?? "https://api.github.com";
@@ -49,10 +70,22 @@ export async function readGitHub(o: GitHubOpts): Promise<TruthPr[]> {
         mergedAt: p.merged_at ?? null,
         closedAt: p.closed_at ?? null,
         draft: Boolean(p.draft),
+        ...(prState(p) === "open" ? { automerge: Boolean(p.auto_merge) || ((p.labels ?? []) as { name?: string }[]).some((l) => l.name === "automerge") } : {}),
       });
     }
     if (rows.length < 100) break;
   }
+  // An open PR's checks at its head: what the tree's box says of it is judged against them.
+  const headers = { authorization: `Bearer ${o.token}`, accept: "application/vnd.github+json", "user-agent": "flotilla-e2e" };
+  await Promise.all(
+    out
+      .filter((p) => p.state === "open" && p.sha)
+      .map(async (p) => {
+        const [runs, status] = await Promise.all([f(`${api}/repos/${o.repo}/commits/${p.sha}/check-runs?per_page=100&filter=all`, { headers }), f(`${api}/repos/${o.repo}/commits/${p.sha}/status`, { headers })]);
+        if (!runs.ok || !status.ok) return;
+        p.checks = checksFrom(((await runs.json()) as any).check_runs ?? [], (await status.json()) as any);
+      }),
+  );
   if (o.withFiles) {
     await Promise.all(
       out.map(async (p) => {

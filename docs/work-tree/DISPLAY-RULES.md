@@ -43,6 +43,8 @@ An item is `{l, r, t, lc, rc, s}`.
 6. **`t`** (hover) carries everything else: ticket number and full title, what happened, wave, who merged, and times in UTC. For `you` it says exactly what the person must do. No times, counts or sentences in `l` or `r`.
 7. **The goal is the last item under Left**, in a branch named "Goal": `l` is the end step ("Released", "Site merges"), `r` is `not started`. When the goal is met, the item becomes `done` and the goal's `cls` becomes `goalmet`. In flotilla it is the coordinator's own work item in the group "Goal", drawn once. It is drawn once per goal, not once per agent, on the goal's last agent, so it ends the goal's box: when several agents of the goal each keep one, it is one row, the one furthest from done (one waiting on the person first), so it reads done only when every one is, and its hover names each agent's; when no agent of the goal made one, flotilla draws a stand-in.
 8. Several pull requests for one ticket: `r` shows the one that decides its state; the rest go in the hover.
+9. **The state is GitHub's, as read.** An item's pull request decides its state whatever it was set to: merged is `done`; open is `now` while a chat works on it, while it is a draft, or while it is set to merge itself and no check fails, else `you`. A check that is queued or running is `#N checks`, never `#N failing`; each check counts by its newest run. A chat that ended with its pull request open hands nothing to the person by ending.
+10. **A pull request is an item's only through its own boat's branch**: one the boat itself committed to, opened from that branch. A pull request a chat only read, linked or checked out is never the item's.
 
 ## Header
 

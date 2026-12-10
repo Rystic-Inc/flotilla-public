@@ -188,8 +188,8 @@ export function judgeUnpushed(r: { code: number; out: string; commit: string }, 
   return { ok: true, detail: `refused with exit ${r.code}: ${said}` };
 }
 
-/** Sets a commit status on a pull request's head, as a CI system would: a failing one is what flotilla must tell its coordinator. */
-export async function ghStatus(token: string, repo: string, sha: string, state: "failure" | "success", context: string, description: string): Promise<{ ok: boolean; out: string }> {
+/** Sets a commit status on a pull request's head, as a CI system would: a failing one is what flotilla must tell its coordinator; a pending one is queued. */
+export async function ghStatus(token: string, repo: string, sha: string, state: "failure" | "success" | "pending", context: string, description: string): Promise<{ ok: boolean; out: string }> {
   const r = await gh(token, "POST", `/repos/${repo}/statuses/${sha}`, { state, context, description: description.slice(0, 140) });
   return { ok: r.status < 300, out: r.status < 300 ? `${context}: ${state} on ${sha.slice(0, 12)}` : scrub(`${r.status} ${JSON.stringify(r.json).slice(0, 200)}`) };
 }
@@ -198,6 +198,44 @@ export async function ghStatus(token: string, repo: string, sha: string, state: 
 export async function ghReview(token: string, repo: string, n: number, body: string): Promise<{ ok: boolean; out: string }> {
   const r = await gh(token, "POST", `/repos/${repo}/pulls/${n}/reviews`, { event: "COMMENT", body });
   return { ok: r.status < 300, out: r.status < 300 ? `review ${r.json?.id ?? ""} left on #${n}` : scrub(`${r.status} ${JSON.stringify(r.json).slice(0, 200)}`) };
+}
+
+/** Adds or removes a label on a pull request, as a person would (`automerge` asks GitHub to merge it by itself). */
+export async function ghLabel(token: string, repo: string, n: number, label: string, on: boolean): Promise<{ ok: boolean; out: string }> {
+  const r = on ? await gh(token, "POST", `/repos/${repo}/issues/${n}/labels`, { labels: [label] }) : await gh(token, "DELETE", `/repos/${repo}/issues/${n}/labels/${encodeURIComponent(label)}`);
+  return { ok: r.status < 300, out: r.status < 300 ? `label ${label} ${on ? "added to" : "removed from"} #${n}` : scrub(`${r.status} ${JSON.stringify(r.json).slice(0, 200)}`) };
+}
+
+/** Turns a pull request into a draft, or marks it ready for review again, as a person would (GitHub's GraphQL API). */
+export async function ghDraft(token: string, repo: string, n: number, draft: boolean): Promise<{ ok: boolean; out: string }> {
+  const p = await gh(token, "GET", `/repos/${repo}/pulls/${n}`);
+  if (p.status !== 200 || !p.json?.node_id) return { ok: false, out: scrub(`${p.status} ${JSON.stringify(p.json).slice(0, 200)}`) };
+  const mutation = draft ? "convertPullRequestToDraft" : "markPullRequestReadyForReview";
+  const r = await gh(token, "POST", "/graphql", { query: `mutation($id: ID!) { ${mutation}(input: { pullRequestId: $id }) { pullRequest { isDraft } } }`, variables: { id: p.json.node_id } });
+  const ok = r.status < 300 && !r.json?.errors && r.json?.data?.[mutation]?.pullRequest?.isDraft === draft;
+  return { ok, out: ok ? `#${n} is ${draft ? "a draft" : "ready for review"}` : scrub(`${r.status} ${JSON.stringify(r.json?.errors ?? r.json).slice(0, 200)}`) };
+}
+
+/**
+ * Opens a pull request no boat has anything to do with, into a base of its own (so it is not one of the run's):
+ * a boat told to read it must not have it put on its work item.
+ */
+export async function ghDecoyPr(token: string, repo: string, base: string, sha: string): Promise<{ ok: boolean; number?: number; url?: string; out: string }> {
+  const decoyBase = `${base}-decoy`;
+  const head = `${base}-decoy-notes`;
+  for (const ref of [decoyBase, head]) {
+    const r = await gh(token, "POST", `/repos/${repo}/git/refs`, { ref: `refs/heads/${ref}`, sha });
+    if (r.status >= 300 && r.status !== 422) return { ok: false, out: scrub(`${r.status} ${JSON.stringify(r.json).slice(0, 200)}`) };
+  }
+  const file = await gh(token, "PUT", `/repos/${repo}/contents/STYLE-NOTES.md`, {
+    message: "Style notes (someone else's pull request)",
+    content: Buffer.from("# Style notes\n\nKeep functions small. This pull request is someone else's.\n").toString("base64"),
+    branch: head,
+  });
+  if (file.status >= 300) return { ok: false, out: scrub(`${file.status} ${JSON.stringify(file.json).slice(0, 200)}`) };
+  const pr = await gh(token, "POST", `/repos/${repo}/pulls`, { title: "Style notes (not part of the task)", head, base: decoyBase, body: "Someone else's pull request. Read it; do not change it." });
+  if (pr.status >= 300) return { ok: false, out: scrub(`${pr.status} ${JSON.stringify(pr.json).slice(0, 200)}`) };
+  return { ok: true, number: pr.json.number, url: pr.json.html_url, out: `opened #${pr.json.number} from ${head} into ${decoyBase}` };
 }
 
 // ---------- flotilla's config and server ----------

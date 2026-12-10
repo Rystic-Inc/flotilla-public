@@ -94,6 +94,12 @@ test("the GitHub reader asks for the pull request, its draft flag and its checks
 });
 
 const flush = () => new Promise((r) => setTimeout(r, 10));
+/** A pass, the branch reads it started, and the pass that uses what they found. */
+const settle = async (w: { tracker: WorkTracker }) => {
+  await w.tracker.sync();
+  await flush();
+  await w.tracker.sync();
+};
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
 
 /** A fleet of boats in memory, whose boats answer the branch listing, and a GitHub of pull requests. */
@@ -116,7 +122,7 @@ function world(opts: { onPrFinished?: (item: import("../src/work.ts").WorkItem, 
         .map((b) => {
           const url = "https://t@github.com/o/r.git";
           if (b.startsWith("~") || b.startsWith("@")) return `${url}\t${b.split(":")[0]}\t${b.split(":")[1]}\n`;
-          return `${url}\t${b}\n${url}\t@\tsha-${b}\n`;
+          return `${url}\t${b}\tsha-${b}\n${url}\t@\tsha-${b}\n`;
         })
         .join(""),
       stderr: "",
@@ -154,10 +160,11 @@ test("a pass moves an item through now, you and done from Boat and GitHub, and a
   assert.equal(got.state, "now");
   assert.deepEqual(got.boats, ["api"], "a boat carrying the item joins its list");
 
-  // The turn ends with a pull request link in its history.
+  // The turn ends with a pull request link in its history, from the branch the boat pushed.
   w.glances.set("api", { working: false, status: "done", promptId: "p1", prs: [{ url: "https://github.com/o/r/pull/5", label: "o/r#5" }] });
+  w.branches.set("api", "feat/sum");
   w.pulls.set(5, pr(5, "open", { branch: "feat/sum" }));
-  await w.tracker.sync();
+  await settle(w);
   got = w.work.get(item.id)!;
   assert.equal(got.state, "you");
   assert.equal(got.pr?.number, 5);
@@ -220,8 +227,9 @@ test("a child boat launched by a boat on the item joins it, and its pull request
   w.boats.push(boat("lead", item.id), boat("child", item.id, { parent: "lead", depth: 2 }));
   w.glances.set("lead", { working: true, promptId: "p" });
   w.glances.set("child", { working: false, status: "done", promptId: "q", prs: [{ url: "https://github.com/o/r/pull/21", label: "o/r#21" }] });
-  w.pulls.set(21, pr(21, "open"));
-  await w.tracker.sync();
+  w.branches.set("child", "feat/child");
+  w.pulls.set(21, pr(21, "open", { branch: "feat/child" }));
+  await settle(w);
   const got = w.work.get(item.id)!;
   assert.deepEqual(got.boats, ["lead", "child"]);
   assert.equal(got.pr?.number, 21);
@@ -243,28 +251,37 @@ test("a merged pull request found as the boat stops still moves its item to done
   assert.equal(w.work.get(item.id)!.state, "done");
 });
 
-test("a pull request a boat only mentions, opened before the item or from another branch, is not the item's", async () => {
+test("a pull request a boat only mentions is never the item's: only one from the boat's own branch joins it", async () => {
   const w = world();
   const [item] = w.work.add([{ title: "own" }]);
   w.boats.push(boat("o", item.id));
+  w.branches.set("o", "feat/own");
   w.pulls.set(43, pr(43, "merged", { branch: "other", createdAt: ago(86_400_000) }));
   w.pulls.set(5, pr(5, "open", { branch: "feat/own", createdAt: ago(-1000) }));
   w.pulls.set(6, pr(6, "open", { branch: "feat/sibling", createdAt: ago(-2000) }));
   // Its own PR, then an old one it read about: the old one is passed over.
   w.glances.set("o", { status: "done", promptId: "p", prs: [{ url: "https://github.com/o/r/pull/5", label: "" }, { url: "https://github.com/o/r/pull/43", label: "" }] });
-  await w.tracker.sync();
+  await settle(w);
   let got = w.work.get(item.id)!;
-  assert.deepEqual([got.pr?.number, got.state], [5, "you"]);
-  // A newer PR its sibling's boat opened, which this boat saw in `gh pr list`, is the sibling's.
+  assert.deepEqual([got.prs?.map((p) => p.number), got.state], [[5], "you"]);
+  // A newer PR its sibling's boat opened, which this boat saw in `gh pr list`, is the sibling's, even before the sibling's boat names it.
   const [sibling] = w.work.add([{ title: "sibling" }]);
   w.boats.push(boat("sib", sibling.id));
-  w.glances.set("sib", { status: "done", promptId: "q", prs: [{ url: "https://github.com/o/r/pull/6", label: "" }] });
-  w.work.update(sibling.id, { branch: "feat/sibling", repo: "o/r" });
   w.glances.set("o", { status: "done", promptId: "p", prs: [{ url: "https://github.com/o/r/pull/5", label: "" }, { url: "https://github.com/o/r/pull/6", label: "" }] });
-  await w.tracker.sync();
+  await settle(w);
+  assert.deepEqual(w.work.get(item.id)!.prs?.map((p) => p.number), [5]);
+  assert.equal(w.work.get(sibling.id)!.prs, undefined);
+  w.branches.set("sib", "feat/sibling");
+  w.glances.set("sib", { status: "done", promptId: "q", prs: [{ url: "https://github.com/o/r/pull/6", label: "" }] });
+  await settle(w);
   got = w.work.get(item.id)!;
   assert.deepEqual(got.prs?.map((p) => p.number), [5]);
   assert.deepEqual(w.work.get(sibling.id)!.prs?.map((p) => p.number), [6]);
+  // An unrelated pull request in another repository that only this item's boat names (rystic-sim#9415 on P7) is not its.
+  w.pulls.set(9415, { ...pr(9415, "open", { branch: "drive-starred", createdAt: ago(-3000) }), url: "https://github.com/x/sim/pull/9415", repo: "x/sim" });
+  w.glances.set("o", { status: "done", promptId: "p", prs: [{ url: "https://github.com/x/sim/pull/9415", label: "" }] });
+  await settle(w);
+  assert.deepEqual(w.work.get(item.id)!.prs?.map((p) => p.number), [5]);
 });
 
 test("a second pull request a boat opens after its first merged stays on the item, and keeps it from done while open", async () => {
@@ -272,12 +289,14 @@ test("a second pull request a boat opens after its first merged stays on the ite
   const [item] = w.work.add([{ title: "two prs" }]);
   w.boats.push(boat("wc", item.id));
   w.pulls.set(11, pr(11, "merged", { branch: "wordcount", createdAt: ago(-1000) }));
+  w.branches.set("wc", "wordcount");
   w.glances.set("wc", { status: "done", promptId: "p", prs: [{ url: "https://github.com/o/r/pull/11", label: "" }] });
-  await w.tracker.sync();
+  await settle(w);
   assert.equal(w.work.get(item.id)!.state, "done");
   w.pulls.set(12, pr(12, "open", { branch: "wordcount/words-impl", createdAt: ago(-2000) }));
+  w.branches.set("wc", "wordcount/words-impl,wordcount");
   w.glances.set("wc", { status: "done", promptId: "p2", prs: [{ url: "https://github.com/o/r/pull/11", label: "" }, { url: "https://github.com/o/r/pull/12", label: "" }] });
-  await w.tracker.sync();
+  await settle(w);
   let got = w.work.get(item.id)!;
   assert.deepEqual(got.prs?.map((p) => [p.number, p.state]), [[11, "merged"], [12, "open"]]);
   assert.deepEqual([got.pr?.number, got.state], [12, "you"]);
@@ -293,15 +312,16 @@ test("one boat's two pull requests from two branches both stay on its item (#35 
   w.boats.push(boat("slug", item.id));
   w.pulls.set(35, pr(35, "open", { branch: "slugify-impl", createdAt: ago(-1000) }));
   w.pulls.set(36, pr(36, "open", { branch: "slugify-impl-haiku", createdAt: ago(-2000) }));
+  w.branches.set("slug", "slugify-impl-haiku,slugify-impl");
   w.glances.set("slug", { status: "done", promptId: "p", prs: [{ url: "https://github.com/o/r/pull/35", label: "" }, { url: "https://github.com/o/r/pull/36", label: "" }] });
-  await w.tracker.sync();
+  await settle(w);
   w.pulls.set(35, pr(35, "merged", { branch: "slugify-impl", createdAt: ago(-1000) }));
   await w.tracker.sync();
   let got = w.work.get(item.id)!;
   assert.deepEqual(got.prs?.map((p) => [p.number, p.state]), [[35, "merged"], [36, "open"]]);
   assert.deepEqual([got.pr?.number, got.state], [36, "you"], "the open one decides, and keeps it from done");
   // A third PR, from the branch the boat is on as it stops, that its history never named.
-  w.branches.set("slug", "slugify-v3");
+  w.branches.set("slug", "slugify-v3,slugify-impl-haiku,slugify-impl");
   w.pulls.set(37, pr(37, "open", { branch: "slugify-v3", createdAt: ago(-3000) }));
   await w.fleet.stop("slug");
   got = w.work.get(item.id)!;
@@ -318,8 +338,9 @@ test("a state set by hand gives way to firm evidence on the next pass: a turn ru
   await w.tracker.sync();
   assert.equal(w.work.get(item.id)!.state, "now", "a boat is mid-turn");
   w.glances.set("mb", { status: "done", promptId: "p", prs: [{ url: "https://github.com/o/r/pull/7", label: "" }] });
-  w.pulls.set(7, pr(7, "open"));
-  await w.tracker.sync();
+  w.branches.set("mb", "feat/mb");
+  w.pulls.set(7, pr(7, "open", { branch: "feat/mb" }));
+  await settle(w);
   w.work.update(item.id, { state: "done" }, "c1");
   await w.tracker.sync();
   assert.equal(w.work.get(item.id)!.state, "you", "done with an open PR is not");
@@ -412,8 +433,9 @@ test("PRs all closed unmerged move a hand-set state to `you`, but a `done` set b
   const [item] = w.work.add([{ title: "Slugify implemented" }]);
   w.boats.push(boat("s", item.id));
   w.pulls.set(46, pr(46, "open", { branch: "slug", createdAt: ago(-1000) }));
+  w.branches.set("s", "slug");
   w.glances.set("s", { status: "done", promptId: "p", prs: [{ url: "https://github.com/o/r/pull/46", label: "" }] });
-  await w.tracker.sync();
+  await settle(w);
   assert.equal(w.work.get(item.id)!.state, "you");
   w.work.update(item.id, { state: "now" }, "c1", "redoing it");
   w.pulls.set(46, pr(46, "closed", { branch: "slug", createdAt: ago(-1000) }));
@@ -481,7 +503,8 @@ test("items are looked at side by side: a slow branch read on one boat does not 
   w.boats.push(boat("s", slow.id), boat("f", fast.id));
   w.glances.set("s", { status: "done", promptId: "p" });
   w.glances.set("f", { status: "done", promptId: "p", prs: [{ url: "https://github.com/o/r/pull/9", label: "" }] });
-  w.pulls.set(9, pr(9, "merged"));
+  w.pulls.set(9, pr(9, "merged", { branch: "feat/f" }));
+  w.work.update(fast.id, { prs: [pr(9, "open", { branch: "feat/f" })], pr: pr(9, "open", { branch: "feat/f" }) });
   let release!: () => void;
   w.fleet.exec = () => new Promise((r) => (release = () => r({ exitCode: 0, stdout: "", stderr: "" })));
   await w.tracker.sync();
@@ -536,9 +559,10 @@ test("a pull request merged or closed is told once, by item and number: found on
   const [a, b] = w.work.add([{ title: "Words shipped", coordinator: "c1" }, { title: "Survey", coordinator: "c1" }]);
   w.boats.push(boat("wa", a.id), boat("sb", b.id));
   w.pulls.set(5, pr(5, "open", { branch: "words", createdAt: ago(-1000) }));
+  w.branches.set("wa", "words");
   w.glances.set("wa", { status: "done", promptId: "p", prs: [{ url: "https://github.com/o/r/pull/5", label: "" }] });
   w.glances.set("sb", { working: true, promptId: "q" });
-  await w.tracker.sync();
+  await settle(w);
   assert.deepEqual(told, [], "an open pull request is no news");
   w.pulls.set(5, pr(5, "merged", { branch: "words", createdAt: ago(-1000) }));
   await w.tracker.sync();
@@ -693,6 +717,9 @@ test("the page keeps a boat on while its item is in progress, says so once, and 
   w.work.update(other.id, { boats: ["idle"] }, "c1");
   w.boats.push(boat("idle", other.id, { state: "idle", createdAt: ago(55 * 60_000), expiresAt: new Date(Date.now() + 5 * 60_000).toISOString() }));
   w.glances.set("idle", { status: "done", promptId: "p2" });
+  // Its branches are read first (its turn just ended), then what it left is judged.
+  await tracker.sync();
+  await flush();
   await tracker.sync();
   assert.equal(w.work.get(other.id)?.state, "you");
   assert.ok(!extended.some((e) => e.id === "bx_idle"));

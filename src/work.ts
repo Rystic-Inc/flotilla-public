@@ -48,6 +48,19 @@ export interface PullRequest {
   head?: string;
 }
 
+/** A branch a boat of an item pushed its own commits to. */
+export interface BoatBranchRecord {
+  /** `owner/name` on GitHub. */
+  repo: string;
+  branch: string;
+  /** The boat that pushed it. */
+  boat: string;
+  /** When that boat was made, or the item planned if later (ms): a pull request opened before then is not its. */
+  since?: number;
+  /** The boat's own commits seen at the branch's tip, newest last: a pull request from the branch is its only with one of these as its head. */
+  heads?: string[];
+}
+
 /** A review left on a pull request, as GitHub reports it. */
 export interface PrReview {
   id: number;
@@ -88,6 +101,17 @@ export interface WorkItem {
   pr?: PullRequest;
   /** Every pull request its boats opened, oldest first; `pr` is one of them. */
   prs?: PullRequest[];
+  /**
+   * The git branches its boats pushed their own commits to, as read from each boat: a pull request
+   * joins the item only from one of these, so a branch keeps finding its pull request after the boat is gone.
+   */
+  boatBranches?: BoatBranchRecord[];
+  /**
+   * Each finished pull request (by URL) and the state its coordinator was told it ended in. Kept with the
+   * item, so a merge another process recorded (`flotilla stop` at a terminal) is still told by the page.
+   * Unset on an item from before it was kept: its pull requests finished then count as told.
+   */
+  told?: Record<string, "merged" | "closed">;
   notes?: string;
   history: StateChange[];
   createdAt: number;
@@ -115,6 +139,10 @@ export interface ItemChange {
   repo?: string;
   pr?: PullRequest;
   prs?: PullRequest[];
+  /** Branches its boats pushed, added to the ones it has. */
+  boatBranches?: BoatBranchRecord[];
+  /** The finished pull requests its coordinator has been told of (replaces the record). */
+  told?: Record<string, "merged" | "closed">;
   /** What flotilla's evidence says, recorded without moving the state (a hand-set state it does not override). */
   derived?: WorkState;
   /** Boats to add to its list. */
@@ -274,8 +302,30 @@ export class WorkStore {
     if (change.notes !== undefined) set("notes", change.notes.trim());
     set("branch", change.branch);
     set("repo", change.repo);
+    // An item from before told was kept takes the pull requests it had finished as told, the first time its pull requests change.
+    if ((change.prs || change.pr) && item.told === undefined && change.told === undefined) {
+      const was = item.prs?.length ? item.prs : item.pr ? [item.pr] : [];
+      item.told = Object.fromEntries(was.filter((p) => p.state !== "open").map((p) => [p.url, p.state as "merged" | "closed"]));
+      changed = true;
+    }
     set("pr", change.pr);
     set("prs", change.prs);
+    set("told", change.told);
+    for (const b of change.boatBranches ?? []) {
+      const list = item.boatBranches ?? [];
+      const at = list.findIndex((x) => x.repo === b.repo && x.branch === b.branch && x.boat === b.boat);
+      if (at < 0) {
+        item.boatBranches = [...list, { ...b, ...(b.heads ? { heads: b.heads.slice(-10) } : {}) }];
+        changed = true;
+        continue;
+      }
+      // The same branch read again: its new tips join the ones seen.
+      const was = list[at];
+      const heads = [...new Set([...(was.heads ?? []), ...(b.heads ?? [])])].slice(-10);
+      if (JSON.stringify(heads) === JSON.stringify(was.heads ?? [])) continue;
+      item.boatBranches = list.map((x, i) => (i === at ? { ...x, heads } : x));
+      changed = true;
+    }
     for (const b of change.boats ?? []) {
       if (!item.boats.includes(b)) {
         item.boats.push(b);
@@ -304,11 +354,91 @@ export class WorkStore {
     return structuredClone(item);
   }
 
+  /**
+   * Records that the item's coordinator is told these pull requests ended, and forgets the told end of
+   * ones open again. Returns the URLs newly recorded: each end is told once, by whichever process asks
+   * first. An item from before told was kept records nothing.
+   */
+  markTold(id: string, ended: { url: string; state: "merged" | "closed" }[], reopened: string[] = []): string[] {
+    return this.locked(() => {
+      const item = this.items.get(id);
+      if (!item || item.told === undefined) return [];
+      const told = { ...item.told };
+      const fresh: string[] = [];
+      for (const e of ended) {
+        if (told[e.url] === e.state) continue;
+        told[e.url] = e.state;
+        fresh.push(e.url);
+      }
+      let changed = fresh.length > 0;
+      for (const u of reopened) {
+        if (!told[u]) continue;
+        delete told[u];
+        changed = true;
+      }
+      if (changed) {
+        item.told = told;
+        this.save();
+      }
+      return fresh;
+    });
+  }
+
   remove(id: string): void {
     this.locked(() => {
       if (this.items.delete(id)) this.save();
     });
   }
+}
+
+/** Every pull request an item has; an item from before there could be several has one in `pr`. */
+export function prsOfItem(item: Pick<WorkItem, "pr" | "prs">): PullRequest[] {
+  return item.prs?.length ? item.prs : item.pr ? [item.pr] : [];
+}
+
+/** The pull request that decides an item's state: the newest open one, else the newest merged, else the newest closed. */
+export function decidingPr(prs: PullRequest[]): PullRequest | undefined {
+  const newest = (state: PullRequest["state"]) =>
+    prs.filter((p) => p.state === state).sort((x, y) => (x.createdAt ?? "").localeCompare(y.createdAt ?? "") || x.number - y.number).at(-1);
+  return newest("open") ?? newest("merged") ?? newest("closed");
+}
+
+/** An open pull request that waits on no one: a draft (its boat or coordinator finishes it), or one that merges itself with no check failing. */
+export function waitsOnNoOne(pr: PullRequest): boolean {
+  return pr.state === "open" && Boolean(pr.draft || (pr.automerge && pr.checks !== "failing"));
+}
+
+/**
+ * What GitHub says against the state an item has, from its pull requests as last read: one merged and none
+ * open is done; an open one is never done or not started, and a draft, or one that merges itself with no
+ * check failing, does not wait on the person; pull requests all closed unmerged are not "not started".
+ * `working` is whether a boat of the item has a turn running. Undefined when they say nothing against it.
+ */
+export function prTruth(item: Pick<WorkItem, "state" | "pr" | "prs">, working = false): { state: WorkState; why: string; at?: number } | undefined {
+  const prs = prsOfItem(item);
+  const pr = decidingPr(prs);
+  if (!pr) return undefined;
+  const at = (iso?: string) => (iso && Number.isFinite(Date.parse(iso)) ? Date.parse(iso) : undefined);
+  if (pr.state === "merged") return item.state === "done" ? undefined : { state: "done", why: `pull request #${pr.number} merged`, at: at(pr.mergedAt) };
+  if (pr.state === "open") {
+    const why = pr.draft ? `pull request #${pr.number} is a draft` : pr.automerge && pr.checks !== "failing" ? `pull request #${pr.number} merges itself once its checks pass` : `pull request #${pr.number} is open for review`;
+    if (item.state === "done" || item.state === "left") return { state: working || waitsOnNoOne(pr) ? "now" : "you", why, at: at(pr.createdAt) };
+    if (item.state === "you" && waitsOnNoOne(pr)) return { state: "now", why, at: at(pr.createdAt) };
+    return undefined;
+  }
+  // Closed without merging is not finished, and not unstarted either; a `done` set after it (the work dropped) holds.
+  if (item.state === "left") return { state: "you", why: `pull request #${pr.number} closed without merging`, at: at(pr.closedAt) };
+  return undefined;
+}
+
+/**
+ * The item as it reads now: its state as GitHub has it (`prTruth`), with the change as the newest line of its
+ * history, so a box, its hover and what waits on the person all say the same. The item itself when they agree.
+ */
+export function asRead(item: WorkItem, working = false): WorkItem {
+  const t = prTruth(item, working);
+  if (!t) return item;
+  return { ...item, state: t.state, history: [...item.history, { at: t.at ?? item.updatedAt, from: item.state, to: t.state, by: "flotilla", why: `${t.why} (GitHub)` }] };
 }
 
 /**

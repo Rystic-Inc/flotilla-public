@@ -129,13 +129,21 @@ export function truthChanges(truth: TruthReading[]): Map<string, number[]> {
     out.set(key, list);
   };
   for (const r of [...truth].sort((a, b) => a.at - b.at)) {
-    if (!r.boat.error) note("boat:running", busyWorkers(r) > 0 ? "some" : "none", r.at);
+    if (!r.boat.error) {
+      note("boat:running", busyWorkers(r) > 0 ? "some" : "none", r.at);
+      for (const s of r.boat.sandboxes) if (s.role !== "coordinator") note(`boat:${s.id}`, `${isAlive(s) ? s.agent : "gone"}`, r.at);
+    }
+    // What GitHub says of an open PR's checks, draft flag and auto-merge changes with no timestamp of its own: when a reading saw it.
+    if (!r.github.error) for (const p of r.github.prs) if (p.state === "open") note(`pr:${p.number}:open`, `${p.checks ?? "-"}/${p.draft}/${Boolean(p.automerge)}`, r.at);
   }
   // A PR changes when GitHub says it did.
+  const any: number[] = [];
   for (const p of latestPrs(truth) ?? []) {
     const times = [p.createdAt, p.mergedAt ?? p.closedAt].filter((t): t is string => Boolean(t)).map(Date.parse);
     out.set(`pr:${p.number}`, times.sort((a, b) => a - b));
+    any.push(...times);
   }
+  out.set("pr:any", any.sort((a, b) => a - b));
   return out;
 }
 
@@ -143,6 +151,45 @@ function inGrace(changes: Map<string, number[]>, key: string, at: number, window
   const times = (changes.get(key) ?? []).filter((t) => t <= at);
   if (!times.length) return false;
   return at - times[times.length - 1] < windowS * 1000;
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** The word an open PR's box shows for its checks: `#N failing`, `#N checks` or `#N green`. */
+const checksWord = (r: string, n: number) => new RegExp(`#${n}(?!\\d)\\s+(failing|checks|green|draft)\\b`).exec(r)?.[1];
+/** The PRs an item's hover names as its own ("Pull request #N", "Also pull request #N"). */
+const hoverPrs = (t: string) => [...t.matchAll(/^(?:Also pull request|Pull request) #(\d+) /gm)].map((m) => Number(m[1]));
+
+/**
+ * The wrong states seen on the tree in December, each judged against GitHub (RYS-10039):
+ * - a box that says `#N failing` while GitHub has its checks queued or running, or green while one fails;
+ * - an open draft, or one that merges itself with no check failing, on an item that waits on the person;
+ * - an item that says it was left "with no pull request" while it has a PR GitHub has, open or merged;
+ * - a PR GitHub does not have on the run's base named in an item's hover as its own (one from elsewhere).
+ */
+function prTruths(items: TreeItem[], prs: TruthPr[], known: Set<number>, add: (key: string, message: string) => void): Mismatch[] {
+  for (const p of prs) {
+    const { byR, byT } = itemsForPr(items, p.number);
+    const it = byR[0];
+    if (p.state === "open" && it) {
+      const word = checksWord(it.r ?? "", p.number);
+      if (p.checks !== undefined && word === "failing" && p.checks !== "failing") add(`pr:${p.number}:open`, `PR #${p.number}'s checks are ${p.checks ?? "none"} on GitHub; "${it.l}" says failing`);
+      if (p.checks === "failing" && word === "green") add(`pr:${p.number}:open`, `PR #${p.number} has a failing check on GitHub; "${it.l}" says green`);
+    }
+    // The item the PR is on, by its right column or its hover: a draft or a PR set to merge itself waits on no one.
+    const on = byR[0] ?? byT[0];
+    if (p.state === "open" && on && on.s === "you" && (p.draft || (p.automerge && p.checks !== "failing"))) {
+      add(`pr:${p.number}:open`, `PR #${p.number} is ${p.draft ? "a draft" : "set to merge itself"} on GitHub; "${on.l}" waits on the person ("${on.r}")`);
+    }
+    if (p.state !== "closed") {
+      for (const i of [...byR, ...byT]) {
+        if (/with no pull request/.test(i.t.split("\n").slice(0, 4).join("\n"))) add(`pr:${p.number}`, `"${i.l}" says it was left with no pull request; PR #${p.number} is ${p.state} on GitHub`);
+      }
+    }
+  }
+  for (const i of items) {
+    for (const n of hoverPrs(i.t)) if (!known.has(n)) add(`pr:${n}`, `the hover of "${i.l}" names #${n} as its pull request, but GitHub has no PR #${n} into the run's base branch`);
+  }
+  return [];
 }
 
 /** What is wrong with one snapshot against the truth at that moment. */
@@ -197,8 +244,22 @@ export function compareSnapshot(snap: TreeSnapshot, truth: TruthReading, changes
         if (!known.has(n)) add(`pr:${n}`, `the tree shows #${n} on "${i.l}", but GitHub has no PR #${n} into the run's base branch`);
       }
     }
+    out.push(...prTruths(items, truth.github.prs, known, add));
   }
   if (!truth.boat.error) {
+    // A boat mid-turn on Boat is never listed in a hover as gone or stopped.
+    for (const sb of truth.boat.sandboxes.filter((x) => x.role !== "coordinator" && isAlive(x) && x.agent === "busy")) {
+      const name = sb.labels["flotilla.name"] || sb.name;
+      const shown = items.find((i) => new RegExp(`(^|[\\s,:])${escapeRe(name)} \\((gone|stopped|archived|deleted)`, "m").test(i.t));
+      if (shown) add(`boat:${sb.id}`, `${name} is mid-turn on Boat; "${shown.l}" lists it as ${/\((gone|stopped|archived|deleted)/.exec(shown.t.slice(shown.t.indexOf(name)))?.[1]}`);
+    }
+    // A goal shown met while an item serving it is not done.
+    for (const o of treeOwners(snap.body) ?? []) {
+      for (const g of (Array.isArray(o?.goals) ? o.goals : []).filter((x: any) => x?.cls === "goalmet")) {
+        const open = items.filter((i) => i.owner === str(o.label ?? o.id) && i.goal === str(g.label) && i.branch !== "Goal" && i.s !== "done");
+        if (open.length) out.push({ at: snap.at, key: `goal:${g.label}`, message: `the goal "${g.label}" shows met while ${open.map((i) => `"${i.l}" is ${i.s}`).join(", ")}`, inGrace: inGrace(changes, "pr:any", snap.at) });
+      }
+    }
     const busy = busyWorkers(truth);
     const running = items.filter(isRunning).length;
     // A tree ahead of the recorder: the next Boat reading (within one interval) agrees with it.
@@ -236,7 +297,15 @@ export function timing(snapshots: TreeSnapshot[], truth: TruthReading[], events:
   const snaps = [...snapshots].sort((a, b) => a.at - b.at);
   const firstSeen = (from: number, pred: (items: TreeItem[], s: TreeSnapshot) => boolean) =>
     snaps.find((s) => s.at >= from && s.status === 200 && treeOwners(s.body) && pred(flattenTree(s.body), s))?.at ?? null;
-  const push = (event: string, key: string, at: number | null, seen: number | null, why?: string) => {
+  // Something that happened while the driver had the page stopped on purpose is timed from when it came back.
+  const down: [number, number][] = [];
+  for (const e of [...events].sort((a, b) => a.at - b.at)) {
+    if (e.kind === "server-stop") down.push([e.at, Infinity]);
+    if (e.kind === "server-start" && down.length && down[down.length - 1][1] === Infinity) down[down.length - 1][1] = e.at;
+  }
+  const clock = (at: number): number => down.find(([from, to]) => from <= at && at < to)?.[1] ?? at;
+  const push = (event: string, key: string, truthAt: number | null, seen: number | null, why?: string) => {
+    const at = truthAt == null ? null : clock(truthAt);
     const lag = at != null && seen != null ? Math.round((seen - at) / 1000) : null;
     const ok = lag != null && lag <= windowS;
     out.push({ event, key, truthAt: at, seenAt: seen, lagSeconds: lag, ok, ...(ok ? {} : { why: why ?? (seen == null ? "never shown on the tree" : `shown after ${lag}s`) }) });
@@ -367,9 +436,12 @@ export function closedUnmergedParts(prs: TruthPr[]): number {
   return countParts(prs.filter((x) => x.state === "closed" && !live.some((l) => samePart(l, x))));
 }
 
-/** Parts of the task with a PR still open: several open PRs on one part (a boat's retries) count once. */
+/**
+ * Parts of the task with a PR still open that waits on the person: several open PRs on one part (a boat's retries)
+ * count once, and a draft, or one that merges itself with no check failing, waits on no one.
+ */
 export function openParts(prs: TruthPr[]): number {
-  return countParts(prs.filter((p) => p.state === "open"));
+  return countParts(prs.filter((p) => p.state === "open" && !p.draft && !(p.automerge && p.checks !== "failing")));
 }
 
 /** Two PRs do the same part when they share a head branch or (with files read) a changed file. */

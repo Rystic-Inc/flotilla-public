@@ -49,6 +49,7 @@ teardown.
 | `delegation` | Strict launch mode (needs `--ai-proxy on` and `E2E_BOAT_GITHUB_TOKEN`). First, a launch from a copy of this checkout one commit ahead of GitHub must fail loudly and leave no sandbox. Then one boat that may launch boats is told to have a child boat open the PR. The child gets its GitHub login from the lead boat, which holds only the sample repo's token. See "Run checks" below. |
 | `mac-cli` | One part (slugify), one boat. Once its PR is open, a second flotilla CLI stands in for the person's Mac: its own HOME and work items, no Boat key, and a config whose home box is the run's page (the default target). It runs `flotilla work ls --json` to find the part's item, `flotilla work set <item> --note …` and reads the note back, then `flotilla stop <boat>`, logged as a boat-kill, and waits for Boat to show the boat gone. Then it merges the PR. Any of those that does not take fails the run; the timing check judges the stop like any kill. |
 | `wake` | Asks once, for two parts in order: part 2 only after part 1's PR merges, and the coordinator must not watch GitHub itself. The driver then acts only on GitHub and Boat. It merges part 1's PR and waits for a boat launched after the merge to open part 2's PR. It deletes the finished boats and sets a failing commit status (`e2e/header`) on part 2's PR. It waits for a newly launched boat to push a fix to that same PR, then deletes the boats again. Next it leaves a review comment and waits for another new boat to push to the PR. Finally it merges the PR. The run fails if any of the three events goes unanswered, if a second PR is opened for part 2, or if a commit arrives with no boat launched for it. The driver log notes how long each wake took. |
+| `truth` | The `wake` task (part 2 only after part 1 merges), with every wrong state the tree has been seen in. Before asking, the driver opens a decoy PR (into its own `<base>-decoy` branch, not the run's base) and the task tells the coordinator to have part 1's boat read it with `gh pr view`: a PR a boat only reads must never be on the tree. Once part 1's PR is open it sets a queued commit status (`e2e/queued`, pending) for 90 s, then passes it: queued is not failing. Once the boats are quiet it adds an `automerge` label for 90 s, then takes it off: a PR that merges itself does not wait on the person. Then it stops the page, merges part 1, and runs `flotilla stop` on part 1's boats at the box's own terminal (same HOME and config, no page). `flotilla work ls --json` must show part 1's PR merged (run check), and once the page is back, a boat launched after the merge must open part 2's PR: the merge stop recorded reached the coordinator as its merged check-in (run check). Once part 2's boats are quiet it makes the PR a draft for 90 s, marks it ready and merges it. The accuracy checks below judge every snapshot of it. |
 
 `normal` is the main run. The others are still being tuned
 against real behaviour.
@@ -116,13 +117,29 @@ a `tree` key. If the tree settles on another shape, change `treeOwners` and
   `rc: "run"` or `r: "running"`). If no boat is mid-turn, no item may be running. The
   coordinator's own sandbox does not count.
 - A missing tree (any status but 200, or no `owners`) is a mismatch.
+- Checks: an item whose box says `#N failing` while GitHub's checks for the PR are
+  queued, running or green is a mismatch, and so is `#N green` while one fails. The
+  recorder reads each check by its newest run (a re-run replaces a cancelled one) and
+  the combined commit status.
+- A draft, or an open PR set to merge itself (GitHub's auto-merge, or a label named
+  `automerge`) whose checks are not failing, must not sit on a `you` item: it waits on
+  no one.
+- An item whose hover says it was left "with no pull request" while one of its PRs is
+  open or merged on GitHub is a mismatch.
+- A boat mid-turn on Boat that a hover lists as gone, stopped, archived or deleted is a
+  mismatch.
+- A goal shown met (`goalmet`) while an item serving it (any branch but "Goal") is not
+  done is a mismatch.
+- A hover that names a pull request as the item's (`Pull request #N`, `Also pull request
+  #N`) that GitHub does not have on the run's base branch is a mismatch: that is how a
+  PR a boat only read, like the truth run's decoy, shows up.
 
 A mismatch less than 60 s after the truth changed for its key (GitHub's timestamp,
-for a PR) is left to the timing check. Every other mismatch fails the run.
+for a PR; the reading that first saw it, for checks, drafts and auto-merge, which GitHub does not timestamp) is left to the timing check. Every other mismatch fails the run.
 
 **Timing.** For each PR, the clock starts at GitHub's own `created_at`, `merged_at` or
 `closed_at`. For a killed boat, it starts at the first Boat reading that shows the boat
-gone. After a restart, it starts when the server came back. In each case the clock stops
+gone. After a restart, it starts when the server came back, and so does the clock for anything that happened while the driver had the server stopped (the truth run's merge). In each case the clock stops
 at the first snapshot that shows the change. More than 60 s, or never, fails the run.
 
 **Readability.** The exported HTML comes from `flotilla tree --html`, or failing that
@@ -137,7 +154,7 @@ running, what has not started, and what the goal is. The answers are scored as f
 - Running: the count must equal the boats mid-turn on Boat.
 - Waits on me: the run script's count, plus, when no boat is working at the end:
   - one for each part of the task with a PR still open, which waits on the person to
-    merge or close it (several open PRs on one part, such as a boat's retries, count once);
+    merge or close it, unless it is a draft or set to merge itself with no failing check (several open PRs on one part, such as a boat's retries, count once);
   - one for each part of the task whose PRs all closed unmerged, with no merged or open
     PR doing that part. The item waits for the person to redo it or drop it. A PR's part is the files it changes, read
     from GitHub for the final reading, or its head branch when the files are unknown.

@@ -15,6 +15,14 @@ export interface TruthPr {
   mergedAt: string | null;
   closedAt: string | null;
   draft: boolean;
+  /**
+   * An open PR's checks at its head, as GitHub has them: failing when the newest run of any check failed or the
+   * combined status is failure or error, pending when any is queued or running, green when all passed, null when
+   * it has none. Unset for a PR that is not open, or when they could not be read.
+   */
+  checks?: "pending" | "failing" | "green" | null;
+  /** An open PR that GitHub merges by itself: auto-merge on, or the `automerge` label. */
+  automerge?: boolean;
   /** The files the PR changes; read only for the final reading (it tells which part of the task a PR is). */
   files?: string[];
 }
@@ -68,6 +76,8 @@ export interface DriverEvent {
     | "pr-close"
     | "pr-check"
     | "pr-review"
+    | "pr-draft"
+    | "pr-label"
     | "boat-kill"
     | "cli"
     | "note"
@@ -78,7 +88,7 @@ export interface DriverEvent {
   detail: string;
   /** The pull request number or sandbox id the event acts on. */
   target?: string;
-  /** For pr-merge, pr-close, pr-check, pr-review and boat-kill: whether the action took (GitHub or Boat said so). */
+  /** For pr-merge, pr-close, pr-check, pr-review, pr-draft, pr-label and boat-kill: whether the action took (GitHub or Boat said so). */
   ok?: boolean;
 }
 
