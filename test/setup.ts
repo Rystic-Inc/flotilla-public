@@ -7,6 +7,8 @@ import { join } from "node:path";
 process.env.FLOTILLA_AUDIT_DIR ??= mkdtempSync(join(tmpdir(), "flotilla-test-audit-"));
 process.env.FLOTILLA_WORK ??= join(mkdtempSync(join(tmpdir(), "flotilla-test-work-")), "work.json");
 process.env.FLOTILLA_OPEN ??= join(mkdtempSync(join(tmpdir(), "flotilla-test-open-")), "open.json");
+// The relay state and the ids of the relay agents a test registers (kept beside it) stay out of the person's config.
+process.env.FLOTILLA_RELAY_STATE ??= join(mkdtempSync(join(tmpdir(), "flotilla-test-relay-")), "relay.json");
 
 // No test reaches a git remote or GitHub from a launch: a commit's place is unknown and no GitHub token
 // is limited. Imported only now, so the paths above are set before flotilla's modules read them.
