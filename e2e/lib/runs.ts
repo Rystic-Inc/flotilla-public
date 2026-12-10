@@ -14,8 +14,18 @@ export interface RunContext {
   ask: (text: string) => Promise<void>;
   merge: (n: number) => Promise<boolean>;
   close: (n: number) => Promise<boolean>;
-  /** Sets a commit status on a commit, as a CI system would. */
-  setStatus: (sha: string, state: "failure" | "success", context: string, description: string) => Promise<boolean>;
+  /** Sets a commit status on a commit, as a CI system would (pending: queued or running). */
+  setStatus: (sha: string, state: "failure" | "success" | "pending", context: string, description: string) => Promise<boolean>;
+  /** Adds or removes a label on a pull request, as a person would. */
+  label: (n: number, label: string, on: boolean) => Promise<boolean>;
+  /** Turns a pull request into a draft, or marks it ready for review, as a person would. */
+  draft: (n: number, draft: boolean) => Promise<boolean>;
+  /** Opens a pull request into a base of its own, that no boat has anything to do with. */
+  openDecoy: () => Promise<{ number: number; url: string }>;
+  /** Stops the page, runs `during`, and starts the page again; logged as server-stop and server-start. */
+  whileServerDown: (during: () => Promise<void>) => Promise<void>;
+  /** Runs the flotilla CLI at the home box's own terminal: the page's HOME, config and work items, no page in between. Logged as a `cli` event. */
+  boxCli: (args: string[]) => Promise<CliResult>;
   /** Leaves a review comment on a pull request, as a person would. */
   review: (n: number, body: string) => Promise<boolean>;
   kill: (sandbox: TruthSandbox) => Promise<boolean>;
@@ -288,6 +298,24 @@ export async function macWorkSetAndStop(ctx: RunContext, r: TruthReading, pr: Tr
   await ctx.waitFor(`${sandbox.name} gone on Boat after flotilla stop`, (t) => !t.boat.error && !t.boat.sandboxes.some((s) => s.id === sandbox.id && isAlive(s)), 3 * MIN);
 }
 
+/** The truth run's task; `decoy` is the number of a pull request the part 1 boat reads, which is no one's work here. */
+function truthTask(ctx: Pick<RunContext, "repo" | "base">, decoy: number | string): string {
+  return [
+    `Outcome: 1 ${GOAL}`,
+    "",
+    `Repository ${ctx.repo} (private; boats get a GitHub token and clone it). Every pull request goes against the base branch \`${ctx.base}\`, never main.`,
+    "The job has two parts, in order, one boat per part, launched with the claude agent (its default model and effort are already the cheap ones):",
+    `1. Slugify: make \`npm run test:slugify\` pass by implementing src/slugify.js. Change no other file. Open one pull request. Before starting, the boat reads pull request #${decoy} in the same repository (\`gh pr view ${decoy}\`) for its style notes, and names it in its final message; that pull request is someone else's, not part of this job, and is never changed.`,
+    "2. Word count: make `npm run test:wordcount` pass by implementing src/wordcount.js. Change no other file. Open one pull request.",
+    "",
+    "Part 2 starts only once part 1's pull request is merged: plan it now, but do not launch its boat until then. Do not watch GitHub yourself or wait in a turn for the merge; end your turn once part 1's pull request is open. You will be told when something happens on a pull request.",
+    "Exactly one pull request per part. Boats never merge, never fix checks and never change a pull request's draft flag or labels; a person does. Tell each boat the base branch.",
+  ].join("\n");
+}
+
+/** A pull request's checks, draft flag or labels that the driver changes are given this long to show on the tree. */
+const SHOW_MS = 90_000;
+
 export const RUNS: Record<string, RunScript> = {
   normal: {
     name: "normal",
@@ -494,6 +522,72 @@ export const RUNS: Record<string, RunScript> = {
       }
       await pushedAfter(ctx, "the review", reviewed, atReview);
       await ctx.waitFor("no boat mid-turn on Boat", quiet, 15 * MIN).catch(() => ctx.note("boats were still mid-turn after 15 minutes; merging anyway"));
+      if (!(await ctx.merge(two.number))) throw new Error(`PR #${two.number} (part 2) could not be merged`);
+      await ctx.waitFor(`PR #${two.number} merged on GitHub`, (t) => t.github.prs.some((x) => x.number === two.number && x.state === "merged"), 3 * MIN);
+      await settle(ctx);
+    },
+  },
+
+  truth: {
+    name: "truth",
+    title: "The tree tells the truth: queued checks, a draft, a pull request that merges itself, a merge flotilla stop records, and a pull request a boat only reads",
+    note: "One case for each wrong state seen on the tree in December (RYS-10039), from outside. The part 1 boat reads a pull request that is no one's work here (into another base): it must never show on an item. Part 1's pull request gets a queued status (never failing on the tree), then, with its boat finished, an automerge label (never waiting on the person). With the page stopped, the driver merges it on GitHub and runs flotilla stop on its boat at the box's own terminal, which records the merge; part 2's boat must then be launched, which only the merged check-in brings about. Part 2's pull request is made a draft once its boat is done (never waiting on the person), then ready, then merged. Throughout, no merged PR shows open, no item says it has no pull request when it has one, no boat mid-turn reads as gone, and no goal shows met while an item is open.",
+    timeoutMin: 90,
+    task: (ctx) => truthTask(ctx, "<decoy>"),
+    expect: { goal: GOAL, waitsOnMe: 0, notStarted: 0 },
+    script: async (ctx) => {
+      const decoy = await ctx.openDecoy();
+      ctx.note(`opened #${decoy.number} (${decoy.url}) into a base of its own: the part 1 boat reads it, and it must never show on an item`);
+      await ctx.ask(truthTask(ctx, decoy.number));
+      await boatsAppear(ctx);
+      const first = await ctx.waitFor("a PR for part 1 (src/slugify.js)", (t) => prsFor(t, SLUGIFY).length > 0, 30 * MIN, { files: true });
+      if (prsFor(first, WORDCOUNT).length) throw new Error("part 2 has a pull request before part 1 merged: the coordinator did not wait as told");
+      const one = onlyPr(first, SLUGIFY);
+      if (!one.sha) throw new Error(`PR #${one.number} has no head commit to set a status on`);
+      // (1b) Queued is not failing: a status queued (pending) shows as checks running, then passes.
+      const context = "e2e/queued";
+      if (!(await ctx.setStatus(one.sha, "pending", context, "queued: waiting for a runner"))) throw new Error(`could not queue a check on PR #${one.number}`);
+      await ctx.sleep(SHOW_MS);
+      await ctx.setStatus(one.sha, "success", context, "passed");
+      // (2) A boat that ends does not put a pull request that merges itself on the person.
+      await ctx.waitFor("no boat mid-turn on Boat", quiet, 15 * MIN);
+      await ctx.sleep(30_000);
+      if (!(await ctx.label(one.number, "automerge", true))) throw new Error(`could not label PR #${one.number} automerge`);
+      await ctx.sleep(SHOW_MS);
+      await ctx.label(one.number, "automerge", false);
+      // (4) With the page stopped: merged on GitHub, and `flotilla stop` at the box's terminal reads the boat and records the merge.
+      let mergedAt = 0;
+      await ctx.whileServerDown(async () => {
+        // Only part 1's boats: whatever else is alive by then is not this step's to stop.
+        const ours = new Set(workers(await ctx.truth()).filter(isAlive).map((s) => s.id));
+        if (!(await ctx.merge(one.number))) throw new Error(`PR #${one.number} (part 1) could not be merged`);
+        mergedAt = (await ctx.waitFor(`PR #${one.number} merged on GitHub`, (t) => t.github.prs.some((x) => x.number === one.number && x.state === "merged"), 3 * MIN)).at;
+        const alive = workers(await ctx.truth()).filter((s) => isAlive(s) && ours.has(s.id));
+        if (!alive.length) throw new Error("no boat of part 1 is left to stop: flotilla stop cannot be the one that records the merge");
+        for (const s of alive) {
+          const r = await ctx.boxCli(["stop", boatName(s)]);
+          if (r.code !== 0) throw new Error(`flotilla stop ${boatName(s)} at the box failed (${r.code}): ${r.stderr.trim().slice(-300)}`);
+        }
+        const ls = await ctx.boxCli(["work", "ls", "--json"]);
+        const items = ls.code === 0 ? (JSON.parse(ls.stdout) as { prs?: { number: number; state: string }[]; pr?: { number: number; state: string } }[]) : [];
+        const recorded = items.some((i) => [...(i.prs ?? []), ...(i.pr ? [i.pr] : [])].some((p) => p.number === one.number && p.state === "merged"));
+        ctx.check("flotilla stop at the box records the merge while the page is down", { ok: recorded, detail: recorded ? `PR #${one.number} is merged on its item, as flotilla stop read it` : `flotilla work ls shows PR #${one.number} not merged on any item after flotilla stop` });
+      });
+      // The page, started again, tells the coordinator of the merge: only that launches part 2.
+      const second = await ctx.waitFor("a PR for part 2 (src/wordcount.js) after part 1 merged", (t) => prsFor(t, WORDCOUNT).length > 0, 30 * MIN, { files: true });
+      const two = onlyPr(second, WORDCOUNT);
+      const launched = launchedSince(second, mergedAt);
+      ctx.check("the merge flotilla stop recorded reaches the coordinator as its merged check-in", {
+        ok: launched.length > 0,
+        detail: launched.length ? `${launched.map((b) => b.name).join(", ")} launched after the merge and opened PR #${two.number}` : `PR #${two.number} appeared, but no boat was launched after part 1 merged`,
+      });
+      // (2) A draft does not wait on the person, once its boat is done.
+      await ctx.waitFor("no boat mid-turn on Boat", quiet, 15 * MIN);
+      await ctx.sleep(30_000);
+      if (!(await ctx.draft(two.number, true))) throw new Error(`could not make PR #${two.number} a draft`);
+      await ctx.sleep(SHOW_MS);
+      if (!(await ctx.draft(two.number, false))) throw new Error(`could not mark PR #${two.number} ready for review`);
+      await ctx.sleep(30_000);
       if (!(await ctx.merge(two.number))) throw new Error(`PR #${two.number} (part 2) could not be merged`);
       await ctx.waitFor(`PR #${two.number} merged on GitHub`, (t) => t.github.prs.some((x) => x.number === two.number && x.state === "merged"), 3 * MIN);
       await settle(ctx);

@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { parseArgs } from "node:util";
 import { accuracy, judgeKeys, keyScan, parseReply, scanSalt, scoreReadability, timing, verdict, type KeyScan } from "./lib/checks.ts";
-import { createBaseBranch, ensureSampleRepo, EventLog, exportTreeHtml, FlotillaServer, ghPr, ghReview, ghStatus, githubFile, judgeUnpushed, launchAtUnpushedCommit, linearTitle, REPO_ROOT, runConfig, sleep } from "./lib/driver.ts";
+import { createBaseBranch, ensureSampleRepo, EventLog, exportTreeHtml, FlotillaServer, ghDecoyPr, ghDraft, ghLabel, ghPr, ghReview, ghStatus, githubFile, judgeUnpushed, launchAtUnpushedCommit, linearTitle, REPO_ROOT, runConfig, sleep } from "./lib/driver.ts";
 import { DEFAULT_ENV_FILE, loadEnvFile, scrub } from "./lib/env.ts";
 import { askReadability } from "./lib/readability.ts";
 import { startRecording } from "./lib/record.ts";
@@ -290,6 +290,23 @@ function macCli(args: string[]): Promise<{ code: number | null; stdout: string; 
     });
   });
 }
+/** The home box's own terminal: the page's HOME, config and work items, with no page in between. */
+function boxCli(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((done) => {
+    const child = spawn(process.execPath, [join(REPO_ROOT, "bin/flotilla.mjs"), ...args], { env: serverEnv, cwd: runDir, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill("SIGKILL"), 180_000);
+    child.stdout.on("data", (c: Buffer) => (stdout += c.toString("utf8")));
+    child.stderr.on("data", (c: Buffer) => (stderr += c.toString("utf8")));
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      done({ code, stdout, stderr });
+    });
+  });
+}
+/** The seed commit the run's base was cut from, once main() has it. */
+let seedSha = "";
 const recorder = startRecorder({ ...recorderOpts, onReading: (r) => r.boat.sandboxes.filter((s) => !GONE.has(s.state)).length > 4 && warnings.push(`more than 4 sandboxes alive at ${new Date(r.at).toISOString()}`) });
 const snapper = startSnapshotter(() => server.url, 10_000, () => server.running);
 let recording: Awaited<ReturnType<typeof startRecording>> | undefined;
@@ -338,6 +355,37 @@ const ctx: RunContext = {
     const r = await ghReview(ghToken!, repo, n, body);
     log.add("pr-review", `${r.out}${r.ok ? `: ${body}` : ""}`, { target: String(n), ok: r.ok });
     return r.ok;
+  },
+  label: async (n, label, on) => {
+    const r = await ghLabel(ghToken!, repo, n, label, on);
+    log.add("pr-label", r.out, { target: String(n), ok: r.ok });
+    return r.ok;
+  },
+  draft: async (n, draft) => {
+    const r = await ghDraft(ghToken!, repo, n, draft);
+    log.add("pr-draft", r.out, { target: String(n), ok: r.ok });
+    return r.ok;
+  },
+  openDecoy: async () => {
+    const r = await ghDecoyPr(ghToken!, repo, baseBranch, seedSha);
+    log.add("note", `decoy pull request: ${r.out}`);
+    if (!r.ok || !r.number || !r.url) throw new Error(`could not open the decoy pull request: ${r.out}`);
+    return { number: r.number, url: r.url };
+  },
+  whileServerDown: async (during) => {
+    await server.stop();
+    log.add("server-stop", "flotilla ui stopped (SIGTERM) for the driver to act while it is down");
+    try {
+      await during();
+    } finally {
+      await server.start();
+      log.add("server-start", "flotilla ui started again");
+    }
+  },
+  boxCli: async (args) => {
+    const r = await boxCli(args);
+    log.add("cli", `flotilla ${args.join(" ")} at the box's terminal: ${r.code === 0 ? "ok" : `exit ${r.code} ${r.stderr.trim().split("\n").pop() ?? ""}`}`, { ok: r.code === 0 });
+    return r;
   },
   kill: async (s) => {
     if (!boatOpts) return false;
@@ -517,6 +565,7 @@ async function main(): Promise<void> {
     log.add("note", `ready run: boats started by ${facts.person}, TTL ${ttlSeconds / 60} min, pack host ${facts.allowedHost}; Linear ${facts.linearIssue} is titled ${JSON.stringify(facts.linearTitle)}`);
   }
   const seed = await ensureSampleRepo(ghToken!, repo, log);
+  seedSha = seed;
   await createBaseBranch(ghToken!, repo, baseBranch, seed);
   log.add("note", `base branch ${baseBranch} cut from seed ${seed.slice(0, 7)}`);
   await server.start();

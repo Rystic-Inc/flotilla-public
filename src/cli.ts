@@ -809,7 +809,7 @@ async function workCommand(
   values: Record<string, string | boolean | string[] | undefined>,
   where: { remote?: boolean; local?: boolean },
 ): Promise<void> {
-  const { WorkStore, isWorkState, WORK_STATES } = await import("./work.ts");
+  const { WorkStore, isWorkState, WORK_STATES, asRead } = await import("./work.ts");
   const str = (k: string) => (typeof values[k] === "string" ? (values[k] as string) : undefined);
   const state = str("state");
   if (state !== undefined && !isWorkState(state)) fail(`--state must be one of ${WORK_STATES.join(", ")}`);
@@ -834,7 +834,8 @@ async function workCommand(
   switch (sub) {
     case "ls": {
       const filter = { ...(str("coordinator") ? { coordinator: str("coordinator") } : {}), ...(state ? { state } : {}) };
-      const items = remote ? await remote.work(filter) : store!.list(filter);
+      // The home boat answers with each item as GitHub has it; here, the same is worked out from this machine's items.
+      const items = remote ? await remote.work(filter) : store!.list(str("coordinator") ? { coordinator: str("coordinator") } : {}).map((i) => asRead(i)).filter((i) => !state || i.state === state);
       if (values.json) return out(items);
       if (!items.length) return void process.stdout.write(remote ? "no work items on the home boat.\n" : "no work items.\n");
       process.stdout.write(`${"id".padEnd(9)} ${"state".padEnd(5)} ${"group".padEnd(18)} ${"title".padEnd(32)} ${"boats".padEnd(20)} pull request\n`);

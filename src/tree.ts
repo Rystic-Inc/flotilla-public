@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { UNKNOWN_PERSON } from "./config.ts";
 import { redactDeep } from "./redact.ts";
-import type { WorkItem, WorkState } from "./work.ts";
+import { asRead, type WorkItem, type WorkState } from "./work.ts";
 
 /** A coordinator as the tree needs it (a subset of `/api/coordinators`' view). */
 export interface TreeCoordinator {
@@ -266,7 +266,10 @@ export function buildTree(raw: TreeInput): Tree {
   const person = input.person?.trim() || "You";
   const boats = input.boats.filter((b) => b.role !== "coordinator");
   const coords = [...input.coordinators].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
-  const itemIds = new Set(input.items.map((i) => i.id));
+  // Each item as GitHub has it when the tree is read (`asRead` in src/work.ts): a state its pull requests say
+  // otherwise of (merged, yet not done; open, yet done or not started; a draft, yet waiting on the person) is not shown.
+  const items = input.items.map((i) => asRead(i, boats.some((b) => (b.item === i.id || i.boats.includes(b.name)) && b.glance?.working)));
+  const itemIds = new Set(items.map((i) => i.id));
 
   type Draft = { id: string; label: string; title: string; busy: boolean; goal?: TreeCoordinator["goal"]; person?: string; open: boolean; branches: Map<string, TreeBranch>; boats: TreeBoat[]; at: number; order: number };
   const owners = new Map<string, Draft>();
@@ -303,7 +306,7 @@ export function buildTree(raw: TreeInput): Tree {
   // One pull request sits on one item (DISPLAY-RULES.md, Items 1): the oldest item that carries it.
   const prOwner = new Map<string, WorkItem>();
   const prKey = (pr: NonNullable<WorkItem["pr"]>) => `${pr.repo}#${pr.number}`.toLowerCase();
-  for (const item of input.items) if (item.pr && !prOwner.has(prKey(item.pr))) prOwner.set(prKey(item.pr), item);
+  for (const item of items) if (item.pr && !prOwner.has(prKey(item.pr))) prOwner.set(prKey(item.pr), item);
 
   const counts = { done: 0, total: 0, you: 0, goals: 0, goalsMet: 0, running: 0 };
   const openPrs = new Set<string>();
@@ -311,7 +314,7 @@ export function buildTree(raw: TreeInput): Tree {
   const needs: string[] = [];
   let newest = 0;
 
-  for (const item of input.items) {
+  for (const item of items) {
     const o = ownerOf(item.coordinator);
     // Its boats: those labelled with it, and those it lists whose label names no item there is.
     const live = boats.filter((b) => b.item === item.id || (item.boats.includes(b.name) && !(b.item && itemIds.has(b.item))));
@@ -376,7 +379,7 @@ export function buildTree(raw: TreeInput): Tree {
 
   for (const b of boats) {
     if (b.item && itemIds.has(b.item)) continue;
-    if (input.items.some((i) => i.boats.includes(b.name))) continue; // shown as one of that item's boats
+    if (items.some((i) => i.boats.includes(b.name))) continue; // shown as one of that item's boats
     const o = ownerOf(b.coordinator);
     o.boats.push(b);
     const it = boatItem(b);

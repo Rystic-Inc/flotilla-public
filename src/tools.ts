@@ -9,7 +9,7 @@ import type { BoatInfo, Fleet } from "./fleet.ts";
 import { redactDeep } from "./redact.ts";
 import { GOAL_MAX, goalText } from "./goal.ts";
 import { SIMULATORS, isRysticEnabled } from "./simulators.ts";
-import { WORK_STATES, guardItem, type WorkItem, type WorkStore } from "./work.ts";
+import { WORK_STATES, asRead, guardItem, type WorkItem, type WorkStore } from "./work.ts";
 import { decidingPr, oldestFirst, parsePrUrl, prsOfItem } from "./work-tracker.ts";
 
 /** Who is calling a tool and how long they will wait. */
@@ -552,10 +552,12 @@ export const workTools: FleetTool[] = [
     shape: { all: z.boolean().optional(), state: z.enum(WORK_STATES).optional() },
     run: async (fleet, a, ctx) => {
       const me = ctx?.coordinator;
+      // Each as GitHub has it now (a state its pull requests say otherwise of is not given), filtered by that state.
       return fleet.work
-        .list(a?.state ? { state: a.state } : {})
-        .filter((i) => !me || a?.all || !i.coordinator || i.coordinator === me)
-        .map(({ derived: _derived, ...i }) => (me ? { ...i, coordinator: i.coordinator === me ? "you" : (i.coordinator ?? "none") } : i));
+        .list()
+        .map((i) => asRead(i))
+        .filter((i) => (!a?.state || i.state === a.state) && (!me || a?.all || !i.coordinator || i.coordinator === me))
+        .map(({ derived: _derived, told: _told, boatBranches: _branches, ...i }) => (me ? { ...i, coordinator: i.coordinator === me ? "you" : (i.coordinator ?? "none") } : i));
     },
   },
   {
