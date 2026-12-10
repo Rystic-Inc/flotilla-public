@@ -1,6 +1,7 @@
 // Agent Relay's messaging service (Relaycast) over its REST API: one workspace
 // per fleet, one agent identity per boat, and the workspace event log as the
 // source of every message. The hosted service has no WebSocket, so this polls.
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expandHome } from "../env.ts";
@@ -159,6 +160,22 @@ export function clearRelayState(path = STATE_PATH): void {
 
 type Fetch = typeof fetch;
 
+/** The relay's answer to a release whose agent no longer has the expected immutable id: nothing was changed. */
+const RELEASE_MISMATCH = "agent_identity_mismatch";
+
+function errorCode(e: unknown): string | undefined {
+  return (e as { code?: string } | undefined)?.code;
+}
+
+/**
+ * The relay's Idempotency-Key for releasing the agent `id` under `name`. The same release always
+ * sends the same key, so a retry after a lost answer gets the relay's first outcome back instead of
+ * being a second release. It is derived rather than stored: the id it comes from is already kept.
+ */
+export function releaseKey(name: string, id: string): string {
+  return `flotilla-release-${createHash("sha256").update(`${id}\n${name}`).digest("hex")}`;
+}
+
 export class Relaycast implements RelayHub {
   readonly url: string;
   private key: string;
@@ -186,10 +203,10 @@ export class Relaycast implements RelayHub {
     return { workspaceId: String(d.data.workspace_id), workspaceKey: String(d.data.api_key) };
   }
 
-  private async call(method: string, path: string, body?: unknown, token = this.key): Promise<any> {
+  private async call(method: string, path: string, body?: unknown, token = this.key, headers: Record<string, string> = {}): Promise<any> {
     const res = await this.fetchImpl(this.url + path, {
       method,
-      headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      headers: { ...headers, authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await res.text();
@@ -206,28 +223,32 @@ export class Relaycast implements RelayHub {
   /**
    * Gives a boat's name a fresh token. A name that is already taken is replaced only when
    * the agent holding it is one this install registered (it still has the immutable id
-   * kept for the name); any other agent is left alone and the name refused, as is the
-   * coordinator's name, which no boat may take.
+   * kept for the name), and the relay checks that id in the same step that releases it;
+   * any other agent is left alone and the name refused, as is the coordinator's name,
+   * which no boat may take.
    */
   async registerAgent(name: string): Promise<string> {
     if (isReservedAgentName(name)) throw new RelayNameError(`the relay name ${name} is reserved for the coordinator`, "agent_name_reserved");
     try {
       return await this.createAgent(name);
     } catch (e) {
-      if ((e as { code?: string }).code !== "agent_already_exists") throw e;
+      if (errorCode(e) !== "agent_already_exists") throw e;
       const taken = () => new RelayNameError(`the relay name ${name} is held by an agent this install did not register, which was left in place`, "agent_name_taken");
       const mine = this.agentIds.get(name);
       if (!mine) throw taken();
-      // A relay out of reach here is worth trying again, so its error is not a RelayNameError.
-      const holder = await this.holderId(name);
-      if (holder === null) return await this.createAgent(name);
-      if (holder !== mine) {
-        this.agentIds.delete(name);
-        throw taken();
+      try {
+        await this.releaseOwn(name, mine);
+      } catch (e) {
+        // A relay out of reach, or a release not finished, is worth trying again: the id is kept and the error is not a RelayNameError.
+        if (errorCode(e) !== RELEASE_MISMATCH) throw e;
       }
-      await this.call("DELETE", `/agents/${encodeURIComponent(name)}`);
+      // Released, or this install's agent was already gone: the id proves nothing now, and the name is free unless another agent holds it.
       this.agentIds.delete(name);
-      return await this.createAgent(name);
+      try {
+        return await this.createAgent(name);
+      } catch (e) {
+        throw errorCode(e) === "agent_already_exists" ? taken() : e;
+      }
     }
   }
 
@@ -244,15 +265,20 @@ export class Relaycast implements RelayHub {
     return String(d.token);
   }
 
-  /** The immutable id of the agent holding `name`, or null when no agent does. */
-  private async holderId(name: string): Promise<string | null> {
-    try {
-      const a = await this.call("GET", `/agents/${encodeURIComponent(name)}`);
-      return a?.id ? String(a.id) : null;
-    } catch (e) {
-      if ((e as { status?: number }).status === 404) return null;
-      throw e;
-    }
+  /**
+   * Releases the agent under `name` only if it is still the one with the immutable id `id`, in one
+   * request the relay checks and applies atomically (`POST /agents/release-exact`), so an agent that
+   * took the name since is never touched: the relay answers `agent_identity_mismatch` and changes
+   * nothing. A release revokes the agent's token and frees the name; it never deletes by name.
+   * Resolves only once the release is done; throws otherwise.
+   */
+  private async releaseOwn(name: string, id: string): Promise<void> {
+    if (isReservedAgentName(name)) throw new RelayNameError(`the relay name ${name} is reserved for the coordinator`, "agent_name_reserved");
+    // `delete_agent` lets the relay finish the release itself when no live host holds the agent, as for every boat's.
+    const body = { name, expected_agent_id: id, delete_agent: true };
+    const d = await this.call("POST", "/agents/release-exact", body, this.key, { "idempotency-key": releaseKey(name, id) });
+    // An agent a live host holds is released by that host later: not done yet, so the id is kept and the same release asked again.
+    if (d?.status !== "completed") throw new Error(`relay release of ${name}: ${d?.status ?? "no status"}, not completed`);
   }
 
   /**
@@ -263,11 +289,12 @@ export class Relaycast implements RelayHub {
     const mine = this.agentIds.get(name);
     if (!mine || isReservedAgentName(name)) return;
     try {
-      if ((await this.holderId(name)) === mine) await this.call("DELETE", `/agents/${encodeURIComponent(name)}`);
-      this.agentIds.delete(name);
-    } catch {
-      // Out of reach: the id is kept, so a later launch under this name can still replace the agent.
+      await this.releaseOwn(name, mine);
+    } catch (e) {
+      // Out of reach, or not finished: the id is kept, so a later launch under this name can still release the agent.
+      if (errorCode(e) !== RELEASE_MISMATCH) return;
     }
+    this.agentIds.delete(name);
   }
 
   async agents(): Promise<string[]> {

@@ -135,9 +135,18 @@ Relay, the Claude Agent SDK, and per-agent usage logs.
   that a name collision never removes another participant's identity, Flotilla
   keeps the immutable agent `id` returned at registration
   (`~/.config/flotilla/relay-agents.json`, per workspace) and replaces or
-  removes an agent only while `GET /v1/agents/<name>` still returns that id.
-  Any other collision is refused, and the boat launches without the relay and
-  says so. The `coordinator` name is reserved: no boat can register or remove it.
+  removes an agent only through `POST /v1/agents/release-exact` with that id
+  as `expected_agent_id`. The relay matches the exact name and id and releases
+  the agent in one atomic step. An agent that took the name in between has
+  another id, so it is left untouched and the relay answers
+  `409 agent_identity_mismatch`. Flotilla never sends `DELETE /v1/agents/<name>`.
+  The release needs an `Idempotency-Key`. Flotilla derives the key from the
+  name and id, so a retry after a lost answer replays the first outcome instead
+  of releasing again. With `delete_agent: true`, an agent no live host holds
+  (every boat's, since boats use only REST) is released at once: its token is
+  revoked and its name freed. Any other collision is refused, and the boat
+  launches without the relay and says so. The `coordinator` name is reserved:
+  no boat can register, remove or release it.
 - **Registration stays with the workspace key.** Registering an agent needs the
   workspace key, which also removes any agent by name and reads every message
   in the workspace (`GET /v1/workspace/events`). So a boat that launches boats
