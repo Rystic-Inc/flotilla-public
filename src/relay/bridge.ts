@@ -3,20 +3,42 @@
 // default) or Agent Relay (when `flotilla relay up` has been run) and hands
 // each one to its recipient's boat or to the coordinator.
 import { asActor } from "../audit.ts";
-import type { Fleet } from "../fleet.ts";
+import { NAME_RE, type BoatInfo, type Fleet } from "../fleet.ts";
 import { z } from "zod";
 import type { FleetTool } from "../tools.ts";
 import { BoatError, isTransient, type AgentEvent } from "../boat.ts";
+import { rememberSecret } from "../redact.ts";
 import type { RelayHub, RelayMessage } from "./hub.ts";
-import { Mailbox } from "./mailbox.ts";
-import { BOAT_RELAY_SCRIPT, COORDINATOR, RelayNameError, Relaycast, coordinatorDelivery, fileAgentIds, loadRelayState, relayBatchDelivery, relayDelivery, relayRules, saveRelayState, type AgentIds, type PendingDelivery, type RelayState } from "./relaycast.ts";
+import { Mailbox, isPollable } from "./mailbox.ts";
+import {
+  BOAT_RELAY_SCRIPT,
+  COORDINATOR,
+  RELAY_TOKEN_FILE,
+  RelayNameError,
+  Relaycast,
+  agentKey,
+  coordinatorDelivery,
+  fileAgentIds,
+  holdsRelayKey,
+  isReservedAgentName,
+  loadRelayState,
+  relayBatchDelivery,
+  relayDelivery,
+  relayMembership,
+  relayRules,
+  saveRelayState,
+  type AgentIds,
+  type PendingDelivery,
+  type RelayMembership,
+  type RelayState,
+} from "./relaycast.ts";
 
 export interface Relay {
   mode: "relay" | "mailbox";
   hub: RelayHub;
-  /** Present when Agent Relay is turned on (`flotilla relay up`). */
+  /** Present when Agent Relay is turned on (`flotilla relay up`) and this flotilla holds its workspace key. */
   state?: RelayState;
-  /** Present when Agent Relay is turned on (`flotilla relay up`). */
+  /** Present when Agent Relay is turned on (`flotilla relay up`) and this flotilla holds its workspace key. */
   cast?: Relaycast;
   /** Present when using the default built-in mailbox. */
   mailbox?: Mailbox;
@@ -26,7 +48,14 @@ export interface Relay {
   stop(): void;
   /** Records a coordinator-sent message in the local log (used in mailbox mode). */
   recordSent?(to: string, text: string): void;
+  /** Registers the boats launched by boats (labelled to join) and puts each one's token on it; the bridge does this on a timer. */
+  enroll?(log?: (line: string) => void): Promise<void>;
 }
+
+/** How often the bridge looks for boats launched by boats to put on the relay, at most. */
+export const ENROLL_INTERVAL_MS = 5_000;
+/** The longest a boat that could not be put on the relay waits before the bridge tries it again. */
+export const ENROLL_RETRY_MAX_MS = 5 * 60_000;
 
 /** At most this many bridged boat-to-boat messages delivered to one recipient in BRIDGE_WINDOW_MS; more wait their turn. */
 export const BRIDGE_LIMIT = 20;
@@ -568,11 +597,13 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
 /**
  * Wires messaging into a fleet: Agent Relay when `flotilla relay up` has been
  * run, else the built-in mailbox through Boat (which needs no extra service
- * and places no relay key on any boat).
+ * and places no relay key on any boat). On a boat that launches boats, the
+ * relay state holds no key (RelayMembership): its boats are registered by the
+ * bridge where the key is.
  */
 export function attachRelay(
   fleet: Fleet,
-  state: RelayState | null = loadRelayState() ?? null,
+  state: RelayState | RelayMembership | null = loadRelayState() ?? null,
   fetchImpl?: typeof fetch,
   save: (state: RelayState) => void = saveRelayState,
   retryMs = 1500,
@@ -624,10 +655,13 @@ export function attachRelay(
     };
   }
 
+  if (!holdsRelayKey(state)) return memberRelay(fleet, relayMembership(state), inbox);
+
   const cast = new Relaycast({ url: state.url, workspaceKey: state.workspaceKey, since: state.since, fetch: fetchImpl, agentIds: agentIds ?? fileAgentIds(state.workspaceId) });
   // The cursor saved is the last one the bridge has taken every message up to: each one is delivered, or saved as pending in the same write.
   let since = state.since;
-  const courier = makeDeliverer(fleet, inbox, "relay", now, timing, (saved) => save({ ...state, since, ...saved }));
+  const enrolled = new Map(Object.entries(state.enrolled ?? {}));
+  const courier = makeDeliverer(fleet, inbox, "relay", now, timing, (saved) => save({ ...state, since, ...saved, enrolled: Object.fromEntries(enrolled) }));
   courier.restore(state);
   // The relay is a hosted service that is sometimes out of reach; a boat is worth launching without it.
   fleet.hooks.onLaunch = async (name) => {
@@ -645,23 +679,33 @@ export function attachRelay(
     // A name the relay will not give this boat stays refused however often it is asked for.
     if (refused) return { warning: `${name} is not on the relay: ${refused.message}; it cannot message other boats (launch it under another name to put it on the relay)` };
     if (!token) return { warning: `${name} is not on the relay, which could not be reached (${why}); it cannot message other boats` };
+    // The name is this boat's now, whoever had it before.
+    enrolled.delete(name);
     return {
       env: { FLOTILLA_RELAY_URL: state.url, FLOTILLA_RELAY_TOKEN: token },
       files: [{ path: ".flotilla/relay.py", content: BOAT_RELAY_SCRIPT }],
-      // A boat that launches boats puts them on the same relay; it gets no way to speak as the coordinator.
-      // Nor any message pending for this fleet's boats.
-      fleetFiles: [{ path: ".config/flotilla/relay.json", content: JSON.stringify({ url: state.url, workspaceId: state.workspaceId, workspaceKey: state.workspaceKey, coordinatorToken: "", since: 0 }) + "\n" }],
+      // A boat that launches boats learns where the relay is and nothing more: no workspace key, no
+      // coordinator token and no message pending for this fleet's boats, so it can neither speak as the
+      // coordinator nor register, replace or remove an agent. The bridge here registers its boats (enrollBoats).
+      fleetFiles: [{ path: ".config/flotilla/relay.json", content: JSON.stringify(relayMembership(state)) + "\n" }],
       rules: relayRules(name, "relay"),
     };
   };
-  fleet.hooks.onStop = (name) => cast.removeAgent(name);
+  fleet.hooks.onStop = async (name) => {
+    await cast.removeAgent(name);
+    enrolled.delete(name);
+  };
+  // What the bridge enrolled is saved with the rest of the state, in the courier's write.
+  const enroll = enrollBoats(fleet, cast, enrolled, () => courier.persist(), now);
   let unsub: (() => void) | undefined;
+  let enrolling: NodeJS.Timeout | undefined;
   return {
     mode: "relay",
     hub: cast,
     state,
     cast,
     inbox,
+    enroll,
     startBridge(log = () => {}, intervalMs = 2000) {
       if (unsub) return;
       unsub = cast.onMessage((m) => courier.deliver(m));
@@ -671,13 +715,136 @@ export function attachRelay(
         since = cast.since;
         courier.persist();
       });
+      let busy = false;
+      const tick = async () => {
+        if (busy) return;
+        busy = true;
+        await enroll(log)
+          .catch((e) => log(`relay: could not put boats launched by boats on the relay: ${(e as Error).message}`))
+          .finally(() => (busy = false));
+      };
+      void tick();
+      (enrolling = setInterval(() => void tick(), Math.max(intervalMs, ENROLL_INTERVAL_MS))).unref?.();
     },
     stop() {
       unsub?.();
       unsub = undefined;
+      clearInterval(enrolling);
+      enrolling = undefined;
       courier.stop();
       cast.stop();
     },
+  };
+}
+
+/**
+ * Messaging on a boat that launches boats, with Agent Relay on: it holds where the relay is and no key.
+ * Its boats get the relay's address and script, and a label asking to join (`flotilla.relay=join`); the
+ * bridge where the workspace key is registers each and puts its token on it (enrollBoats). Nothing here
+ * can register, replace or remove an agent, or read the workspace's messages.
+ */
+function memberRelay(fleet: Fleet, membership: RelayMembership, inbox: RelayMessage[]): Relay {
+  fleet.hooks.onLaunch = async (name) => ({
+    env: { FLOTILLA_RELAY_URL: membership.url },
+    files: [{ path: ".flotilla/relay.py", content: BOAT_RELAY_SCRIPT }],
+    fleetFiles: [{ path: ".config/flotilla/relay.json", content: JSON.stringify(membership) + "\n" }],
+    rules: relayRules(name, "relay"),
+    joinRelay: true,
+  });
+  const hub: RelayHub = {
+    status: async () => ({ up: true, mode: "relay", url: membership.url }),
+    recent: async () => [],
+    onMessage: () => () => {},
+  };
+  return {
+    mode: "relay",
+    hub,
+    inbox,
+    startBridge(log = () => {}) {
+      log("relay: this flotilla holds no relay workspace key, so it bridges nothing; the bridge where `flotilla relay up` was run delivers to its boats");
+    },
+    stop() {},
+  };
+}
+
+/**
+ * The bridge's side of a boat launched by a boat joining the relay. A boat labelled to join is registered
+ * as any boat launched here is (registerAgent: never the coordinator's name, and never a name an agent
+ * this install did not register holds), and its token is put in the boat's `~/.flotilla/relay-token`.
+ * Before that, the bridge refuses a name another boat in the fleet has, so a boat's boat cannot take a
+ * live boat's identity even when this install registered it.
+ */
+function enrollBoats(fleet: Fleet, cast: Relaycast, enrolled: Map<string, string>, persist: () => void, now: () => number) {
+  /** Sandbox ids already told about, so each refusal or failure is said once. */
+  const told = new Set<string>();
+  /** When a boat that could not be put on the relay is tried again: later each time, so the relay is not asked at every look. */
+  const retry = new Map<string, { at: number; wait: number }>();
+  const later = (id: string) => {
+    const wait = Math.min((retry.get(id)?.wait ?? ENROLL_INTERVAL_MS) * 2, ENROLL_RETRY_MAX_MS);
+    retry.set(id, { at: now() + wait, wait });
+  };
+  /** The names as last saved: a launch or stop here may have let one go since. */
+  let saved = JSON.stringify(Object.fromEntries(enrolled));
+  const say = (log: (line: string) => void, b: BoatInfo, text: string, notice = false) => {
+    if (told.has(b.id)) return;
+    told.add(b.id);
+    log(`relay: ${b.name}: ${text}`);
+    if (notice) fleet.hooks.onNotice?.(b.name, text);
+  };
+  return async (log: (line: string) => void = () => {}): Promise<void> => {
+    let boats: BoatInfo[];
+    try {
+      boats = await fleet.list();
+    } catch (e) {
+      log(`relay: could not list the fleet to put its boats' boats on the relay: ${(e as Error).message}`);
+      return;
+    }
+    const live = new Set(boats.map((b) => b.id));
+    for (const id of [...told, ...retry.keys()]) if (!live.has(id)) told.delete(id), retry.delete(id);
+    // A boat that is gone leaves its agent behind: this install registered it, so a later boat with the
+    // name replaces it, and nothing here deletes an agent a launch elsewhere may have just registered.
+    for (const [name, id] of [...enrolled]) if (!boats.some((b) => b.id === id && b.name === name)) enrolled.delete(name);
+    const named = new Map<string, number>();
+    for (const b of boats) named.set(agentKey(b.name), (named.get(agentKey(b.name)) ?? 0) + 1);
+    for (const b of boats) {
+      if (b.relay !== "join" || enrolled.get(b.name) === b.id || !isPollable(b) || (retry.get(b.id)?.at ?? 0) > now()) continue;
+      const why = isReservedAgentName(b.name)
+        ? "the coordinator's name is not a boat's"
+        : !NAME_RE.test(b.name)
+          ? "its name is not a boat name"
+          : named.get(agentKey(b.name))! > 1
+            ? "another boat in the fleet has its name"
+            : undefined;
+      if (why) {
+        say(log, b, `not put on the relay: ${why}`, true);
+        continue;
+      }
+      try {
+        const token = await cast.registerAgent(b.name);
+        rememberSecret("FLOTILLA_RELAY_TOKEN", token);
+        try {
+          await asActor("relay", () => fleet.boat.uploadFile(b.id, `/home/user/${RELAY_TOKEN_FILE}`, token + "\n"));
+        } catch (e) {
+          // The agent is this install's and unused: taken off again, and the whole is tried again later.
+          await cast.removeAgent(b.name);
+          throw new Error(`its token could not be put on the boat (${(e as Error).message})`);
+        }
+      } catch (e) {
+        later(b.id);
+        if (e instanceof RelayNameError) say(log, b, `not put on the relay: ${e.message}`, true);
+        else say(log, b, `not on the relay yet: ${(e as Error).message}; trying again`);
+        continue;
+      }
+      enrolled.set(b.name, b.id);
+      told.delete(b.id);
+      retry.delete(b.id);
+      log(`relay: ${b.name} (launched by ${b.parent ?? "a boat"}) is on the relay`);
+    }
+    const names = JSON.stringify(Object.fromEntries(enrolled));
+    if (names !== saved) {
+      persist();
+      saved = names;
+    }
   };
 }
 
@@ -701,6 +868,7 @@ export function relayTools(relay: Relay): FleetTool[] {
           await relay.cast.send(relay.state.coordinatorToken, a.to, a.text);
           return { sent_to: a.to, delivered: "over the relay" };
         }
+        if (relay.mode === "relay") throw new Error(`no boat named ${a.to} here; this flotilla holds no relay key, so it reaches only the boats it launched`);
         throw new Error(`no boat named ${a.to}; to message agents outside this fleet, turn on Agent Relay with \`flotilla relay up\``);
       },
     },

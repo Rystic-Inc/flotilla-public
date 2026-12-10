@@ -56,6 +56,7 @@ const L = {
   sims: SIM_LABEL,
   by: "flotilla.by",
   home: "flotilla.home",
+  relay: "flotilla.relay",
 } as const;
 
 /** The Boat labels flotilla keeps on a boat, by what each says. */
@@ -187,6 +188,8 @@ export interface BoatInfo {
   by?: string;
   /** The install that launched it (`Config.home`); unset on a boat from before the `flotilla.home` label. */
   home?: string;
+  /** `join`: launched by a boat that holds no relay key, so the relay bridge gives it its relay name (see relay/bridge.ts). */
+  relay?: "join";
   conversationId?: string;
   createdAt?: string;
   expiresAt?: string;
@@ -258,6 +261,8 @@ export interface BoatAttachment {
   files?: { path: string; content: string }[];
   /** Files for a boat that may launch boats, and no other. */
   fleetFiles?: { path: string; content: string }[];
+  /** The boat is to be given its relay name by the relay bridge, which holds the workspace key this launch does not (labelled `flotilla.relay=join`). */
+  joinRelay?: boolean;
   /** Extra outbound hostnames this attachment needs in the boat's network allow-list. */
   allowHosts?: string[];
   rules?: string;
@@ -307,7 +312,8 @@ function stuckTurn(p: PromptEvent | undefined): boolean {
 
 const newestPrompt = (events: AgentEvent[]) => events.findLast((e): e is PromptEvent => e.kind === "prompt");
 
-const NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+/** A boat's name: lower-case letters, digits and dashes, at most 40. */
+export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
 // Boat's own installer for the Antigravity CLI fails (it passes flags Google's
 // script no longer takes), so a boat on that harness gets the CLI from the
@@ -361,6 +367,7 @@ export function toInfo(s: Sandbox): BoatInfo {
     ...(sims ? { sims } : {}),
     ...(l[L.by] ? { by: l[L.by] } : {}),
     ...(l[L.home] ? { home: l[L.home] } : {}),
+    ...(l[L.relay] === "join" ? { relay: "join" as const } : {}),
     conversationId: l[L.convo] || undefined,
     createdAt: s.createdAt,
     expiresAt: s.archiveAfter,
@@ -384,6 +391,7 @@ function labelsOf(info: Omit<BoatInfo, "id" | "state">): Record<string, string> 
   if (info.sims?.length) out[L.sims] = info.sims.join(",");
   if (info.by) out[L.by] = info.by;
   if (info.home) out[L.home] = info.home;
+  if (info.relay) out[L.relay] = info.relay;
   if (info.conversationId) out[L.convo] = info.conversationId;
   return out;
 }
@@ -1602,6 +1610,7 @@ export class Fleet {
       launchKeyId: kit?.keyId || undefined,
       ...(by ? { by } : {}),
       ...(home ? { home } : {}),
+      ...(attached.joinRelay ? { relay: "join" as const } : {}),
     };
 
     // Pack envFiles are off by default so a whole file of keys never enters a boat unintentionally; a pack's alwaysSend names are the exception it chose.

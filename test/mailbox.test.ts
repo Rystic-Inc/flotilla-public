@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -235,6 +235,35 @@ test("relay.py still uses hosted Agent Relay HTTP API when FLOTILLA_RELAY_URL an
       { method: "POST", url: "/dm", auth: "Bearer tok-123", body: { to: "beta", text: "via hosted" } },
       { method: "GET", url: "/agents/presence", auth: "Bearer tok-123", body: undefined },
     ]);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("relay.py on a boat launched by a boat waits for the token the relay bridge puts in ~/.flotilla/relay-token, and uses it", async () => {
+  const seen: { url?: string; auth?: string }[] = [];
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      seen.push({ url: req.url, auth: req.headers.authorization });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, data: {} }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const port = (server.address() as { port: number }).port;
+    const home = tmp();
+    writeBoatFiles(home, [{ path: ".flotilla/relay.py", content: BOAT_RELAY_SCRIPT }]);
+    // Launched by a boat: the relay's address, and no token yet.
+    const sending = runRelayPyAsync(home, "lead-kid", ["send", "lead", "on my way"], { FLOTILLA_RELAY_URL: `http://127.0.0.1:${port}` });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual(seen, [], "nothing goes out before the boat has a token");
+    assert.ok(!existsSync(join(home, ".flotilla/outbox")), "and nothing falls back to the mailbox, which no bridge reads while the relay is on");
+    writeBoatFiles(home, [{ path: ".flotilla/relay-token", content: "tok-lead-kid-1\n" }]);
+    const s = await sending;
+    assert.equal(s.status, 0, s.stderr);
+    assert.deepEqual(seen, [{ url: "/dm", auth: "Bearer tok-lead-kid-1" }]);
   } finally {
     await new Promise<void>((r) => server.close(() => r()));
   }

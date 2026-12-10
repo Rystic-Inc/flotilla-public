@@ -138,6 +138,12 @@ Relay, the Claude Agent SDK, and per-agent usage logs.
   removes an agent only while `GET /v1/agents/<name>` still returns that id.
   Any other collision is refused, and the boat launches without the relay and
   says so. The `coordinator` name is reserved: no boat can register or remove it.
+- **Registration stays with the workspace key.** Registering an agent needs the
+  workspace key, which also removes any agent by name and reads every message
+  in the workspace (`GET /v1/workspace/events`). So a boat that launches boats
+  holds no relay key: its `relay.json` says only where the relay is, it labels
+  the boats it launches `flotilla.relay=join`, and the bridge where the key is
+  registers each of them and uploads its token to `~/.flotilla/relay-token`.
 - **Prompt isolation.** Delivery text and house rules mark `[relay]` messages
   as colleague messages rather than operator instructions so a mid-task message
   does not derail an agent's primary task.

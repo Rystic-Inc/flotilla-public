@@ -241,6 +241,9 @@ test("a launched boat gets a relay identity, the script and the rules; a stopped
   assert.match(a.env!.FLOTILLA_RELAY_TOKEN, /^tok-alpha/);
   assert.deepEqual(a.files!.map((f) => f.path), [".flotilla/relay.py"]);
   assert.match(a.rules!, /Your relay name is `alpha`/);
+  // If it may launch boats: where the relay is, and no workspace key or coordinator token (issue #10).
+  assert.deepEqual(a.fleetFiles!.map((f) => [f.path, JSON.parse(f.content)]), [[".config/flotilla/relay.json", { url: STATE.url, workspaceId: STATE.workspaceId }]]);
+  assert.equal(a.joinRelay, undefined, "a boat launched here has its relay name already");
   await fleet.hooks.onStop!("alpha");
   assert.deepEqual(fake.names(), []);
 });

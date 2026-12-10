@@ -406,6 +406,15 @@ after that joins it through the same `relay.py` script and bridge (run one
 bridge at a time). `flotilla relay down` returns new boats to the built-in
 mailbox.
 
+The workspace key stays where `flotilla relay up` was run (your machine, or
+your cloud home box). A boat that launches boats is told where the relay is and
+nothing more, so the boats it launches join through the bridge: it registers
+each one as it would a boat launched from your machine and puts the boat's
+token in its `~/.flotilla/relay-token`, and `relay.py` waits up to a minute for
+that token. A boat's boat that would take the coordinator's name, the name of
+another boat in the fleet, or a name held by an agent your install did not
+register stays off the relay, and its coordinator is told.
+
 The bridge steers a boat as seldom as it can. Messages for one boat that arrive
 together go into its running turn as one message, and a boat is steered at
 most once every ten seconds. What arrives in between waits and goes with the
@@ -851,9 +860,12 @@ today's figure.
   operator's. What the coordinator sends a boat is the operator's word and goes
   from your machine to the boat directly, never over the relay. With the default
   built-in mailbox, no boat holds a relay key and the host sets the sender from
-  the boat it polled; with `flotilla relay up`, boats that can launch boats hold
-  the relay workspace key so their children can join the workspace, which is
-  another reason coordinator messages never travel through the relay.
+  the boat it polled. With `flotilla relay up`, each boat holds only its own
+  agent token: no boat in the fleet, not even one that launches boats, holds
+  the workspace key or the coordinator's token. The bridge registers a boat's
+  boats, never under the coordinator's name, a live boat's, or one another
+  agent holds, so no boat can take over the coordinator's identity or another
+  agent's.
 
 ### What a boat can and cannot reach
 

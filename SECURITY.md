@@ -18,7 +18,7 @@ Key trust boundaries:
 ## Known Limitations
 
 - `config.json` can run code. A `fromCommand` secret runs on the operator's machine, and a pack's `setup` and `prepare` run in boats with the operator's credentials. Only use a config file you would run as a script.
-- Boats that can launch boats hold the relay workspace key and a launch-scoped Boat key. A compromised one can impersonate other agents on the relay, and can launch boats beyond `boat.maxBoats` and `boat.maxDepth`, which are checked only by the launching flotilla.
+- Boats that can launch boats hold a launch-scoped Boat key. A compromised one can launch boats beyond `boat.maxBoats` and `boat.maxDepth`, which are checked only by the launching flotilla.
 - Coordinators that act on boat output (relay wakes, check-ins) keep their fleet tools. Boat output can try to steer them into launching, stopping or running commands on boats.
 - There are no hard spend caps. Usage figures are estimates, and token counts are read from files the boats write.
 - The loopback UI trusts any local process that sends its `x-flotilla` header.

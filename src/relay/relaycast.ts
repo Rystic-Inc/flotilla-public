@@ -58,8 +58,8 @@ export function memoryAgentIds(): AgentIds {
 /**
  * Agent ids kept in a file shared by every flotilla process on this machine (the page, the
  * CLI, `flotilla mcp`), so a boat launched by one can be cleaned up by another. Ids are kept
- * per workspace, and never travel with the relay state to a boat that launches boats: such
- * a boat proves ownership only of the agents it registered itself.
+ * per workspace, and never travel to a boat that launches boats, which holds no workspace
+ * key and registers no agent: the bridge here registers its boats.
  */
 export function fileAgentIds(workspaceId: string, path = AGENT_IDS_PATH): AgentIds {
   type All = Record<string, Record<string, string>>;
@@ -96,6 +96,10 @@ export interface PendingDelivery {
   tried?: string;
 }
 
+/** Where a boat launched by a boat finds the relay token the bridge holding the workspace key gave it. */
+export const RELAY_TOKEN_FILE = ".flotilla/relay-token";
+
+/** What the flotilla that holds the relay workspace key keeps: on the person's machine, or their cloud home box. */
 export interface RelayState {
   url: string;
   workspaceId: string;
@@ -107,10 +111,32 @@ export interface RelayState {
   pending?: PendingDelivery[];
   /** `<recipient> <message id>` of the latest messages delivered (or given up on), so none is delivered twice. */
   delivered?: string[];
+  /** Boats launched by boats that the bridge put on the relay: relay name to sandbox id, so a restart does not do it again. */
+  enrolled?: Record<string, string>;
 }
 
-export function loadRelayState(path = STATE_PATH): RelayState | undefined {
-  return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as RelayState) : undefined;
+/**
+ * What a boat that launches boats holds instead of RelayState: where the relay is, and no key. Its boats
+ * join the relay without it: the bridge, where the workspace key is, registers each (see relay/bridge.ts).
+ */
+export interface RelayMembership {
+  url: string;
+  workspaceId: string;
+}
+
+/** True for the state of the flotilla that holds the workspace key, false for a boat's membership. */
+export function holdsRelayKey(state: RelayState | RelayMembership): state is RelayState {
+  const key = (state as Partial<RelayState>).workspaceKey;
+  return typeof key === "string" && key !== "";
+}
+
+/** The part of the relay state a boat that launches boats is given: no workspace key, no coordinator token. */
+export function relayMembership(state: RelayState | RelayMembership): RelayMembership {
+  return { url: state.url, workspaceId: state.workspaceId };
+}
+
+export function loadRelayState(path = STATE_PATH): RelayState | RelayMembership | undefined {
+  return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as RelayState | RelayMembership) : undefined;
 }
 
 /** Writes the state whole and then renames it into place, so a crash mid-write leaves the last state, never a cursor without its pending deliveries. */
@@ -334,8 +360,29 @@ URL = os.environ.get("FLOTILLA_RELAY_URL", "")
 TOKEN = os.environ.get("FLOTILLA_RELAY_TOKEN", "")
 NAME = os.environ.get("FLOTILLA_BOAT", "")
 BASE = os.path.expanduser("~/.flotilla")
+TOKEN_FILE = os.path.expanduser("~/${RELAY_TOKEN_FILE}")
+TOKEN_WAIT_SECONDS = 60
+
+def token():
+    """A boat launched by a boat gets its token from the relay bridge, in a file, shortly after it starts."""
+    if TOKEN:
+        return TOKEN
+    deadline = time.time() + TOKEN_WAIT_SECONDS
+    while True:
+        try:
+            with open(TOKEN_FILE, encoding="utf-8") as f:
+                t = f.read().strip()
+            if t:
+                return t
+        except OSError:
+            pass
+        if time.time() >= deadline:
+            sys.exit("relay: this boat is not on the relay yet. The relay bridge (flotilla ui or flotilla relay bridge) puts a boat launched by a boat on it once it sees the boat; try again in a minute.")
+        time.sleep(2)
 
 def call(method, path, body=None):
+    global TOKEN
+    TOKEN = token()
     req = urllib.request.Request(URL + path, method=method, data=None if body is None else json.dumps(body).encode(),
                                  headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json", "User-Agent": "flotilla-boat"})
     try:
@@ -377,7 +424,7 @@ def mailbox_agents():
     return [p for p in [NAME, "coordinator"] if p]
 
 def main(argv):
-    hosted = bool(URL and TOKEN)
+    hosted = bool(URL)
     if len(argv) >= 3 and argv[0] == "send":
         to, text = argv[1].strip(), " ".join(argv[2:])
         if not to:
