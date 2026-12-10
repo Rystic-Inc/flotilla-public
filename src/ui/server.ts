@@ -57,7 +57,8 @@ import { accountEnv, checkSetup, isUnsetPlaceholder, problemOf as configProblemO
 import { findRysticAccount, isRysticEnabled, simulatorCatalog, type SimulatorUi } from "../simulators.ts";
 import { asActor, quietly } from "../audit.ts";
 import { logLine, redact, redactDeep } from "../redact.ts";
-import { GOAL_FIRST, fleetToolsFor, goalTool, launchMany, type FleetTool, type ToolContext } from "../tools.ts";
+import { GOAL_FIRST, fleetToolsFor, goalTool, launchMany, notifyOnRuling, rulingNotice, type FleetTool, type ToolContext } from "../tools.ts";
+import { OpenConflict, OpenNotFound, OpenStore, isOpenFilter, newOpenItem, openSummary, reminderDigest, snoozeUntil, TEXT_MAX, type OpenItem } from "../open.ts";
 import type { UsageTracker } from "../usage/tracker.ts";
 import { WORK_STATES, WorkStore, asRead, isWorkState, type ItemChange, type PullRequest, type WorkItem, type WorkState } from "../work.ts";
 import { WORK_SYNC_SECONDS, WorkTracker, type PrNews, type WorkTrackerOptions } from "../work-tracker.ts";
@@ -795,6 +796,10 @@ export interface UiOptions {
   usage?: UsageTracker;
   /** The work items; the default is the fleet's (`~/.config/flotilla/work.json`). */
   work?: WorkStore;
+  /** The open queue (rulings and follow-ups for the person); the default is the fleet's (`~/.config/flotilla/open.json`). */
+  open?: OpenStore;
+  /** How often snoozes that ran out are opened again and rulings waiting too long are put to the person (default a minute). */
+  openCheckMs?: number;
   /** Moves work items from Boat and GitHub while the page runs; `flotilla up` turns it on, tests give their own GitHub. */
   trackWork?: boolean | Pick<WorkTrackerOptions, "github">;
   /** How often work items are moved; the default is WORK_SYNC_SECONDS. */
@@ -847,7 +852,10 @@ const USAGE_STALE_MS = 45_000;
 /** With no page open, boats are still read this often, so one that expires loses little. */
 const USAGE_SWEEP_MS = 5 * 60_000;
 
-export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions): Promise<{ url: string; checkIn(): Promise<void>; watch(): Promise<void>; close(): Promise<void> }> {
+export async function serveUi(
+  initialFleet: Fleet | undefined,
+  opts: UiOptions,
+): Promise<{ url: string; checkIn(): Promise<void>; watch(): Promise<void>; openCheck(): Promise<void>; close(): Promise<void> }> {
   const startedAt = Date.now();
   // The commit this server runs, which `flotilla cloud update` checks after it restarts the home box's service.
   const revision = flotillaRevision();
@@ -860,6 +868,8 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
   let usage = opts.usage;
   let defaultWork: WorkStore | undefined;
   const workStore = (): WorkStore => opts.work ?? fleet?.work ?? (defaultWork ??= new WorkStore());
+  let defaultOpen: OpenStore | undefined;
+  const openStore = (): OpenStore => opts.open ?? (fleet as { openItems?: OpenStore } | undefined)?.openItems ?? (defaultOpen ??= new OpenStore());
   let relayHub = opts.relay;
   const save = opts.saveConfig ?? saveConfig;
   const notifier = opts.notifier ?? notifierFor(config);
@@ -1039,6 +1049,20 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
               return t.run(f, args, ctx);
             },
           }
+        : t.name === "open_resolve"
+        ? {
+            ...t,
+            run: async (f, args, ctx) => {
+              const a = (args ?? {}) as { id?: unknown; status?: unknown };
+              const item = a.status === "done" && typeof a.id === "string" ? openStore().get(a.id) : undefined;
+              if (item?.kind === "ruling" && !seats.get(info.id)?.channel.personTurn) {
+                throw new Error(
+                  `${item.id} ("${item.title}") is a ruling: only the person can settle it, so it stays open until they answer (\`flotilla open approve\` or \`reply\`). Mark it done only in a turn their own message starts; dismiss it with a resolution if it no longer applies.`,
+                );
+              }
+              return t.run(f, args, ctx);
+            },
+          }
         : t.name === "work_update"
         ? {
             ...t,
@@ -1069,6 +1093,29 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
             },
           },
     );
+  /**
+   * A cloud coordinator's open_add or open_resolve, as its turn reports it, recorded in this page's open queue: the
+   * same coordinator, kind and title make the same item (and id) here as on its boat. A ruling it settles as done
+   * is the person's, and is left open unless the person started or wrote into the turn.
+   */
+  const mirrorOpen = (info: CoordinatorInfo, name: string, input: unknown): void => {
+    try {
+      const a = (input ?? {}) as Record<string, unknown>;
+      const store = openStore();
+      if (name === "open_add") {
+        const { item, existing } = store.add(newOpenItem({ ...a, coordinator: info.id }, store.now()), info.id);
+        if (item.kind === "ruling" && !existing) void notifier?.send(`*${info.name}*: ${rulingNotice(item)}`).catch(report("slack"));
+        return;
+      }
+      const item = typeof a.id === "string" ? store.get(a.id) : undefined;
+      if (!item || item.coordinator !== info.id || (item.status !== "open" && item.status !== "snoozed")) return;
+      if (a.status !== "done" && a.status !== "dismissed") return;
+      if (a.status === "done" && item.kind === "ruling" && !seats.get(info.id)?.channel.personTurn) return void logLine(`open: ${info.name} marked ruling ${item.id} done in a turn the person did not start; it stays open`);
+      store.resolve(item.id, a.status, info.id, typeof a.resolution === "string" ? a.resolution : undefined);
+    } catch (e) {
+      report(`open queue (${info.name}'s ${name})`)(e);
+    }
+  };
   const open = (state: CoordinatorState): Seat => {
     if (!fleet) throw new Error("Connect Boat before opening a coordinator");
     const info = state.info;
@@ -1076,7 +1123,10 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
       ? new CloudCoordinator(fleet, info.id, info.cloud, info.account)
       : new Coordinator(
           fleet,
-          () => followLaunches(goalAware([goalTool((a) => recordGoal(info, a)), ...currentTools(), ...(notifier ? [notifyTool(notifier, () => info.name)] : [])], info), info.id),
+          () => {
+            const tools = goalAware([goalTool((a) => recordGoal(info, a)), ...currentTools(), ...(notifier ? [notifyTool(notifier, () => info.name)] : [])], info);
+            return followLaunches(notifier ? notifyOnRuling(tools, notifier, () => info.name) : tools, info.id);
+          },
           opts.runCoordinator,
           info.id,
         );
@@ -1127,6 +1177,9 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         });
         return;
       }
+      // A cloud coordinator's open queue calls run on its own boat: the person's queue is here, so they are recorded here too.
+      const bare = e.kind === "tool" ? e.name.split(/__|[.:/]/).pop() : undefined;
+      if (info.cloud && e.kind === "tool" && (bare === "open_add" || bare === "open_resolve")) return mirrorOpen(info, bare, e.input);
       if (e.kind !== "tool" || !isGoalSet(e.name)) return;
       const a = (e.input ?? {}) as { goal?: unknown; met?: unknown };
       if (info.cloud && a.met === true) {
@@ -1497,6 +1550,26 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
     scheduleLook();
   };
   scheduleLook();
+  /**
+   * The open queue's own pass: snoozes that ran out open again, and the rulings that have waited on the person
+   * too long go to them on Slack in one digest (each at most once per RULING_REMIND_MS, kept in open.json).
+   */
+  const openPass = async (): Promise<void> => {
+    try {
+      const store = openStore();
+      store.reopenDue();
+      if (!notifier) return;
+      const due = store.takeReminders();
+      if (!due.length) return;
+      const names = new Map([...seats.values()].map((s) => [s.info.id, s.info.name]));
+      const r = await notifier.send(reminderDigest(due, (c) => names.get(c) ?? c), { repeat: true });
+      if (!r.sent) logLine(`open: the reminder of ${due.length} ruling${due.length === 1 ? "" : "s"} was not sent: ${r.why}`);
+    } catch (e) {
+      report("open queue")(e);
+    }
+  };
+  const openTimer = setInterval(() => void openPass(), opts.openCheckMs ?? 60_000);
+  openTimer.unref();
   const watches = new Map<string, BoatWatch>();
   const simUiCache = new Map<string, SimulatorUi[]>();
   const GLANCE_TTL_MS = 8_000;
@@ -1591,6 +1664,15 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
   const TREE_BOATS_KEEP_MS = 120_000;
   let treeBoats: TreeBoat[] = [];
   let treeBoatsAt = 0;
+  /** The open items, for the tree's count; an open queue that cannot be read leaves the count out. */
+  const openNow = (): OpenItem[] => {
+    try {
+      return openStore().list({ status: "open" });
+    } catch (e) {
+      report("open queue")(e);
+      return [];
+    }
+  };
   const treeNow = async (): Promise<Tree> => {
     try {
       // A boat whose history the page has not read yet (a slow read) shows as the work tracker last saw it, so a boat
@@ -1616,6 +1698,8 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
       })),
       boats: treeBoats,
       items: workStore().list(),
+      open: openNow(),
+      now: openStore().now(),
     });
   };
   // One loop serves every open /tree page: it rebuilds the tree every few seconds while a page listens and
@@ -2435,6 +2519,95 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         return send(res, 200, { removed: workMatch[1] });
       }
 
+      // The open queue: rulings and follow-ups the coordinators recorded for the person (src/open.ts).
+      if (path === "/api/open" && req.method === "GET") {
+        const status = url.searchParams.get("status") ?? "open";
+        if (!isOpenFilter(status)) return send(res, 400, { error: "status must be open, snoozed, done, dismissed or all" });
+        const coordinator = url.searchParams.get("coordinator") ?? undefined;
+        const store = openStore();
+        const items = store.list({ status, ...(coordinator ? { coordinator } : {}) });
+        return send(res, 200, {
+          items: redactDeep(items),
+          counts: openSummary(status === "open" ? items : store.list({ status: "open" }), store.now()),
+          coordinators: Object.fromEntries([...seats.values()].map((s) => [s.info.id, s.info.name])),
+        });
+      }
+      if (path === "/api/open" && req.method === "POST") {
+        const body = await readJson(req);
+        const bulk = Array.isArray(body.items);
+        const list: unknown[] = bulk ? body.items : [body];
+        if (!list.length) return send(res, 400, { error: "items is empty" });
+        const store = openStore();
+        try {
+          const checked = list.map((raw, i) => {
+            try {
+              const n = newOpenItem(raw, store.now());
+              if (!seats.has(n.coordinator)) {
+                const known = [...seats.values()].map((s) => `${s.info.id} (${s.info.name})`).join(", ") || "none";
+                throw new Error(`no coordinator ${n.coordinator} on this page; the coordinators are ${known}`);
+              }
+              return n;
+            } catch (e) {
+              throw new Error(bulk ? `item ${i + 1}: ${(e as Error).message}` : (e as Error).message);
+            }
+          });
+          const made = store.addMany(checked, "person");
+          return send(res, 200, bulk ? { items: made.map((m) => m.item) } : { item: made[0].item, existing: made[0].existing });
+        } catch (e) {
+          return send(res, 400, { error: (e as Error).message });
+        }
+      }
+      const openOne = /^\/api\/open\/(o[a-z0-9]{1,16})$/.exec(path);
+      if (openOne && req.method === "GET") {
+        const item = openStore().get(openOne[1]);
+        return item ? send(res, 200, { item: redactDeep(item) }) : send(res, 404, { error: `no open item ${openOne[1]}` });
+      }
+      const openAct = /^\/api\/open\/(o[a-z0-9]{1,16})\/(approve|reply|snooze|dismiss)$/.exec(path);
+      if (openAct) {
+        if (req.method !== "POST") return send(res, 405, { error: `${openAct[2]} takes POST` });
+        const [, id, action] = openAct;
+        const body = await readJson(req);
+        const store = openStore();
+        try {
+          const item = store.get(id);
+          if (!item) throw new OpenNotFound(`no open item ${id}`);
+          if (item.status === "done" || item.status === "dismissed") throw new OpenConflict(`${id} is already ${item.status}${item.resolution ? ` (${item.resolution})` : ""}`);
+          if (action === "snooze") {
+            const spec = typeof body.until === "string" ? body.until : typeof body.for === "string" ? body.for : "";
+            if (!spec.trim()) throw new Error('snooze needs "until": a duration (4h, 1d) or an ISO time');
+            return send(res, 200, { item: redactDeep(store.snooze(id, snoozeUntil(spec, store.now()), "person")) });
+          }
+          if (action === "dismiss") {
+            const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, TEXT_MAX) : "";
+            return send(res, 200, { item: redactDeep(store.resolve(id, "dismissed", "person", reason || undefined)) });
+          }
+          // Approve and reply are the person's answer: the item's coordinator is woken with it, as by its chat.
+          const seat = seats.get(item.coordinator);
+          if (!seat) throw new OpenConflict(`${id} is for coordinator ${item.coordinator}, which is not on this page (closed?); dismiss it, or tell another coordinator`);
+          const kindWord = item.kind === "ruling" ? "ruling" : "follow-up";
+          let text: string;
+          let resolution: string;
+          if (action === "approve") {
+            text = `Approved: ${item.recommendation}\n\n(The person approved your ${kindWord} ${item.id}, "${item.title}", with \`flotilla open approve\`. It is marked done in the open queue.)`;
+            resolution = `approved: ${item.recommendation}`;
+          } else {
+            const answer = typeof body.text === "string" ? body.text.trim() : "";
+            if (!answer) throw new Error("reply needs the text of your answer");
+            if (answer.length > 20_000) throw new Error("a reply is at most 20000 characters");
+            text = `${answer}\n\n(The person's answer to your ${kindWord} ${item.id}, "${item.title}", sent with \`flotilla open reply\`. It is marked done in the open queue.)`;
+            resolution = `replied: ${answer}`;
+          }
+          const done = store.resolve(id, "done", "person", resolution);
+          seat.touched = Date.now();
+          // Whether it was working when the answer came: if not, the answer starts its turn.
+          const busy = seat.channel.busy;
+          const asked = seat.channel.ask(text);
+          return send(res, 200, { item: redactDeep(done), coordinator: { id: seat.info.id, name: seat.info.name, busy }, ...asked });
+        } catch (e) {
+          return send(res, e instanceof OpenNotFound ? 404 : e instanceof OpenConflict ? 409 : 400, { error: (e as Error).message });
+        }
+      }
+
       if (path === "/api/relay/messages" && req.method === "GET") {
         return send(res, 200, relayHub ? await relayHub.recent() : []);
       }
@@ -2480,6 +2653,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
     url,
     checkIn: () => look(true),
     watch: () => look(false),
+    openCheck: openPass,
     close: () =>
       new Promise<void>((resolve) => {
         closing = true;
@@ -2497,6 +2671,7 @@ export async function serveUi(initialFleet: Fleet | undefined, opts: UiOptions):
         relayOff?.();
         clearInterval(sweep);
         clearTimeout(lookTimer);
+        clearInterval(openTimer);
         server.closeAllConnections();
         server.close(() => resolve());
       }),

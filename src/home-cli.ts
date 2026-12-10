@@ -198,6 +198,7 @@ export async function homeStatusLines(
     "  flotilla --remote ls | work | tree            its boats, work items and tree (`flotilla cloud use remote` drops --remote)",
     '  flotilla ask <coordinator> "…"                write to a coordinator and print its reply',
     "  flotilla chat <coordinator>                   read a coordinator's chat",
+    "  flotilla open                                 rulings and follow-ups waiting on you, across coordinators",
     "  flotilla --local                              start a page on this machine anyway",
   );
   return lines;

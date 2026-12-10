@@ -10,7 +10,8 @@ import type { Fleet } from "./fleet.ts";
 import { asActor } from "./audit.ts";
 import { redact } from "./redact.ts";
 import { goalFile, goalNotMet, goalText, openForGoal } from "./goal.ts";
-import { GOAL_FIRST, coordinatorText, fleetToolsFor, goalTool, type FleetTool } from "./tools.ts";
+import { notifierFor } from "./notify.ts";
+import { GOAL_FIRST, coordinatorText, fleetToolsFor, goalTool, notifyOnRuling, type FleetTool } from "./tools.ts";
 import type { WorkItem } from "./work.ts";
 
 export async function serveMcp(fleet: Fleet, tools: FleetTool[] = fleetToolsFor(fleet.config), coordinator = process.env.FLOTILLA_COORDINATOR || undefined): Promise<void> {
@@ -19,6 +20,11 @@ export async function serveMcp(fleet: Fleet, tools: FleetTool[] = fleetToolsFor(
   // launches wait for one, as a page coordinator's do; a file keeps it over a restart of this server.
   // Met is refused while its plan has work open, as the page refuses it, and a met goal has ended: its file goes.
   if (coordinator && !tools.some((t) => t.name === "goal_set")) tools = goalGated(tools, goalFile(coordinator, homedir()), () => fleet.work.list({ coordinator }));
+  // A ruling recorded here messages the person, as the page's coordinators' do, when this machine has Slack set up.
+  // Not on a boat (every boat flotilla launches has FLOTILLA_DEPTH): a cloud coordinator's rulings are sent by its
+  // home box, which records them from its turns, so the person is not told twice.
+  const notifier = fleet.onBoat || process.env.FLOTILLA_DEPTH !== undefined ? undefined : notifierFor(fleet.config);
+  if (notifier) tools = notifyOnRuling(tools, notifier, coordinator ? () => coordinator : undefined);
   for (const tool of tools) {
     server.registerTool(tool.name, { description: tool.description, inputSchema: tool.shape }, async (args: unknown) => {
       try {

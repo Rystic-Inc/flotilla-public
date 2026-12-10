@@ -6,6 +6,7 @@
 import { readFileSync } from "node:fs";
 import { UNKNOWN_PERSON } from "./config.ts";
 import { redactDeep } from "./redact.ts";
+import { openSummary, type OpenItem } from "./open.ts";
 import { asRead, type WorkItem, type WorkState } from "./work.ts";
 
 /** A coordinator as the tree needs it (a subset of `/api/coordinators`' view). */
@@ -88,6 +89,8 @@ export interface TreeMeta {
   needs: string[];
   person: { label: string; title: string };
   counts: { n: string; label: string }[];
+  /** The open queue (`flotilla open`), when any item in it is open: rulings, follow-ups, and rulings waiting over 4 hours. */
+  open?: { rulings: number; followups: number; overdue: number };
   /** ISO time of the newest change on the page. */
   at: string;
 }
@@ -102,6 +105,10 @@ export interface TreeInput {
   coordinators: TreeCoordinator[];
   boats: TreeBoat[];
   items: WorkItem[];
+  /** The open queue's items; only the open ones are counted. */
+  open?: OpenItem[];
+  /** The time a ruling's wait is judged by (the open queue's clock); now when unset. */
+  now?: number;
   person?: string;
 }
 
@@ -539,6 +546,8 @@ export function buildTree(raw: TreeInput): Tree {
     ],
     at: iso(newest),
   };
+  const open = openSummary(input.open ?? [], input.now);
+  if (open.rulings + open.followups) meta.open = open;
   return redactDeep({ meta, owners: out });
 }
 
@@ -578,7 +587,17 @@ export function treeTops(tree: Tree): TreeTop[] {
   return out;
 }
 
-/** The tree as plain text: heading, counts, each goal and its agents' items by state, and what waits on the person. */
+/** The open queue in one line: "Open: 2 rulings (1 waiting over 4h), 1 follow-up · flotilla open". */
+export function openLine(open: NonNullable<TreeMeta["open"]>): string {
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+  const parts = [
+    ...(open.rulings ? [`${plural(open.rulings, "ruling", "rulings")}${open.overdue ? ` (${open.overdue} waiting over 4h)` : ""}`] : []),
+    ...(open.followups ? [plural(open.followups, "follow-up", "follow-ups")] : []),
+  ];
+  return `Open: ${parts.join(", ")} · flotilla open`;
+}
+
+/** The tree as plain text: the open queue's count when any is open, heading, counts, each goal and its agents' items by state, and what waits on the person. */
 export function treeText(tree: Tree): string {
   const STATE: Record<WorkState, string> = { done: "Done", now: "Now", waiting: "Waiting", you: "On you", left: "Left" };
   // Finished work first: every merged pull request, whatever the state of its item, so work that merged
@@ -589,6 +608,7 @@ export function treeText(tree: Tree): string {
   );
   const listed = [...new Map(merged.sort((a, b) => a.n - b.n).map((m) => [m.n, `pull request #${m.n} (${m.of})`])).values()];
   const out: string[] = [
+    ...(tree.meta.open ? [openLine(tree.meta.open)] : []),
     tree.meta.h1,
     tree.meta.counts.map((c) => `${c.n} ${c.label}`).join(" · "),
     listed.length ? `Finished, merged: ${listed.join(", ")}` : "Finished, merged: no pull requests",

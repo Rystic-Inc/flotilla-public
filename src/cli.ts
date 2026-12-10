@@ -54,6 +54,16 @@ Work items (the plan, and each boat's branch and pull request after the boat is 
       With --remote (or \`flotilla cloud use remote\`), work commands read and change the home boat's items.
   flotilla tree [--json | --html] [--remote]            the work tree: goal, coordinator, state, branch, item, pull request
       flotilla tree --html > tree.html                 a copy of the /tree page that opens with no server
+      Its first line counts the open queue's rulings and follow-ups when any is open.
+
+Open queue (rulings only you can give, and follow-ups found on the way, kept past boats and goals)
+  flotilla open [ls] [--all] [--status open|snoozed|done|dismissed|all] [--coordinator <id>] [--json]
+      Every coordinator's open items, rulings first: id, kind, age (! after 4h), coordinator, title and recommendation.
+  flotilla open approve <id>                            approve its recommendation; its coordinator is woken with "Approved: …"
+  flotilla open reply <id> "<text>"                     answer in your own words; its coordinator is woken with your answer
+  flotilla open snooze <id> <4h|1d|2026-12-11T09:00Z>   hide it until then; it is open again after
+  flotilla open dismiss <id> [reason]                   close it without waking anyone
+      These use the home boat's page when one is configured (--local: this machine's queue and page).
 
 Accounts and models
   flotilla account [ls]                                 your accounts and whether each is ready
@@ -99,7 +109,7 @@ Cloud
       Coordinator turns the restart cuts short carry on once the page is back.
   flotilla cloud use <remote|local|name>                choose whether CLI commands target cloud by default, or which home boat
       this machine points at (one \`cloud up <name>\` brought up; each home boat's tokens are kept under its own name).
-      Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, sims, options, usage, tree, work.
+      Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, sims, options, usage, tree, work, open.
       With a home boat configured, up, ui and launch start nothing on this machine unless --local is passed;
       up --remote (or ui --remote) opens the home boat's page.
 
@@ -199,6 +209,7 @@ async function main(argv: string[]): Promise<void> {
       group: { type: "string" },
       goal: { type: "string" },
       state: { type: "string" },
+      status: { type: "string" },
       network: { type: "string" },
       "allow-host": { type: "string", multiple: true },
       "allow-env-files": { type: "boolean" },
@@ -240,6 +251,7 @@ async function main(argv: string[]): Promise<void> {
     const setup = await import("./setup.ts");
     return (await import("./slack-setup.ts")).slackCommand(setup.ensureConfig(), positionals, values);
   }
+  if (command === "open") return (await import("./open-cli.ts")).openCommand(positionals, values, { remote: Boolean(values.remote || leadingRemote), local: Boolean(values.local || leadingLocal) });
   if (command === "work") return workCommand(positionals, values, { remote: Boolean(values.remote || leadingRemote), local: Boolean(values.local || leadingLocal) });
   if (command === "doctor") return (await import("./setup.ts")).doctorCommand();
   if (command === "models") return (await import("./setup.ts")).modelsCommand(positionals[0], values);
@@ -647,7 +659,14 @@ async function main(argv: string[]): Promise<void> {
       ...(s.info.person ? { person: s.info.person } : {}),
       createdAt: s.info.createdAt,
     }));
-    return printTree(buildTree({ coordinators, boats, items: new WorkStore().list() }), values);
+    const { OpenStore } = await import("./open.ts");
+    let open: import("./open.ts").OpenItem[] = [];
+    try {
+      open = new OpenStore().list({ status: "open" });
+    } catch (e) {
+      process.stderr.write(`flotilla: the tree has no open count: ${(e as Error).message}\n`);
+    }
+    return printTree(buildTree({ coordinators, boats, items: new WorkStore().list(), open }), values);
   }
 
   let fleet: Fleet;

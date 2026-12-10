@@ -6,6 +6,7 @@ import { loadEnv, resolveSecret } from "./env.ts";
 import type { BoatInfo } from "./fleet.ts";
 import type { SimulatorUi } from "./simulators.ts";
 import type { UsageReport } from "./usage/tracker.ts";
+import type { NewOpenItem, OpenItem } from "./open.ts";
 import type { WorkItem } from "./work.ts";
 
 export interface RemoteTarget {
@@ -48,6 +49,24 @@ export interface RemoteLaunchResult {
   network?: string;
   prompt_id?: string;
   warnings?: string[];
+}
+
+/** The page's open queue as `GET /api/open` gives it: the items, the open counts, and each coordinator's name by id. */
+export interface RemoteOpenList {
+  items: OpenItem[];
+  counts: { rulings: number; followups: number; overdue: number };
+  coordinators: Record<string, string>;
+}
+
+/**
+ * What approving or answering an item did: the item (now done), and the coordinator woken with the answer
+ * (`busy`: it was working when the answer came; `joined`: the answer went into that turn).
+ */
+export interface RemoteOpenAnswer {
+  item: OpenItem;
+  coordinator: { id: string; name: string; busy: boolean };
+  seq?: number;
+  joined?: boolean;
 }
 
 export class RemoteError extends Error {
@@ -382,6 +401,39 @@ export class RemoteClient {
   /** Puts a boat on a work item, as `flotilla work attach` does on the page's machine. */
   attachWork(id: string, boat: string): Promise<{ item: WorkItem; boat: string; from?: string }> {
     return this.call("POST", `/api/work/${encodeURIComponent(id)}/attach`, { boat });
+  }
+
+  /** The open queue (src/open.ts): open items by default; `all` for every status. */
+  openItems(filter: { status?: string; coordinator?: string } = {}): Promise<RemoteOpenList> {
+    const q = new URLSearchParams();
+    if (filter.status) q.set("status", filter.status);
+    if (filter.coordinator) q.set("coordinator", filter.coordinator);
+    return this.call("GET", `/api/open${q.size ? `?${q}` : ""}`);
+  }
+
+  /** Records an item for a coordinator of the page's, as its open_add would; the same coordinator, kind and title is the same item. */
+  addOpen(item: NewOpenItem): Promise<{ item: OpenItem; existing: boolean }> {
+    return this.call("POST", "/api/open", item);
+  }
+
+  /** Approves an item's recommendation: it is done, and its coordinator is woken with "Approved: <recommendation>". */
+  approveOpen(id: string): Promise<RemoteOpenAnswer> {
+    return this.call("POST", `/api/open/${encodeURIComponent(id)}/approve`, {});
+  }
+
+  /** Answers an item in the person's own words: it is done, and its coordinator is woken with the answer. */
+  replyOpen(id: string, text: string): Promise<RemoteOpenAnswer> {
+    return this.call("POST", `/api/open/${encodeURIComponent(id)}/reply`, { text });
+  }
+
+  /** Hides an item until `until` (a duration such as 4h, or an ISO time); it is open again after. */
+  snoozeOpen(id: string, until: string): Promise<{ item: OpenItem }> {
+    return this.call("POST", `/api/open/${encodeURIComponent(id)}/snooze`, { until });
+  }
+
+  /** Closes an item without waking its coordinator. */
+  dismissOpen(id: string, reason?: string): Promise<{ item: OpenItem }> {
+    return this.call("POST", `/api/open/${encodeURIComponent(id)}/dismiss`, reason ? { reason } : {});
   }
 
   /** The work tree (src/tree.ts), as the cloud page draws it. */

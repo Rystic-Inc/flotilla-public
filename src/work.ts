@@ -4,9 +4,10 @@
 // it sees on Boat and GitHub; a coordinator, the page and `flotilla work` can
 // change them too.
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { expandHome } from "./env.ts";
+import { withFileLock } from "./file-lock.ts";
 
 export const WORK_PATH = expandHome(process.env.FLOTILLA_WORK ?? "~/.config/flotilla/work.json");
 
@@ -160,10 +161,6 @@ export interface ItemChange {
 
 export const isWorkState = (s: unknown): s is WorkState => typeof s === "string" && (WORK_STATES as readonly string[]).includes(s);
 
-/** How long a change waits for another process's, and how old a lock is before it counts as left behind. */
-const LOCK_WAIT_MS = 10_000;
-const LOCK_STALE_MS = 15_000;
-
 const ITEM_ID_RE = /^w[a-z0-9]{1,16}$/;
 export const isItemId = (s: unknown): s is string => typeof s === "string" && ITEM_ID_RE.test(s);
 
@@ -188,38 +185,13 @@ export class WorkStore {
 
   /**
    * Runs a change with the file locked, read fresh inside the lock, so two
-   * processes changing items at once each keep the other's change. A lock
-   * older than LOCK_STALE_MS was left by a process that died, and is taken.
+   * processes changing items at once each keep the other's change.
    */
   private locked<T>(change: () => T): T {
-    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
-    const lock = `${this.path}.lock`;
-    const deadline = Date.now() + LOCK_WAIT_MS;
-    for (;;) {
-      try {
-        closeSync(openSync(lock, "wx", 0o600));
-        break;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-        try {
-          if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) unlinkSync(lock);
-        } catch {
-          // Gone already: the next try takes it.
-        }
-        if (Date.now() > deadline) throw new Error(`work items are locked by another process (${lock})`);
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 + Math.floor(Math.random() * 10));
-      }
-    }
-    try {
+    return withFileLock(this.path, "work items", () => {
       this.load();
       return change();
-    } finally {
-      try {
-        unlinkSync(lock);
-      } catch {
-        // Taken as stale by another process; nothing to release.
-      }
-    }
+    });
   }
 
   private save(): void {

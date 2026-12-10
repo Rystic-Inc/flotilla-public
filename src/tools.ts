@@ -9,6 +9,8 @@ import type { BoatInfo, Fleet } from "./fleet.ts";
 import { redactDeep } from "./redact.ts";
 import { GOAL_MAX, goalText } from "./goal.ts";
 import { SIMULATORS, isRysticEnabled } from "./simulators.ts";
+import type { Notifier } from "./notify.ts";
+import { OPEN_KINDS, OPEN_STATUSES, OpenNotFound, type OpenItem, type OpenStore } from "./open.ts";
 import { WORK_STATES, asRead, guardItem, type WorkItem, type WorkStore } from "./work.ts";
 import { decidingPr, oldestFirst, parsePrUrl, prsOfItem } from "./work-tracker.ts";
 
@@ -391,6 +393,7 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
       },
     },
     ...workTools,
+    ...openTools,
     {
       name: "fleet_stop",
       description: "Remove a boat for good. Its files are not kept.",
@@ -582,6 +585,104 @@ export const workTools: FleetTool[] = [
     },
   },
 ];
+
+/** The open queue of the fleet this tool runs on. */
+function openStoreOf(fleet: Fleet): OpenStore {
+  const store = (fleet as { openItems?: OpenStore }).openItems;
+  if (!store) throw new Error("this fleet keeps no open queue");
+  return store;
+}
+
+/** An open item as a coordinator reads it: its own items say `you`. */
+function openView(i: OpenItem, me?: string): OpenItem | (Omit<OpenItem, "coordinator"> & { coordinator: string }) {
+  return me ? { ...i, coordinator: i.coordinator === me ? "you" : i.coordinator } : i;
+}
+
+/**
+ * The open queue as tools: a coordinator records what needs the person's ruling and what it found to do
+ * later, reads its items, and closes the ones it settled itself. The person settles the rest with `flotilla open`.
+ */
+export const openTools: FleetTool[] = [
+  {
+    name: "open_add",
+    description:
+      'Put something in the person\'s open queue, so it outlives this chat, your boats and your goal: kind "ruling" for a decision or approval only the person can give, kind "followup" for a suggestion or work you or a boat found that is outside the task. Give a one-line title (the ask or the idea) and a concrete recommendation: the exact action you will take if they approve. A ruling messages the person on Slack when that is set up; a follow-up is recorded quietly. They answer with `flotilla open approve` or `flotilla open reply`, which reaches you as their own message naming the item. The same kind and title again gives back the item already open. Returns the item with its id.',
+    shape: {
+      kind: z.enum(OPEN_KINDS).describe('"ruling": only the person can decide it. "followup": a suggestion or discovered work, recorded quietly'),
+      title: z.string().describe("The ask or the idea, in one line"),
+      recommendation: z.string().describe("What you will do if the person approves, concretely"),
+      boat: z.string().optional().describe("The boat it came from"),
+      item: z.string().optional().describe("The work item it is about"),
+      pr: z.string().optional().describe("The pull request it is about, by URL or number"),
+      coordinator: z.string().optional().describe("Only when you are not a coordinator yourself: the id of the coordinator the item is for"),
+    },
+    run: async (fleet, a, ctx) => {
+      const me = ctx?.coordinator;
+      if (me && a?.coordinator && a.coordinator !== me) throw new Error("you record open items for yourself; leave another coordinator's to it");
+      const coordinator = me ?? (typeof a?.coordinator === "string" ? a.coordinator : undefined);
+      if (!coordinator) throw new Error("open_add records an item for a coordinator: pass `coordinator` with its id");
+      const { item, existing } = openStoreOf(fleet).add({ coordinator, kind: a?.kind, title: a?.title, recommendation: a?.recommendation, boat: a?.boat, item: a?.item, pr: a?.pr }, me ?? "person");
+      return { ...openView(item, me), ...(existing ? { note: `already in the open queue as ${item.id}; its recommendation is brought up to date` } : {}) };
+    },
+  },
+  {
+    name: "open_list",
+    description:
+      'List items in the person\'s open queue: your own (all: true for every coordinator\'s), by status: open (the default; waits on the person), snoozed (hidden until its snoozeUntil), done, dismissed, or all. Rulings come first. Check it before open_add so you do not ask twice, and after the person answers.',
+    shape: {
+      status: z.enum([...OPEN_STATUSES, "all"]).optional().describe("open (default), snoozed, done, dismissed, or all"),
+      all: z.boolean().optional().describe("Every coordinator's items, not only yours"),
+    },
+    run: async (fleet, a, ctx) => {
+      const me = ctx?.coordinator;
+      return openStoreOf(fleet)
+        .list({ status: a?.status ?? "open" })
+        .filter((i) => !me || a?.all || i.coordinator === me)
+        .map((i) => openView(i, me));
+    },
+  },
+  {
+    name: "open_resolve",
+    description:
+      "Close one of your open items that you settled yourself or that no longer applies: done (handled) or dismissed (moot, superseded), with a resolution saying how. A ruling is the person's: mark it done only after they ruled. Items the person approves or answers with `flotilla open` are closed for you.",
+    shape: {
+      id: z.string(),
+      status: z.enum(["done", "dismissed"]),
+      resolution: z.string().optional().describe("How it was settled, or why it no longer applies"),
+    },
+    run: async (fleet, a, ctx) => {
+      const store = openStoreOf(fleet);
+      const me = ctx?.coordinator;
+      const item = store.get(String(a?.id ?? ""));
+      if (!item) throw new OpenNotFound(`no open item ${a?.id}`);
+      if (me && item.coordinator !== me) throw new Error(`${item.id} is another coordinator's open item (${item.coordinator}); leave it to that coordinator`);
+      return openView(store.resolve(item.id, a?.status, me ?? "person", a?.resolution), me);
+    },
+  },
+];
+
+/** The text a new ruling sends the person on Slack: what is asked, what is recommended, and how to answer. */
+export function rulingNotice(item: Pick<OpenItem, "id" | "title" | "recommendation">): string {
+  const rec = item.recommendation.length > 500 ? `${item.recommendation.slice(0, 500)}…` : item.recommendation;
+  return `Ruling needed (${item.id}): ${item.title}\nRecommended: ${rec}\nApprove: \`flotilla open approve ${item.id}\` · answer: \`flotilla open reply ${item.id} "…"\``;
+}
+
+/** open_add with a new ruling messaging the person on Slack; a follow-up, or an item already open, sends nothing. */
+export function notifyOnRuling(tools: FleetTool[], notifier: Notifier, from?: () => string): FleetTool[] {
+  return tools.map((t) =>
+    t.name !== "open_add"
+      ? t
+      : {
+          ...t,
+          run: async (fleet, args, ctx) => {
+            const made = (await t.run(fleet, args, ctx)) as OpenItem & { note?: string };
+            if (made.kind !== "ruling" || made.note) return made;
+            const r = await notifier.send(from ? `*${from()}*: ${rulingNotice(made)}` : rulingNotice(made)).catch((e: Error) => ({ sent: false as const, why: e.message }));
+            return { ...made, notified: r.sent ? "the person, on Slack" : `not sent: ${r.why}` };
+          },
+        },
+  );
+}
 
 export const fleetTools: FleetTool[] = fleetToolsFor();
 
