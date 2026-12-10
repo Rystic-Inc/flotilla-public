@@ -9,7 +9,7 @@ import type { FleetTool } from "../tools.ts";
 import type { AgentEvent } from "../boat.ts";
 import type { RelayHub, RelayMessage } from "./hub.ts";
 import { Mailbox } from "./mailbox.ts";
-import { BOAT_RELAY_SCRIPT, COORDINATOR, Relaycast, coordinatorDelivery, loadRelayState, relayBatchDelivery, relayDelivery, relayRules, saveRelayState, type RelayState } from "./relaycast.ts";
+import { BOAT_RELAY_SCRIPT, COORDINATOR, RelayNameError, Relaycast, coordinatorDelivery, fileAgentIds, loadRelayState, relayBatchDelivery, relayDelivery, relayRules, saveRelayState, type AgentIds, type RelayState } from "./relaycast.ts";
 
 export interface Relay {
   mode: "relay" | "mailbox";
@@ -289,6 +289,7 @@ export function attachRelay(
   retryMs = 1500,
   now: () => number = Date.now,
   timing: DeliveryTiming = DELIVERY_TIMING,
+  agentIds?: AgentIds,
 ): Relay {
   const inbox: RelayMessage[] = [];
   if (!state) {
@@ -334,16 +335,23 @@ export function attachRelay(
     };
   }
 
-  const cast = new Relaycast({ url: state.url, workspaceKey: state.workspaceKey, since: state.since, fetch: fetchImpl });
+  const cast = new Relaycast({ url: state.url, workspaceKey: state.workspaceKey, since: state.since, fetch: fetchImpl, agentIds: agentIds ?? fileAgentIds(state.workspaceId) });
   const courier = makeDeliverer(fleet, inbox, "relay", now, timing);
   // The relay is a hosted service that is sometimes out of reach; a boat is worth launching without it.
   fleet.hooks.onLaunch = async (name) => {
     let token: string | undefined;
     let why = "";
-    for (let attempt = 0; attempt < 3 && !token; attempt++) {
+    let refused: RelayNameError | undefined;
+    for (let attempt = 0; attempt < 3 && !token && !refused; attempt++) {
       if (attempt) await new Promise((r) => setTimeout(r, retryMs * attempt));
-      token = await cast.registerAgent(name).catch((e) => ((why = (e as Error).message), undefined));
+      token = await cast.registerAgent(name).catch((e) => {
+        if (e instanceof RelayNameError) refused = e;
+        why = (e as Error).message;
+        return undefined;
+      });
     }
+    // A name the relay will not give this boat stays refused however often it is asked for.
+    if (refused) return { warning: `${name} is not on the relay: ${refused.message}; it cannot message other boats (launch it under another name to put it on the relay)` };
     if (!token) return { warning: `${name} is not on the relay, which could not be reached (${why}); it cannot message other boats` };
     return {
       env: { FLOTILLA_RELAY_URL: state.url, FLOTILLA_RELAY_TOKEN: token },

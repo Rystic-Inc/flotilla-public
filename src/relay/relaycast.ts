@@ -1,14 +1,91 @@
 // Agent Relay's messaging service (Relaycast) over its REST API: one workspace
 // per fleet, one agent identity per boat, and the workspace event log as the
 // source of every message. The hosted service has no WebSocket, so this polls.
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { expandHome } from "../env.ts";
+import { withFileLock } from "../file-lock.ts";
 import type { RelayHub, RelayMessage } from "./hub.ts";
 
 export const HOSTED_URL = "https://armadillo.agentrelay.com/v1";
 export const STATE_PATH = expandHome(process.env.FLOTILLA_RELAY_STATE ?? "~/.config/flotilla/relay.json");
+/** The immutable ids of the agents this machine registered, per workspace, beside the relay state. */
+export const AGENT_IDS_PATH = join(dirname(STATE_PATH), "relay-agents.json");
 export const COORDINATOR = "coordinator";
+
+/** Relaycast compares agent names case-insensitively, so this is the key a name is kept and compared under. */
+export function agentKey(name: string): string {
+  return name.normalize("NFC").toLowerCase();
+}
+
+/** Names no boat may take on the relay: the coordinator's, in any casing. */
+export const RESERVED_AGENT_NAMES: ReadonlySet<string> = new Set([agentKey(COORDINATOR)]);
+
+export function isReservedAgentName(name: string): boolean {
+  return RESERVED_AGENT_NAMES.has(agentKey(name));
+}
+
+/** A relay name this install may not take: the coordinator's, or one another agent holds. Trying again does not help. */
+export class RelayNameError extends Error {
+  readonly code: "agent_name_reserved" | "agent_name_taken";
+  constructor(message: string, code: RelayNameError["code"]) {
+    super(message);
+    this.name = "RelayNameError";
+    this.code = code;
+  }
+}
+
+/**
+ * The immutable agent id Relaycast gave each name this install registered. Holding the id
+ * for a name is the proof that the agent under that name is this install's to replace or
+ * remove; a name is only ever reused or cleaned up when the agent there still has that id.
+ */
+export interface AgentIds {
+  get(name: string): string | undefined;
+  set(name: string, id: string): void;
+  delete(name: string): void;
+}
+
+export function memoryAgentIds(): AgentIds {
+  const ids = new Map<string, string>();
+  return {
+    get: (name) => ids.get(agentKey(name)),
+    set: (name, id) => void ids.set(agentKey(name), id),
+    delete: (name) => void ids.delete(agentKey(name)),
+  };
+}
+
+/**
+ * Agent ids kept in a file shared by every flotilla process on this machine (the page, the
+ * CLI, `flotilla mcp`), so a boat launched by one can be cleaned up by another. Ids are kept
+ * per workspace, and never travel with the relay state to a boat that launches boats: such
+ * a boat proves ownership only of the agents it registered itself.
+ */
+export function fileAgentIds(workspaceId: string, path = AGENT_IDS_PATH): AgentIds {
+  type All = Record<string, Record<string, string>>;
+  const read = (): All => {
+    try {
+      return JSON.parse(readFileSync(path, "utf8")) as All;
+    } catch {
+      return {};
+    }
+  };
+  const change = (fn: (ids: Record<string, string>) => void) =>
+    withFileLock(path, "relay agent ids", () => {
+      const all = read();
+      const ids = (all[workspaceId] ??= {});
+      fn(ids);
+      if (!Object.keys(ids).length) delete all[workspaceId];
+      const tmp = `${path}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(all, null, 2) + "\n", { mode: 0o600 });
+      renameSync(tmp, path);
+    });
+  return {
+    get: (name) => read()[workspaceId]?.[agentKey(name)],
+    set: (name, id) => change((ids) => void (ids[agentKey(name)] = id)),
+    delete: (name) => change((ids) => void delete ids[agentKey(name)]),
+  };
+}
 
 export interface RelayState {
   url: string;
@@ -38,6 +115,7 @@ export class Relaycast implements RelayHub {
   readonly url: string;
   private key: string;
   private fetchImpl: Fetch;
+  private agentIds: AgentIds;
   private participants = new Map<string, string[]>();
   private log: RelayMessage[] = [];
   private listeners = new Set<(m: RelayMessage) => void>();
@@ -45,11 +123,12 @@ export class Relaycast implements RelayHub {
   private polling = false;
   since: number;
 
-  constructor(opts: { url: string; workspaceKey: string; since?: number; fetch?: Fetch }) {
+  constructor(opts: { url: string; workspaceKey: string; since?: number; fetch?: Fetch; agentIds?: AgentIds }) {
     this.url = opts.url.replace(/\/$/, "");
     this.key = opts.workspaceKey;
     this.since = opts.since ?? 0;
     this.fetchImpl = opts.fetch ?? fetch;
+    this.agentIds = opts.agentIds ?? memoryAgentIds();
   }
 
   static async createWorkspace(name: string, url = HOSTED_URL, fetchImpl: Fetch = fetch): Promise<{ workspaceId: string; workspaceKey: string }> {
@@ -68,26 +147,79 @@ export class Relaycast implements RelayHub {
     const text = await res.text();
     const d = text ? JSON.parse(text) : { ok: res.ok };
     if (d.ok === false) {
-      const err = new Error(`relay ${method} ${path}: ${d.error?.message ?? res.status}`) as Error & { code?: string };
+      const err = new Error(`relay ${method} ${path}: ${d.error?.message ?? res.status}`) as Error & { code?: string; status?: number };
       err.code = d.error?.code;
+      err.status = res.status;
       throw err;
     }
     return d.data ?? d;
   }
 
-  /** Gives a name a fresh token, replacing any agent that already holds the name. */
+  /**
+   * Gives a boat's name a fresh token. A name that is already taken is replaced only when
+   * the agent holding it is one this install registered (it still has the immutable id
+   * kept for the name); any other agent is left alone and the name refused, as is the
+   * coordinator's name, which no boat may take.
+   */
   async registerAgent(name: string): Promise<string> {
+    if (isReservedAgentName(name)) throw new RelayNameError(`the relay name ${name} is reserved for the coordinator`, "agent_name_reserved");
     try {
-      return String((await this.call("POST", "/agents", { name, type: "agent" })).token);
+      return await this.createAgent(name);
     } catch (e) {
       if ((e as { code?: string }).code !== "agent_already_exists") throw e;
-      await this.removeAgent(name);
-      return String((await this.call("POST", "/agents", { name, type: "agent" })).token);
+      const taken = () => new RelayNameError(`the relay name ${name} is held by an agent this install did not register, which was left in place`, "agent_name_taken");
+      const mine = this.agentIds.get(name);
+      if (!mine) throw taken();
+      // A relay out of reach here is worth trying again, so its error is not a RelayNameError.
+      const holder = await this.holderId(name);
+      if (holder === null) return await this.createAgent(name);
+      if (holder !== mine) {
+        this.agentIds.delete(name);
+        throw taken();
+      }
+      await this.call("DELETE", `/agents/${encodeURIComponent(name)}`);
+      this.agentIds.delete(name);
+      return await this.createAgent(name);
     }
   }
 
+  /** Registers the coordinator on a new workspace. A coordinator already there is never replaced. */
+  async registerCoordinator(): Promise<string> {
+    return String((await this.call("POST", "/agents", { name: COORDINATOR, type: "agent" })).token);
+  }
+
+  private async createAgent(name: string): Promise<string> {
+    const d = await this.call("POST", "/agents", { name, type: "agent" });
+    // Without an id from the relay, nothing could later prove this agent is ours, so it is never replaced or removed.
+    if (d.id) this.agentIds.set(name, String(d.id));
+    else this.agentIds.delete(name);
+    return String(d.token);
+  }
+
+  /** The immutable id of the agent holding `name`, or null when no agent does. */
+  private async holderId(name: string): Promise<string | null> {
+    try {
+      const a = await this.call("GET", `/agents/${encodeURIComponent(name)}`);
+      return a?.id ? String(a.id) : null;
+    } catch (e) {
+      if ((e as { status?: number }).status === 404) return null;
+      throw e;
+    }
+  }
+
+  /**
+   * Takes a stopped boat's agent off the relay, only when it is still the one this install
+   * registered. An agent registered by anyone else, or under the coordinator's name, stays.
+   */
   async removeAgent(name: string): Promise<void> {
-    await this.call("DELETE", `/agents/${encodeURIComponent(name)}`).catch(() => {});
+    const mine = this.agentIds.get(name);
+    if (!mine || isReservedAgentName(name)) return;
+    try {
+      if ((await this.holderId(name)) === mine) await this.call("DELETE", `/agents/${encodeURIComponent(name)}`);
+      this.agentIds.delete(name);
+    } catch {
+      // Out of reach: the id is kept, so a later launch under this name can still replace the agent.
+    }
   }
 
   async agents(): Promise<string[]> {

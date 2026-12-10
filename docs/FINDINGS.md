@@ -129,6 +129,15 @@ Relay, the Claude Agent SDK, and per-agent usage logs.
 - **Resilient launches.** If the hosted relay is temporarily unreachable during
   a boat launch, Flotilla retries three times and then launches the boat
   without relay attached, returning a warning.
+- **Agent names and ownership.** An agent name is unique in a workspace
+  (compared case-insensitively), `POST /v1/agents` answers a taken name with
+  `agent_already_exists`, and `DELETE /v1/agents/<name>` deletes by name. So
+  that a name collision never removes another participant's identity, Flotilla
+  keeps the immutable agent `id` returned at registration
+  (`~/.config/flotilla/relay-agents.json`, per workspace) and replaces or
+  removes an agent only while `GET /v1/agents/<name>` still returns that id.
+  Any other collision is refused, and the boat launches without the relay and
+  says so. The `coordinator` name is reserved: no boat can register or remove it.
 - **Prompt isolation.** Delivery text and house rules mark `[relay]` messages
   as colleague messages rather than operator instructions so a mid-task message
   does not derail an agent's primary task.

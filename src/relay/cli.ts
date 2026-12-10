@@ -1,6 +1,6 @@
 import type { Fleet } from "../fleet.ts";
 import { attachRelay } from "./bridge.ts";
-import { COORDINATOR, HOSTED_URL, Relaycast, clearRelayState, coordinatorDelivery, loadRelayState, saveRelayState, type RelayState } from "./relaycast.ts";
+import { HOSTED_URL, Relaycast, clearRelayState, coordinatorDelivery, loadRelayState, saveRelayState, type RelayState } from "./relaycast.ts";
 
 export async function relayCommand(fleet: Fleet, args: string[], state: RelayState | null = loadRelayState() ?? null): Promise<void> {
   const [verb, ...rest] = args;
@@ -10,7 +10,7 @@ export async function relayCommand(fleet: Fleet, args: string[], state: RelaySta
     if (!existing) {
       const ws = await Relaycast.createWorkspace(`flotilla-${fleet.config.boat.namePrefix.replace(/-+$/, "") || "fleet"}`, HOSTED_URL);
       const cast = new Relaycast({ url: HOSTED_URL, workspaceKey: ws.workspaceKey });
-      existing = { url: HOSTED_URL, ...ws, coordinatorToken: await cast.registerAgent(COORDINATOR), since: 0 };
+      existing = { url: HOSTED_URL, ...ws, coordinatorToken: await cast.registerCoordinator(), since: 0 };
       saveRelayState(existing);
       out(`created relay workspace ${ws.workspaceId} at ${HOSTED_URL}`);
     }
