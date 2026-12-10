@@ -426,6 +426,15 @@ messages wait for one boat. Past that, a message is refused, and both the
 sender and the coordinator are told; the coordinator can still read it with
 `relay_messages`. Stopping the bridge hands over whatever is still waiting.
 
+With Agent Relay, a message the bridge has read but not yet got to its boat is
+saved in `~/.config/flotilla/relay.json` in the same write as the bridge's place
+in the relay's log, so a restart picks it up again. When Boat fails a delivery in
+a way that can clear (a server error, a rate limit, a broken connection), the
+bridge tries again, backing off, for up to 30 minutes. After that it gives up and
+tells the boat's coordinator. Before sending again, the bridge checks the boat's
+recent messages: a send that failed may still have reached the boat. Each message
+is delivered to a boat once, by its message ID, across retries and restarts.
+
 A cloud coordinator's turns run on the same agent server, so the page treats it
 the same way. It puts its own messages (relay messages and news of the boats)
 into the coordinator's running turn at most once every ten seconds; a message

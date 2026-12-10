@@ -6,10 +6,10 @@ import { asActor } from "../audit.ts";
 import type { Fleet } from "../fleet.ts";
 import { z } from "zod";
 import type { FleetTool } from "../tools.ts";
-import type { AgentEvent } from "../boat.ts";
+import { BoatError, isTransient, type AgentEvent } from "../boat.ts";
 import type { RelayHub, RelayMessage } from "./hub.ts";
 import { Mailbox } from "./mailbox.ts";
-import { BOAT_RELAY_SCRIPT, COORDINATOR, RelayNameError, Relaycast, coordinatorDelivery, fileAgentIds, loadRelayState, relayBatchDelivery, relayDelivery, relayRules, saveRelayState, type AgentIds, type RelayState } from "./relaycast.ts";
+import { BOAT_RELAY_SCRIPT, COORDINATOR, RelayNameError, Relaycast, coordinatorDelivery, fileAgentIds, loadRelayState, relayBatchDelivery, relayDelivery, relayRules, saveRelayState, type AgentIds, type PendingDelivery, type RelayState } from "./relaycast.ts";
 
 export interface Relay {
   mode: "relay" | "mailbox";
@@ -51,9 +51,36 @@ export interface DeliveryTiming {
   checkMs: number;
   /** How long such a turn is watched before the bridge stops looking. */
   watchMs: number;
+  /** How long a delivery Boat failed waits before each try after it; the last wait repeats. */
+  retryMs?: number[];
+  /** How long Boat may keep failing one boat's deliveries before the bridge gives up on them and tells the coordinator. */
+  retryForMs?: number;
 }
 
-export const DELIVERY_TIMING: DeliveryTiming = { spacingMs: 10_000, checkMs: 15_000, watchMs: 60 * 60_000 };
+export const DELIVERY_TIMING: DeliveryTiming = { spacingMs: 10_000, checkMs: 15_000, watchMs: 60 * 60_000, retryMs: [2_000, 5_000, 15_000, 30_000, 60_000], retryForMs: 30 * 60_000 };
+
+/** How many delivered messages the bridge remembers, to know one the log or a restart gives again. */
+export const DELIVERED_KEEP = 1000;
+
+/** A failed delivery worth trying again: Boat failing on its side, busy or rate-limiting, or the connection breaking. Anything else (no such boat, a refusal) would fail the same way again. */
+export function retryable(e: unknown): boolean {
+  return isTransient(e) || (e instanceof BoatError && [408, 409, 429].includes(e.status));
+}
+
+/**
+ * Whether the boat's newest steers and prompts carry `text`: a send that failed
+ * may still have reached Boat (the connection broke after Boat took it, say).
+ * A prompt can carry a note before the text, so the text is matched at the end.
+ */
+export function reached(events: AgentEvent[], text: string): boolean {
+  const t = text.trim();
+  return events.some((e) => (e.kind === "steer" || e.kind === "prompt") && e.text.trim().endsWith(t));
+}
+
+/** What the bridge saves beside the relay cursor. */
+type Saved = Required<Pick<RelayState, "pending" | "delivered">>;
+
+const span = (ms: number) => (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))}s` : `${Math.round(ms / 60_000)}m`);
 
 /** One relay delivery as it was first written, and how many times it has been sent again. */
 export interface Item {
@@ -91,6 +118,8 @@ interface Lane {
   watch?: NodeJS.Timeout;
   watchUntil: number;
   work: Promise<void>;
+  /** Since when Boat has failed this boat's deliveries, and how many times; cleared by one that goes out. */
+  failing?: { since: number; tries: number };
 }
 
 /** How a watched turn stands: still running, or ended with what it never took (the conversation already reset when needed). */
@@ -133,11 +162,54 @@ function resendNote(stuck: boolean, lost: number): string {
   return `[flotilla] ${lost === 1 ? "This message was" : "These messages were"} sent into your last turn as it ended, and this boat's agent server dropped ${lost === 1 ? "it" : "them"}, so you have not seen ${lost === 1 ? "it" : "them"}. Act on ${lost === 1 ? "it" : "them"} now:`;
 }
 
-function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now: () => number, timing: DeliveryTiming) {
+/**
+ * Hands relay messages to their boats. Every message read for a boat is
+ * pending until Boat has taken it, and `store` (when given) is called with
+ * what is pending and what was delivered whenever either changes, so a failed
+ * send or a restart loses nothing and delivers nothing twice.
+ */
+function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now: () => number, timing: DeliveryTiming, store?: (saved: Saved) => void) {
   const lanes = new Map<string, Lane>();
   const delivered = new Map<string, number[]>();
+  /** Messages read for a boat and not yet delivered, by `<recipient> <message id>`, oldest first. */
+  const pending = new Map<string, PendingDelivery>();
+  /** The latest messages delivered or given up on, by the same key. */
+  const done = new Set<string>();
+  const retryMs = timing.retryMs?.length ? timing.retryMs : DELIVERY_TIMING.retryMs!;
+  const retryForMs = timing.retryForMs ?? DELIVERY_TIMING.retryForMs!;
   let log: (line: string) => void = () => {};
   let stopped = true;
+  const keyOf = (to: string, m: RelayMessage) => `${to} ${m.id}`;
+  /** Saves what is pending and what was delivered; a failure to is said, and the next change saves again. */
+  const persist = () => {
+    if (!store) return;
+    try {
+      store({ pending: [...pending.values()], delivered: [...done] });
+    } catch (e) {
+      log(`${prefix}: could not save what is left to deliver: ${(e as Error).message}`);
+    }
+  };
+  /** Marks messages delivered (or given up on): no longer pending, and not to be delivered again. */
+  const finish = (to: string, batch: RelayMessage[]) => {
+    for (const m of batch) {
+      const k = keyOf(to, m);
+      pending.delete(k);
+      done.delete(k);
+      done.add(k);
+    }
+    for (const k of done) {
+      if (done.size <= DELIVERED_KEEP) break;
+      done.delete(k);
+    }
+  };
+  /** Records the text a send of `batch` is about to put to Boat, saved before Boat answers, since until it does whether the boat got it is unknown. */
+  const trying = (to: string, batch: RelayMessage[], text: string) => {
+    for (const m of batch) {
+      const p = pending.get(keyOf(to, m));
+      if (p) p.tried = text;
+    }
+    if (batch.length) persist();
+  };
   const lane = (to: string): Lane => {
     let l = lanes.get(to);
     if (!l) lanes.set(to, (l = { waiting: [], notes: [], held: [], holding: false, heldFrom: new Set(), refused: new Map(), sent: [], lastAt: -Infinity, watchUntil: 0, work: Promise.resolve() }));
@@ -180,8 +252,13 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
     if (parts.length) {
       const text = parts.join("\n\n");
       l.lastAt = now();
+      trying(to, batch, text);
       // A new turn checks for itself whether the conversation is stuck, unless settle just did.
       const r = await fleet.tell(to, text, { checked: ended.checked });
+      if (batch.length) {
+        finish(to, batch);
+        persist();
+      }
       if (ended.checked) l.sent = [];
       l.sent.push({ text, items, ...(r.how === "prompted" ? { promptId: r.promptId } : {}) });
       if (batch.length) log(`${prefix}: ${froms(batch)} -> ${to} (${r.how}${batch.length > 1 ? `, ${batch.length} messages in one` : ""})`);
@@ -201,6 +278,65 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
     if (given) notice(to, `${given} relay deliver${given === 1 ? "y" : "ies"} could not get through to the agent after ${RESEND_LIMIT + 1} tries; read the boat (fleet_read) and pass on what matters`);
   };
 
+  /**
+   * Of `batch`, what is still to send. A send that failed, or that a restart
+   * cut short, may have reached the boat anyway: what the boat's newest steers
+   * and prompts show it got is delivered, and is not sent again.
+   */
+  const unsent = async (to: string, batch: RelayMessage[]): Promise<{ left: RelayMessage[]; took: string[] }> => {
+    const tried = batch.map((m) => pending.get(keyOf(to, m))).filter((p): p is PendingDelivery & { tried: string } => Boolean(p?.tried));
+    if (!tried.length) return { left: batch, took: [] };
+    const { events } = await fleet.turnState(to);
+    const took = [...new Set(tried.map((p) => p.tried))].filter((t) => reached(events, t));
+    const got = tried.filter((p) => took.includes(p.tried)).map((p) => p.message);
+    for (const p of tried) delete (p as PendingDelivery).tried;
+    if (got.length) {
+      finish(to, got);
+      persist();
+      log(`${prefix}: ${froms(got)} -> ${to} (Boat took ${got.length === 1 ? "it" : "them"} though the send failed; not sent again)`);
+    }
+    return { left: batch.filter((m) => pending.has(keyOf(to, m))), took };
+  };
+
+  /**
+   * A delivery Boat failed goes back to the head of the boat's queue and is
+   * tried again, with what arrived meanwhile, for as long as the failure is one
+   * that can clear, up to retryForMs. Then, or on any other failure, it is
+   * given up on.
+   */
+  const failed = (to: string, batch: RelayMessage[], notes: string[], e: unknown) => {
+    const l = lane(to);
+    const left = batch.filter((m) => pending.has(keyOf(to, m)));
+    if (!left.length && !notes.length) return;
+    const what = left.length ? froms(left) : "flotilla note";
+    const why = (e as Error).message;
+    const t = now();
+    const f = (l.failing ??= { since: t, tries: 0 });
+    if (retryable(e) && t - f.since < retryForMs) {
+      l.waiting.unshift(...left);
+      l.notes.unshift(...notes);
+      if (stopped) return log(`${prefix}: ${what} -> ${to} not delivered yet: ${why}; kept to send when the bridge starts again`);
+      const delay = retryMs[Math.min(f.tries++, retryMs.length - 1)];
+      log(`${prefix}: ${what} -> ${to} not delivered yet: ${why}; trying again in ${span(delay)}`);
+      clearTimeout(l.timer);
+      (l.timer = setTimeout(() => ((l.timer = undefined), flush(to)), delay)).unref?.();
+      return;
+    }
+    l.failing = undefined;
+    if (left.length) {
+      finish(to, left);
+      persist();
+    }
+    log(`${prefix}: ${what} -> ${to} not delivered: ${why}`);
+    if (retryable(e) && left.length) {
+      notice(
+        to,
+        `${left.length} relay message${left.length === 1 ? "" : "s"} from ${froms(left)} could not be delivered: Boat kept failing for ${span(t - f.since)} (${why}). ` +
+          `Read ${left.length === 1 ? "it" : "them"} with relay_messages and pass on what matters`,
+      );
+    }
+  };
+
   const flush = (to: string) =>
     serially(to, async () => {
       const l = lane(to);
@@ -212,11 +348,21 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
       const batch = l.waiting.splice(0);
       const notes = l.notes.splice(0);
       if (!batch.length && !notes.length) return;
-      const ended = await settle(to).catch((e): Settled => {
-        log(`${prefix}: -> ${to}: could not check its turn: ${(e as Error).message}`);
-        return { running: true, lost: [], stuck: false, checked: false };
-      });
-      await send(to, batch, ended, notes).catch((e) => log(`${prefix}: ${batch.length ? froms(batch) : "flotilla note"} -> ${to} not delivered: ${(e as Error).message}`));
+      try {
+        const { left, took } = await unsent(to, batch);
+        // A note that went in with what Boat took after all is not sent again either.
+        const fresh = notes.filter((n) => !took.some((t) => t.includes(n)));
+        if (left.length || fresh.length) {
+          const ended = await settle(to).catch((e): Settled => {
+            log(`${prefix}: -> ${to}: could not check its turn: ${(e as Error).message}`);
+            return { running: true, lost: [], stuck: false, checked: false };
+          });
+          await send(to, left, ended, fresh);
+        }
+        l.failing = undefined;
+      } catch (e) {
+        failed(to, batch, notes, e);
+      }
     });
 
   /** Looks at the boat's turn until it ends, then puts back what it never took. */
@@ -348,8 +494,14 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
     for (const raw of m.to.split(",")) {
       const to = raw.trim();
       if (!to) continue;
+      // The log can give a message again, and a restart can read one again: each reaches its recipient once.
+      if (done.has(keyOf(to, m)) || pending.has(keyOf(to, m))) {
+        log(`${prefix}: ${m.from} -> ${to}: message ${m.id} came again; it is delivered once`);
+        continue;
+      }
       if (to === COORDINATOR) {
         inbox.push(m);
+        finish(to, [m]);
         log(`${prefix}: ${m.from} -> coordinator`);
       } else if (!to.startsWith("#")) {
         // Loop protection: at most BRIDGE_LIMIT a window go on to one boat; the rest wait, in order, in a bounded queue.
@@ -360,6 +512,8 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
           refuse(to, m);
           continue;
         }
+        // Pending until Boat takes it, and saved with the cursor, so neither the rate limit's wait, a failed send nor a restart loses it.
+        pending.set(keyOf(to, m), { to, message: m });
         l.held.push(m);
         release(to);
         if (l.held.length) hold(to, m);
@@ -393,7 +547,22 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
       if (l.sent.length) watch(to);
     }
   };
-  return { deliver, stop, start };
+  /**
+   * Takes back what an earlier run saved: what it had delivered, and what it
+   * had not, which goes out when the bridge starts, through the rate limit as
+   * the earlier run's count of what it handed on is not saved.
+   */
+  const restore = (saved: Partial<Saved>) => {
+    for (const k of saved.delivered ?? []) done.add(k);
+    for (const p of saved.pending ?? []) {
+      if (!p?.to || !p.message) continue;
+      const k = keyOf(p.to, p.message);
+      if (pending.has(k) || done.has(k)) continue;
+      pending.set(k, { ...p });
+      lane(p.to).held.push(p.message);
+    }
+  };
+  return { deliver, stop, start, restore, persist };
 }
 
 /**
@@ -456,7 +625,10 @@ export function attachRelay(
   }
 
   const cast = new Relaycast({ url: state.url, workspaceKey: state.workspaceKey, since: state.since, fetch: fetchImpl, agentIds: agentIds ?? fileAgentIds(state.workspaceId) });
-  const courier = makeDeliverer(fleet, inbox, "relay", now, timing);
+  // The cursor saved is the last one the bridge has taken every message up to: each one is delivered, or saved as pending in the same write.
+  let since = state.since;
+  const courier = makeDeliverer(fleet, inbox, "relay", now, timing, (saved) => save({ ...state, since, ...saved }));
+  courier.restore(state);
   // The relay is a hosted service that is sometimes out of reach; a boat is worth launching without it.
   fleet.hooks.onLaunch = async (name) => {
     let token: string | undefined;
@@ -477,7 +649,8 @@ export function attachRelay(
       env: { FLOTILLA_RELAY_URL: state.url, FLOTILLA_RELAY_TOKEN: token },
       files: [{ path: ".flotilla/relay.py", content: BOAT_RELAY_SCRIPT }],
       // A boat that launches boats puts them on the same relay; it gets no way to speak as the coordinator.
-      fleetFiles: [{ path: ".config/flotilla/relay.json", content: JSON.stringify({ ...state, coordinatorToken: "", since: 0 }) + "\n" }],
+      // Nor any message pending for this fleet's boats.
+      fleetFiles: [{ path: ".config/flotilla/relay.json", content: JSON.stringify({ url: state.url, workspaceId: state.workspaceId, workspaceKey: state.workspaceKey, coordinatorToken: "", since: 0 }) + "\n" }],
       rules: relayRules(name, "relay"),
     };
   };
@@ -493,7 +666,11 @@ export function attachRelay(
       if (unsub) return;
       unsub = cast.onMessage((m) => courier.deliver(m));
       courier.start(log);
-      cast.start(intervalMs, () => save({ ...state, since: cast.since }));
+      // Every message of the batch is delivered or pending by now (deliver takes them in at once), so the cursor can move past them.
+      cast.start(intervalMs, () => {
+        since = cast.since;
+        courier.persist();
+      });
     },
     stop() {
       unsub?.();
