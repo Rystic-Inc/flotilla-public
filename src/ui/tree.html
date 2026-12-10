@@ -5,7 +5,7 @@
 <title>Work tree</title>
 <!-- The work-tree skill's page (docs/work-tree/template.html), reading flotilla's /api/tree instead of a Claude Artifact database. Rules: docs/work-tree/DISPLAY-RULES.md. -->
 <style>
-/* Layout: one column. Count line, legend, then one left-to-right tree: person, goal, agent on its Boat box, state (Done, Now, On you, Left), branch, ticket or run, pull request or result, and who started the row's boats. Agents that serve one goal sit under one goal box; an agent with no goal hangs straight off the person. Each agent names who started it under its box. */
+/* Layout: one column. Count line, legend, then one left-to-right tree: person, goal, agent on its Boat box, state (Done, Now, Waiting, On you, Left), branch, ticket or run, pull request or result, and who started the row's boats. Agents that serve one goal sit under one goal box; an agent with no goal hangs straight off the person. Each agent names who started it under its box. */
 :root {
   --paper: #ffffff;
   --ink: #000000;
@@ -105,7 +105,7 @@ details.keybox .legend { margin-top: 10px; }
     <span><i class="key person"></i>Asked for or ruled by you</span>
     <span><i class="key"></i>Done by an agent</span>
     <span><i class="key wait"></i>Waiting on you</span>
-    <span><i class="key none"></i>Failed or open</span>
+    <span><i class="key none"></i>Failed, open, or waiting but not on you</span>
     <span><i class="key future"></i>Not started yet</span>
     <span><i class="key goal"></i>Goal, not met yet</span>
     <span><i class="key goal met"></i>Goal met</span>
@@ -128,7 +128,7 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
   // The last column, who started a row's boats, is drawn only when some row has boats.
   var X = [8, 146, 412, 614, 748, 990, 1264, 1490], W = [120, 248, 184, 116, 224, 256, 208, 192], VW = 1480, VW_BY = 1690;
   var COLS = ["Person", "Goal", "Agent", "State", "Branch", "Ticket or run", "Pull request"], BY_COL = "Started by";
-  var STATES = [["done", "Done", "agent"], ["now", "Now", "run"], ["you", "On you", "wait"], ["left", "Left", "future"]];
+  var STATES = [["done", "Done", "agent"], ["now", "Now", "run"], ["waiting", "Waiting", "none"], ["you", "On you", "wait"], ["left", "Left", "future"]];
   var rowH = 22, boxH = 16, gap = 14, ownerGap = 18, top = 30;
   var STYLES = { person: 1, agent: 1, none: 1, run: 1, wait: 1, future: 1, goal: 1, goalmet: 1 };
   var prev = null, lastRaw = null, opened = {};
@@ -155,9 +155,9 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
     it = it || {};
     return { l: str(it.l), r: it.r == null || it.r === "" ? null : str(it.r), t: str(it.t), lc: cls(it.lc), rc: cls(it.rc), s: str(it.s), by: str(it.by) };
   }
-  // An item's state: its own "s" (done, now, you, left), else read from its box styles.
+  // An item's state: its own "s" (done, now, waiting, you, left), else read from its box styles.
   function stateOf(it) {
-    if (it.s === "done" || it.s === "now" || it.s === "you" || it.s === "left") return it.s;
+    if (it.s === "done" || it.s === "now" || it.s === "waiting" || it.s === "you" || it.s === "left") return it.s;
     if (it.lc === "wait" || it.rc === "wait") return "you";
     if (done1(it)) return "done";
     if (it.lc === "future" && (!it.r || it.rc === "future")) return "left";
@@ -166,7 +166,7 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
   function count(p) { return Array.isArray(p) ? { n: str(p[0]), label: str(p[1]) } : { n: str((p || {}).n), label: str((p || {}).label) }; }
   // An owner row may carry goals: [{label, cls, title}]. Each of its branches sits behind a goal: the one its
   // own "goal" field names, else the owner's first goal; goal "" (or an owner with no goals) means no goal.
-  // Under each of its goals (and under no goal) the owner's items are split by state: Done, Now, On you,
+  // Under each of its goals (and under no goal) the owner's items are split by state: Done, Now, Waiting, On you,
   // Left, always in that order; a branch shows under each state it has items in. tops() then puts the goal
   // before the agent.
   function owner(o) {

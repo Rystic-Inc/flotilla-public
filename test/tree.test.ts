@@ -551,3 +551,44 @@ test("the page reads a goal box met only when every agent under it says so", () 
   const goals = drawPage(tree).boxes.filter((b) => b.col === 1);
   assert.deepEqual(goals.map((b) => [b.label, b.cls]), [["Checkout live", "goal"], ["Docs site live", "goal"]]);
 });
+
+test("an item that stopped with nothing asked of the person is under Waiting: no count, no Needs you line", () => {
+  const first = item({ title: "Nightly diff", state: "now", boats: ["n"], pr: { url: "https://github.com/o/r/pull/9567", repo: "o/r", number: 9567, state: "open", checks: "failing" } });
+  const parked = item({
+    title: "Validated end to end",
+    state: "waiting",
+    boats: ["v"],
+    after: [first.id],
+    history: [{ at: 1000, to: "left", by: "c1", why: "planned" }, { at: 2000, from: "now", to: "waiting", by: "flotilla", why: "v stopped working with no pull request; it waits for Nightly diff" }],
+  });
+  const gone = item({ title: "Size it up", state: "waiting", boats: ["s"] });
+  const red = item({ title: "Fix the build", state: "waiting", boats: ["f"], pr: { url: "https://github.com/o/r/pull/12", repo: "o/r", number: 12, state: "open", checks: "failing" } });
+  const tree = buildTree({
+    coordinators: [coord],
+    boats: [
+      { name: "n", state: "running", item: first.id, glance: { working: true } },
+      { name: "v", state: "idle", item: parked.id, glance: { working: false, status: "done" } },
+    ],
+    items: [first, parked, gone, red],
+  });
+  const p = byL(tree, "Validated end to end");
+  assert.deepEqual([p.s, p.r, p.lc, p.rc], ["waiting", "after #9567", "agent", "none"]);
+  assert.match(p.t, /^Waiting, not on you: its coordinator moves it on$/m);
+  assert.match(p.t, new RegExp(`^After: Nightly diff \\(${first.id}, not done\\)$`, "m"));
+  assert.doesNotMatch(p.t, /Waits on you/);
+  assert.deepEqual([byL(tree, "Size it up").r, byL(tree, "Size it up").rc], ["waiting: boat gone", "none"]);
+  assert.deepEqual([byL(tree, "Fix the build").s, byL(tree, "Fix the build").r], ["waiting", "#12 failing"]);
+  assert.deepEqual(tree.meta.needs, []);
+  assert.equal(tree.meta.note, "Nothing waits on you.");
+  assert.equal(tree.meta.counts.find((c) => c.label === "waiting on you")!.n, "0");
+  assert.notEqual(tree.owners[0].cls, "wait");
+  // The outline has Waiting between Now and On you; the page knows the state too.
+  const text = treeText(tree);
+  assert.match(text, /^ *Now\n(?:.*\n)*? *Waiting\n.*after #9567 +Validated end to end/m);
+  assert.match(text, /Nothing needs you\./);
+  assert.match(treeHtml(), /\["waiting", "Waiting", "none"\]/);
+  // Once what it waits for is done, it no longer names it in its box.
+  const after = buildTree({ coordinators: [coord], boats: [], items: [{ ...first, state: "done", pr: { ...first.pr!, state: "merged" } }, parked] });
+  assert.equal(byL(after, "Validated end to end").r, "waiting: boat gone");
+  assert.match(byL(after, "Validated end to end").t, /After: Nightly diff \(w\d+, done\)/);
+});

@@ -202,7 +202,7 @@ export function compareSnapshot(snap: TreeSnapshot, truth: TruthReading, changes
   }
   const items = flattenTree(snap.body);
   for (const i of items) {
-    if (!["done", "now", "you", "left"].includes(i.s)) add(`item:${i.l}`, `item "${i.l}" has state "${i.s}"; it must be done, now, you or left`);
+    if (!["done", "now", "waiting", "you", "left"].includes(i.s)) add(`item:${i.l}`, `item "${i.l}" has state "${i.s}"; it must be done, now, waiting, you or left`);
   }
   if (!truth.github.error) {
     const known = new Set(truth.github.prs.map((p) => p.number));
@@ -231,7 +231,7 @@ export function compareSnapshot(snap: TreeSnapshot, truth: TruthReading, changes
       }
       if (p.state === "merged" && !(it.s === "done" && mergedRe(p.number).test(r))) {
         add(key, `PR #${p.number} is merged on GitHub; the tree shows "${it.l}" as ${it.s} "${r}"`);
-      } else if (p.state === "open" && !((it.s === "now" || it.s === "you") && !/\bmerged\b/.test(r))) {
+      } else if (p.state === "open" && !((it.s === "now" || it.s === "waiting" || it.s === "you") && !/\bmerged\b/.test(r))) {
         add(key, `PR #${p.number} is open on GitHub; the tree shows "${it.l}" as ${it.s} "${r}"`);
       } else if (p.state === "closed" && (/\bmerged\b/.test(r) || openRe(p.number).test(r) || isRunning(it))) {
         add(key, `PR #${p.number} was closed unmerged on GitHub; the tree shows "${it.l}" as ${it.s} "${r}"`);

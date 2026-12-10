@@ -10,8 +10,11 @@ import { expandHome } from "./env.ts";
 
 export const WORK_PATH = expandHome(process.env.FLOTILLA_WORK ?? "~/.config/flotilla/work.json");
 
-/** Not started (`left`), being worked (`now`), waiting on a person (`you`), finished (`done`). */
-export const WORK_STATES = ["left", "now", "you", "done"] as const;
+/**
+ * Not started (`left`), being worked (`now`), stopped with nothing asked of the person (`waiting`: its
+ * coordinator moves it on), waiting on a person (`you`), finished (`done`).
+ */
+export const WORK_STATES = ["left", "now", "waiting", "you", "done"] as const;
 export type WorkState = (typeof WORK_STATES)[number];
 
 export interface PullRequest {
@@ -113,6 +116,8 @@ export interface WorkItem {
    */
   told?: Record<string, "merged" | "closed">;
   notes?: string;
+  /** The ids of the work items it waits for: while one is not done, it says so when it stops. */
+  after?: string[];
   history: StateChange[];
   createdAt: number;
   updatedAt: number;
@@ -127,6 +132,8 @@ export interface NewItem {
   notes?: string;
   coordinator?: string;
   state?: WorkState;
+  /** The ids of the work items it waits for. */
+  after?: string[];
 }
 
 export interface ItemChange {
@@ -135,6 +142,8 @@ export interface ItemChange {
   goal?: string;
   notes?: string;
   state?: WorkState;
+  /** The ids of the work items it waits for (replaces the list; empty for none). */
+  after?: string[];
   branch?: string;
   repo?: string;
   pr?: PullRequest;
@@ -227,6 +236,17 @@ export class WorkStore {
     }
   }
 
+  /** The ids as kept: each once, each an item there is, none the item itself. */
+  private afterOf(ids: unknown, self?: string): string[] {
+    if (!Array.isArray(ids)) throw new Error("after must be a list of work item ids");
+    const out = [...new Set(ids.map((x) => String(x).trim()).filter(Boolean))];
+    for (const id of out) {
+      if (id === self) throw new Error("a work item cannot wait for itself");
+      if (!this.items.has(id)) throw new Error(`after names no work item ${id}`);
+    }
+    return out;
+  }
+
   get(id: string): WorkItem | undefined {
     this.load();
     const i = this.items.get(id);
@@ -254,6 +274,7 @@ export class WorkStore {
       if (!title) throw new Error("a work item needs a title");
       if (n.state !== undefined && !isWorkState(n.state)) throw new Error(`state must be one of ${WORK_STATES.join(", ")}`);
       const state = n.state ?? "left";
+      const after = n.after === undefined ? [] : this.afterOf(n.after);
       const item: WorkItem = {
         id: this.newId(),
         ...(n.coordinator ? { coordinator: n.coordinator } : {}),
@@ -263,6 +284,7 @@ export class WorkStore {
         state,
         boats: [],
         ...(n.notes?.trim() ? { notes: n.notes.trim() } : {}),
+        ...(after.length ? { after } : {}),
         history: [{ at: now, to: state, by, why: "planned" }],
         createdAt: now,
         updatedAt: now,
@@ -300,6 +322,7 @@ export class WorkStore {
     if (change.group !== undefined && change.group.trim()) set("group", change.group.trim());
     if (change.goal !== undefined) set("goal", change.goal.trim());
     if (change.notes !== undefined) set("notes", change.notes.trim());
+    if (change.after !== undefined && JSON.stringify(item.after ?? []) !== JSON.stringify(this.afterOf(change.after, id))) set("after", this.afterOf(change.after, id));
     set("branch", change.branch);
     set("repo", change.repo);
     // An item from before told was kept takes the pull requests it had finished as told, the first time its pull requests change.
@@ -409,21 +432,40 @@ export function waitsOnNoOne(pr: PullRequest): boolean {
 }
 
 /**
+ * An open pull request with a failing check, on an item a coordinator has: the coordinator is told of the
+ * check and has it fixed, so nothing is asked of the person yet. An item no coordinator has is the person's own.
+ */
+export function waitsOnCoordinator(item: Pick<WorkItem, "coordinator">, pr: PullRequest): boolean {
+  return pr.state === "open" && !pr.draft && pr.checks === "failing" && Boolean(item.coordinator);
+}
+
+/**
  * What GitHub says against the state an item has, from its pull requests as last read: one merged and none
  * open is done; an open one is never done or not started, and a draft, or one that merges itself with no
- * check failing, does not wait on the person; pull requests all closed unmerged are not "not started".
+ * check failing, does not wait on the person; nor does one with a failing check on an item a coordinator
+ * has, which that coordinator is told of (`waiting`); pull requests all closed unmerged are not "not started".
  * `working` is whether a boat of the item has a turn running. Undefined when they say nothing against it.
  */
-export function prTruth(item: Pick<WorkItem, "state" | "pr" | "prs">, working = false): { state: WorkState; why: string; at?: number } | undefined {
+export function prTruth(item: Pick<WorkItem, "state" | "pr" | "prs" | "coordinator">, working = false): { state: WorkState; why: string; at?: number } | undefined {
   const prs = prsOfItem(item);
   const pr = decidingPr(prs);
   if (!pr) return undefined;
   const at = (iso?: string) => (iso && Number.isFinite(Date.parse(iso)) ? Date.parse(iso) : undefined);
   if (pr.state === "merged") return item.state === "done" ? undefined : { state: "done", why: `pull request #${pr.number} merged`, at: at(pr.mergedAt) };
   if (pr.state === "open") {
-    const why = pr.draft ? `pull request #${pr.number} is a draft` : pr.automerge && pr.checks !== "failing" ? `pull request #${pr.number} merges itself once its checks pass` : `pull request #${pr.number} is open for review`;
-    if (item.state === "done" || item.state === "left") return { state: working || waitsOnNoOne(pr) ? "now" : "you", why, at: at(pr.createdAt) };
+    const failing = waitsOnCoordinator(item, pr);
+    const why = pr.draft
+      ? `pull request #${pr.number} is a draft`
+      : pr.automerge && pr.checks !== "failing"
+        ? `pull request #${pr.number} merges itself once its checks pass`
+        : failing
+          ? `pull request #${pr.number} has a failing check`
+          : `pull request #${pr.number} is open for review`;
+    const open: WorkState = working || waitsOnNoOne(pr) ? "now" : failing ? "waiting" : "you";
+    if (item.state === "done" || item.state === "left") return { state: open, why, at: at(pr.createdAt) };
     if (item.state === "you" && waitsOnNoOne(pr)) return { state: "now", why, at: at(pr.createdAt) };
+    // Stopped with nothing asked of the person, and its pull request now is ready for them (or moving again).
+    if (item.state === "waiting" && open !== "waiting") return { state: open, why, at: at(pr.createdAt) };
     return undefined;
   }
   // Closed without merging is not finished, and not unstarted either; a `done` set after it (the work dropped) holds.

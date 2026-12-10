@@ -682,7 +682,7 @@ test("a boat whose item is in progress is given more time near its end, up to it
   assert.equal(DEFAULT_MAX_LIFETIME_SECONDS, 12 * 3600);
 });
 
-test("the page keeps a boat on while its item is in progress, says so once, and leaves it alone once the item waits on the person", async () => {
+test("the page keeps a boat on while its item is in progress, says so once, and leaves it alone once the item stops", async () => {
   const w = world();
   const logs: string[] = [];
   const extended: { id: string; ttl: number | null }[] = [];
@@ -712,7 +712,7 @@ test("the page keeps a boat on while its item is in progress, says so once, and 
   await tracker.sync();
   assert.equal(extended.length, 1);
   assert.equal(logs.filter((l) => /Boat still says it ends at/.test(l)).length, 1);
-  // Its turn ends and its item waits on the person: it keeps the end it has.
+  // Its turn ends and its item stops (waiting, under its coordinator): it keeps the end it has.
   const [other] = w.work.add([{ title: "Done soon", coordinator: "c1" }], "c1");
   w.work.update(other.id, { boats: ["idle"] }, "c1");
   w.boats.push(boat("idle", other.id, { state: "idle", createdAt: ago(55 * 60_000), expiresAt: new Date(Date.now() + 5 * 60_000).toISOString() }));
@@ -721,7 +721,7 @@ test("the page keeps a boat on while its item is in progress, says so once, and 
   await tracker.sync();
   await flush();
   await tracker.sync();
-  assert.equal(w.work.get(other.id)?.state, "you");
+  assert.equal(w.work.get(other.id)?.state, "waiting");
   assert.ok(!extended.some((e) => e.id === "bx_idle"));
 });
 
@@ -815,4 +815,50 @@ test("the GitHub reader names an open pull request's failing checks, its author 
     review: { id: 1, by: "alice", state: "changes_requested", at: "2026-12-08T10:00:00Z", url: alice.html_url },
     checkedAt: 0,
   });
+});
+
+test("a boat that stops with no pull request puts nothing on the person when its item has a coordinator", () => {
+  const ended = [{ boat: boat("a", "w1"), glance: glance("a", {}) }];
+  // Under a coordinator the item is its to move on; with none, the person is the only one who can.
+  assert.deepEqual(deriveState({ boats: ["a"], coordinator: "c1" }, { live: ended }), { state: "waiting", why: "a stopped working with no pull request", firm: false });
+  assert.deepEqual(deriveState({ boats: ["a"], coordinator: "c1" }, { live: [] }), { state: "waiting", why: "a is gone with no pull request", firm: false });
+  assert.equal(deriveState({ boats: ["a"] }, { live: ended })?.state, "you");
+  assert.equal(deriveState({ boats: ["a"] }, { live: [] })?.state, "you");
+  // What it waits for is said in the reason.
+  assert.equal(deriveState({ boats: ["a"], coordinator: "c1" }, { live: ended, waitsFor: ["Nightly diff"] })?.why, "a stopped working with no pull request; it waits for Nightly diff");
+  // A boat that asks for the person, or that failed, is still on the person.
+  assert.equal(deriveState({ boats: ["a"], coordinator: "c1" }, { live: [{ boat: boat("a", "w1"), glance: glance("a", { status: "needs_you", reason: "pick a region" }) }] })?.state, "you");
+  assert.deepEqual(deriveState({ boats: ["a"], coordinator: "c1" }, { live: [{ boat: boat("a", "w1"), glance: glance("a", { status: "failed", reason: "out of disk" }) }] }), { state: "you", why: "a failed: out of disk", firm: false });
+});
+
+test("an open pull request with a failing check waits on its coordinator, not the person; a green one for review is the person's", () => {
+  const ended = [{ boat: boat("a", "w1"), glance: glance("a", {}) }];
+  assert.deepEqual(deriveState({ boats: ["a"], coordinator: "c1" }, { live: ended, pr: pr(4, "open", { checks: "failing" }) }), { state: "waiting", why: "pull request #4 has a failing check", firm: true });
+  assert.equal(deriveState({ boats: ["a"], coordinator: "c1" }, { live: [], pr: pr(4, "open", { automerge: true, checks: "failing" }) })?.state, "waiting");
+  assert.equal(deriveState({ boats: ["a"], coordinator: "c1" }, { live: ended, pr: pr(4, "open", { checks: "green" }) })?.state, "you");
+  assert.equal(deriveState({ boats: ["a"], coordinator: "c1" }, { live: ended, pr: pr(4, "closed") })?.state, "you");
+  // No coordinator to fix it: the person's.
+  assert.equal(deriveState({ boats: ["a"] }, { live: ended, pr: pr(4, "open", { checks: "failing" }) })?.state, "you");
+  // A boat that asks for the person still does, failing check or not.
+  assert.equal(deriveState({ boats: ["a"], coordinator: "c1" }, { live: [{ boat: boat("a", "w1"), glance: glance("a", { status: "needs_you" }) }], pr: pr(4, "open", { checks: "failing" }) })?.state, "you");
+});
+
+test("an item that stopped for the items it waits for says so, and one the old rule put on the person moves off them", async () => {
+  const w = world();
+  const [first, second] = w.work.add([{ title: "Nightly diff", coordinator: "c1" }, { title: "Validated end to end", coordinator: "c1" }], "c1");
+  w.work.update(second.id, { after: [first.id], boats: ["v"] }, "c1");
+  // As the rule before this one left it: on the person, by flotilla, for a boat that stopped.
+  w.work.update(second.id, { state: "you" }, "flotilla", "v stopped working with no pull request", { derived: true });
+  w.boats.push(boat("v", second.id, { state: "idle", createdAt: ago(60 * 60_000) }));
+  w.glances.set("v", { status: "done", promptId: "p1" });
+  await w.tracker.sync();
+  await flush();
+  await w.tracker.sync();
+  const now = w.work.get(second.id)!;
+  assert.equal(now.state, "waiting");
+  assert.equal(now.history.at(-1)!.why, "v stopped working with no pull request; it waits for Nightly diff");
+  // A state the person set by hand holds against a boat that merely stopped.
+  w.work.update(second.id, { state: "you" }, "person", "I will run this one myself");
+  await w.tracker.sync();
+  assert.equal(w.work.get(second.id)!.state, "you");
 });

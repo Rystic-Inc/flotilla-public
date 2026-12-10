@@ -144,7 +144,7 @@ function openPr(pr: NonNullable<WorkItem["pr"]>): string {
 }
 
 /** The right box of an item, from DISPLAY-RULES.md's table and nowhere else. */
-function rightBox(item: WorkItem, pr: WorkItem["pr"], live: TreeBoat[], ranBefore: boolean): { r: string; rc: BoxStyle } {
+function rightBox(item: WorkItem, pr: WorkItem["pr"], live: TreeBoat[], ranBefore: boolean, waitsFor: WorkItem[] = []): { r: string; rc: BoxStyle } {
   // Running means Boat shows a turn running; a boat still launching has none yet.
   const working = live.some((b) => b.glance?.working);
   switch (item.state) {
@@ -152,6 +152,14 @@ function rightBox(item: WorkItem, pr: WorkItem["pr"], live: TreeBoat[], ranBefor
       return { r: pr?.state === "merged" ? `✓ #${pr.number} merged` : "✓ done", rc: "agent" };
     case "you":
       return { r: pr?.state === "open" ? "your yes" : "your hands", rc: "wait" };
+    case "waiting": {
+      if (pr?.state === "open") return { r: openPr(pr), rc: "none" };
+      // What it waits for comes first: one item by its open pull request when it has one, several by their number.
+      const first = waitsFor[0]?.pr?.state === "open" ? waitsFor[0].pr : undefined;
+      if (waitsFor.length) return { r: waitsFor.length === 1 ? (first ? `after #${first.number}` : "after 1 item") : `after ${waitsFor.length} items`, rc: "none" };
+      if (live.length) return { r: "waiting: boat idle", rc: "none" };
+      return { r: ranBefore ? "waiting: boat gone" : "waiting: no boat", rc: "none" };
+    }
     case "left":
       return { r: "not started", rc: "future" };
     case "now": {
@@ -214,7 +222,7 @@ const PR_STATE: Record<NonNullable<WorkItem["pr"]>["state"], string> = { open: "
 const prLine = (pr: NonNullable<WorkItem["pr"]>): string =>
   `#${pr.number} ${PR_STATE[pr.state]}: ${pr.url}${pr.mergedAt ? `, merged ${utc(pr.mergedAt)}` : ""}${pr.closedAt && !pr.mergedAt ? `, closed ${utc(pr.closedAt)}` : ""}`;
 
-function hover(item: WorkItem, live: TreeBoat[], goal: string | undefined, holder?: WorkItem): string {
+function hover(item: WorkItem, live: TreeBoat[], goal: string | undefined, holder?: WorkItem, after: WorkItem[] = []): string {
   const last = item.history[item.history.length - 1];
   const boats = item.boats.map((n) => {
     const b = live.find((x) => x.name === n);
@@ -227,6 +235,8 @@ function hover(item: WorkItem, live: TreeBoat[], goal: string | undefined, holde
     item.title,
     `Work item ${item.id} · ${item.group}${goal ? ` · goal: ${goal}` : ""}`,
     item.state === "you" && `Waits on you: ${ask(item)}`,
+    item.state === "waiting" && `Waiting, not on you: ${item.coordinator ? "its coordinator moves it on" : "nothing here asks for you"}`,
+    after.length > 0 && `After: ${after.map((a) => `${a.title} (${a.id}, ${a.state === "done" ? "done" : "not done"})`).join("; ")}`,
     last && `${last.to} since ${utc(last.at)}${last.by ? `, by ${last.by}` : ""}${last.why ? `: ${last.why}` : ""}`,
     boats.length > 0 && `Boats: ${boats.join(", ")}`,
     item.branch && `Branch: ${item.repo ? `${item.repo} ` : ""}${item.branch}`,
@@ -257,7 +267,7 @@ function boatItem(b: TreeBoat): TreeItem {
   return { l, r: "blocked: boat idle", t, lc: "agent", rc: "none", s: "now", by };
 }
 
-const STATE_ORDER: Record<WorkState, number> = { done: 0, now: 1, you: 2, left: 3 };
+const STATE_ORDER: Record<WorkState, number> = { done: 0, now: 1, waiting: 2, you: 3, left: 4 };
 
 /** Builds the tree. Secrets in titles, notes and reasons are redacted. */
 export function buildTree(raw: TreeInput): Tree {
@@ -270,6 +280,7 @@ export function buildTree(raw: TreeInput): Tree {
   // otherwise of (merged, yet not done; open, yet done or not started; a draft, yet waiting on the person) is not shown.
   const items = input.items.map((i) => asRead(i, boats.some((b) => (b.item === i.id || i.boats.includes(b.name)) && b.glance?.working)));
   const itemIds = new Set(items.map((i) => i.id));
+  const byId = new Map(items.map((i) => [i.id, i]));
 
   type Draft = { id: string; label: string; title: string; busy: boolean; goal?: TreeCoordinator["goal"]; person?: string; open: boolean; branches: Map<string, TreeBranch>; boats: TreeBoat[]; at: number; order: number };
   const owners = new Map<string, Draft>();
@@ -322,12 +333,14 @@ export function buildTree(raw: TreeInput): Tree {
     const goalText = o.goal?.text;
     const holder = item.pr && prOwner.get(prKey(item.pr));
     const pr = holder === item ? item.pr : undefined;
-    const { r, rc } = rightBox(item, pr, live, item.boats.length > 0);
+    // The items it waits for (`after`), as they read now.
+    const after = (item.after ?? []).flatMap((id) => byId.get(id) ?? []);
+    const { r, rc } = rightBox(item, pr, live, item.boats.length > 0, after.filter((a) => a.state !== "done"));
     const by = byAll(live);
     branchOf(o, item.group).items.push({
       l: clip(item.title, MAX.item),
       r,
-      t: hover(item, live, goalText ?? item.goal, holder),
+      t: hover(item, live, goalText ?? item.goal, holder, after),
       lc: leftStyle(item),
       rc,
       s: item.state,
@@ -440,13 +453,13 @@ export function buildTree(raw: TreeInput): Tree {
   // one goal, their end steps are one step of that goal: drawn once (DISPLAY-RULES.md, Items 7), on the goal's
   // last owner, so it ends the goal's box. The row shown is the one furthest from done (one waiting on the person
   // first), so it reads done only when every one is; its hover names each of them.
-  const END_FIRST: Record<WorkState, number> = { you: 0, now: 1, left: 2, done: 3 };
+  const END_FIRST: Record<WorkState, number> = { you: 0, waiting: 1, now: 2, left: 3, done: 4 };
   for (const g of shared.values()) {
     const ends = g.owners.flatMap((o) => (o.branches.get(GOAL)?.items ?? []).map((i) => ({ o, i })));
     const steps = ends.filter((e) => e.i.id);
     if (g.owners.length < 2 || steps.length < 2) continue;
     const shown = [...steps].sort((a, b) => END_FIRST[a.i.s] - END_FIRST[b.i.s])[0];
-    const STATE_WORD: Record<WorkState, string> = { done: "done", now: "now", you: "waits on you", left: "not started" };
+    const STATE_WORD: Record<WorkState, string> = { done: "done", now: "now", waiting: "waiting, not on you", you: "waits on you", left: "not started" };
     const t = lines(
       shown.i.t,
       `One end step for the goal, which ${g.owners.map((o) => o.label).join(", ")} serve; each keeps its own:`,
@@ -567,7 +580,7 @@ export function treeTops(tree: Tree): TreeTop[] {
 
 /** The tree as plain text: heading, counts, each goal and its agents' items by state, and what waits on the person. */
 export function treeText(tree: Tree): string {
-  const STATE: Record<WorkState, string> = { done: "Done", now: "Now", you: "On you", left: "Left" };
+  const STATE: Record<WorkState, string> = { done: "Done", now: "Now", waiting: "Waiting", you: "On you", left: "Left" };
   // Finished work first: every merged pull request, whatever the state of its item, so work that merged
   // reads as finished even when its item goes on with a follow-up.
   const nameOf = (i: TreeItem): string => (i.id ? i.t.split("\n")[0] : i.r?.startsWith("✓ #") ? i.t.split("\n")[0].replace(/: pull request #\d+$/, "") : i.l);
@@ -583,7 +596,7 @@ export function treeText(tree: Tree): string {
   // Person → Goal → Agent, as the page draws it: a goal, then each agent serving it, one step in; an agent with no goal at the left.
   const agent = (o: TreeOwner, branches: TreeBranch[], pad: string): void => {
     out.push(`${pad}${o.label}${o.by ? ` (started by ${o.by})` : ""}`);
-    for (const s of ["done", "now", "you", "left"] as const) {
+    for (const s of ["done", "now", "waiting", "you", "left"] as const) {
       // An item's whole title (its hover's first line) and its other pull requests, which the boxes leave to the hover.
       const row = (b: TreeBranch, i: TreeItem): string => {
         // Every pull request its hover names that its box does not, with its state: "#42 closed, not merged".
