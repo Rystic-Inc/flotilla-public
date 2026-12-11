@@ -5,9 +5,10 @@
 import { asActor } from "../audit.ts";
 import { NAME_RE, type BoatInfo, type Fleet } from "../fleet.ts";
 import { z } from "zod";
-import type { FleetTool } from "../tools.ts";
+import { senderOf, type FleetTool } from "../tools.ts";
 import { BoatError, isTransient, type AgentEvent } from "../boat.ts";
 import { rememberSecret } from "../redact.ts";
+import { FLOTILLA, joinSenders } from "../senders.ts";
 import type { RelayHub, RelayMessage } from "./hub.ts";
 import { Mailbox, isPollable } from "./mailbox.ts";
 import {
@@ -115,6 +116,8 @@ const span = (ms: number) => (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000)
 export interface Item {
   text: string;
   tries: number;
+  /** Who it is from, as the boat's feed names them: the boats whose messages it carries, or Flotilla for its own note. */
+  from?: string;
 }
 
 /** One steer or prompt the bridge put into a boat's turn, not yet seen to reach the agent. */
@@ -275,7 +278,10 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
     const carried = ended.lost.flatMap((s) => s.items).map((i) => ({ ...i, tries: i.tries + 1 }));
     const resend = carried.filter((i) => i.tries <= RESEND_LIMIT);
     const given = carried.length - resend.length;
-    const fresh = [...notes, ...(batch.length ? [batch.length === 1 ? relayDelivery(batch[0]) : relayBatchDelivery(batch)] : [])].map((text) => ({ text, tries: 0 }));
+    const fresh = [
+      ...notes.map((text) => ({ text, tries: 0, from: FLOTILLA })),
+      ...(batch.length ? [{ text: batch.length === 1 ? relayDelivery(batch[0]) : relayBatchDelivery(batch), tries: 0, from: froms(batch) }] : []),
+    ];
     const items = [...resend, ...fresh];
     const parts = [...(resend.length || ended.stuck ? [resendNote(ended.stuck, resend.length)] : []), ...items.map((i) => i.text)];
     if (parts.length) {
@@ -283,7 +289,8 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
       l.lastAt = now();
       trying(to, batch, text);
       // A new turn checks for itself whether the conversation is stuck, unless settle just did.
-      const r = await fleet.tell(to, text, { checked: ended.checked });
+      const sender = joinSenders([...(resend.length || ended.stuck ? [FLOTILLA] : []), ...items.map((i) => i.from)].flatMap((f) => f?.split(", ") ?? []));
+      const r = await fleet.tell(to, text, { checked: ended.checked, sender });
       if (batch.length) {
         finish(to, batch);
         persist();
@@ -860,7 +867,7 @@ export function relayTools(relay: Relay): FleetTool[] {
         // A boat in the fleet is told straight from this machine: a relay message could be sent by any agent holding the workspace key.
         if ((await fleet.list()).some((b) => b.name === a.to)) {
           await fleet.guard(a.to, ctx?.coordinator);
-          const r = await fleet.tell(a.to, coordinatorDelivery(a.text, true));
+          const r = await fleet.tell(a.to, coordinatorDelivery(a.text, true), { sender: senderOf(ctx) });
           relay.recordSent?.(a.to, a.text);
           return { sent_to: a.to, delivered: r.how === "steered" ? "into the running turn" : "as a new turn" };
         }

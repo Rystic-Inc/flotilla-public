@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { BoatClient, BoatError, type AgentEvent } from "../src/boat.ts";
+import { BoatClient, BoatError, normalizeEvent, type AgentEvent } from "../src/boat.ts";
 import { parseCatalog } from "../src/catalog.ts";
 import { defaultConfig } from "../src/config.ts";
 import {
@@ -21,6 +21,7 @@ import { Notifier } from "../src/notify.ts";
 import { OpenStore, openIdOf } from "../src/open.ts";
 import { fleetToolsFor } from "../src/tools.ts";
 import { serveUi } from "../src/ui/server.ts";
+import { coordinatorDelivery } from "../src/relay/relaycast.ts";
 
 const CATALOG = parseCatalog(JSON.parse(readFileSync(new URL("./fixtures/provider-models.json", import.meta.url), "utf8")));
 const PAGE = readFileSync(new URL("../src/ui/index.html", import.meta.url), "utf8");
@@ -728,6 +729,41 @@ test("a cloud coordinator's open_add and open_resolve, read from its turn, are r
     // The person's own message started that turn, so the ruling is settled in it too.
     for (let i = 0; i < 100 && open.get(items[0].id)!.status === "open"; i++) await new Promise((r) => setTimeout(r, 20));
     assert.equal(open.get(items[0].id)!.status, "done");
+  } finally {
+    await p.ui.close();
+  }
+});
+
+test("a cloud coordinator's messages to a boat, read from its turn, are noted on the home box as the coordinator's", async () => {
+  const response = (id: string, cid: string, tools: unknown[]) =>
+    JSON.stringify({ type: "event", cursor: id, event: { id, type: "response", timestamp: Date.now(), conversationId: cid, data: { content: "", model: "opus-5-5", tools } } });
+  const fake = fakeCloudBoat({
+    streamLines: (_text, pid, cid) => [
+      response("r1", cid, [
+        { use: { name: "mcp__flotilla__fleet_tell", input: { name: "worker", text: "Use the staging key." } } },
+        { use: { name: "flotilla.relay_send", input: { to: "worker", text: "Merge it." } } },
+      ]),
+      JSON.stringify({ type: "done", promptRun: { status: "finished", promptId: pid, conversationId: cid } }),
+    ],
+    // What Boat holds for the worker: the two messages, as steers, with no sender; and one from before.
+    events: () => [
+      { id: "s0", type: "steer", timestamp: 1, data: { message: "Earlier." } },
+      { id: "s1", type: "steer", timestamp: 2, data: { message: "Use the staging key." } },
+      { id: "s2", type: "steer", timestamp: 3, data: { message: coordinatorDelivery("Merge it.", true) } },
+    ],
+  });
+  const p = await openUi(fake);
+  try {
+    assert.equal((await p.post("/api/boats", { name: "worker", agent: "claude", sync: true })).status, 200);
+    const cc = (await p.post("/api/coordinators", { mode: "cloud", sync: true })).body.created;
+    await p.post(`/api/coordinators/${cc.id}/ask`, { text: "tell the worker" });
+    const senders = async () => (await p.fleet.history("worker")).map((e) => (e.kind === "steer" ? e.sender : "?"));
+    for (let i = 0; i < 100 && (await senders()).filter(Boolean).length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(await senders(), [undefined, `Coordinator ${cc.name}`, `Coordinator ${cc.name}`]);
+    // The person's message to the coordinator's own boat is noted as theirs (the worker had no task: it is the first prompt).
+    const own = fake.prompts.find((q) => q.body.prompt === "tell the worker")!.id;
+    const prompt = normalizeEvent({ id: "e1", type: "prompt", taskId: "p_1", timestamp: 1, data: { prompt: "tell the worker" } });
+    assert.equal((p.fleet.senders.annotate(own, [prompt])[0] as { sender?: string }).sender, "You");
   } finally {
     await p.ui.close();
   }

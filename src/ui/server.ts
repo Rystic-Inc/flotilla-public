@@ -50,6 +50,8 @@ import {
 } from "../coordinator.ts";
 import { Fleet, ownedHere, type BoatInfo } from "../fleet.ts";
 import { DELIVERY_TIMING } from "../relay/bridge.ts";
+import { coordinatorDelivery } from "../relay/relaycast.ts";
+import { FLOTILLA, YOU, coordinatorSender } from "../senders.ts";
 import type { RelayHub, RelayMessage } from "../relay/hub.ts";
 import { notifierFor, notifyTool, type Notifier } from "../notify.ts";
 import { removePack, savePack, setDefaultPack } from "../packs.ts";
@@ -72,6 +74,9 @@ const PAGE = new URL("./index.html", import.meta.url);
 /** The style sheet drawn in itself (src/ui/style.css's specimen page), served at /style. */
 const STYLE_PAGE = new URL("./style.html", import.meta.url);
 export { GOAL_GROUP } from "../goal.ts";
+
+/** The tools that send a boat a message: a cloud coordinator's calls of them are noted here as its (`mirrorSender`). */
+const MESSAGE_TOOLS = new Set(["fleet_prompt", "fleet_tell", "relay_send", "fleet_launch", "fleet_launch_many"]);
 
 /** Polls one boat's events while a page is watching it, and fans them out. */
 class BoatWatch {
@@ -1133,6 +1138,28 @@ export async function serveUi(
       report(`open queue (${info.name}'s ${name})`)(e);
     }
   };
+  /**
+   * A cloud coordinator's messages to boats, as its turn reports them. They go from its own boat, which notes
+   * their senders there, so they are noted here too, by their text, for the boats' feeds on this page. A boat
+   * it launches with a task is noted once it is there.
+   */
+  const mirrorSender = (info: CoordinatorInfo, name: string, input: unknown): void => {
+    const f = fleet;
+    if (!f) return;
+    const a = (input ?? {}) as Record<string, unknown>;
+    if (name === "fleet_launch_many") return void (Array.isArray(a.boats) ? a.boats : []).forEach((b) => mirrorSender(info, "fleet_launch", b));
+    const boat = typeof a.name === "string" ? a.name : typeof a.to === "string" ? a.to : undefined;
+    const raw = name === "fleet_launch" ? a.task : a.text;
+    if (!boat || typeof raw !== "string" || !raw.trim()) return;
+    const text = name === "relay_send" ? coordinatorDelivery(raw, true) : raw;
+    let tries = name === "fleet_launch" ? 60 : 1;
+    const note = (): void =>
+      void f.find(boat).then(
+        (b) => f.senders.message(b.id, text, coordinatorSender(info.name)),
+        () => void (--tries > 0 && setTimeout(note, 10_000).unref()),
+      );
+    note();
+  };
   const open = (state: CoordinatorState): Seat => {
     if (!fleet) throw new Error("Connect Boat before opening a coordinator");
     const info = state.info;
@@ -1148,6 +1175,7 @@ export async function serveUi(
           info.id,
         );
     coordinator.account = info.account;
+    coordinator.sender = () => coordinatorSender(info.name);
     coordinator.onUsage = (account, used) => usage?.addCoordinatorTurn(account, used, info);
     const resumed = info.cloud ? (info.cloud.sandboxId || state.memory.conversationId ? coordinator.restore(state.memory) : true) : coordinator.restore(state.memory);
     const channel = new CoordinatorChannel(
@@ -1155,6 +1183,8 @@ export async function serveUi(
         coordinator.send(text, undefined, {
           ...turnLimits(o?.kind),
           ...(o?.images?.length ? { images: o.images } : {}),
+          // The person's message, or the page's: news of the boats, a check-in.
+          sender: o?.kind === "user" ? YOU : FLOTILLA,
         }),
       Date.now,
       state.log as ChatEvent[],
@@ -1197,6 +1227,7 @@ export async function serveUi(
       // A cloud coordinator's open queue calls run on its own boat: the person's queue is here, so they are recorded here too.
       const bare = e.kind === "tool" ? e.name.split(/__|[.:/]/).pop() : undefined;
       if (info.cloud && e.kind === "tool" && (bare === "open_add" || bare === "open_resolve")) return mirrorOpen(info, bare, e.input);
+      if (info.cloud && e.kind === "tool" && bare && MESSAGE_TOOLS.has(bare)) return mirrorSender(info, bare, e.input);
       if (e.kind !== "tool" || !isGoalSet(e.name)) return;
       const a = (e.input ?? {}) as { goal?: unknown; met?: unknown };
       if (info.cloud && a.met === true) {
@@ -1991,14 +2022,14 @@ export async function serveUi(
         }
         if (body.sync) {
           try {
-            const launched = await run("fleet_launch", launchArgs, { coordinator });
+            const launched = await run("fleet_launch", launchArgs, { coordinator, sender: YOU });
             return send(res, 200, launched);
           } catch (e) {
             return send(res, 400, { error: (e as Error).message });
           }
         }
         const entry: Launching = { name, harness: checked.plan.harness, model: checked.plan.model, accounts: checked.accounts, ...(checked.sims?.length ? { sims: checked.sims } : {}), coordinator, ...(checked.by ? { by: checked.by } : {}), startedAt: Date.now() };
-        follow(entry, Promise.resolve().then(() => run("fleet_launch", launchArgs, { coordinator })));
+        follow(entry, Promise.resolve().then(() => run("fleet_launch", launchArgs, { coordinator, sender: YOU })));
         return send(res, 202, { boat: name, launching: true, harness: entry.harness, model: entry.model, accounts: entry.accounts, ...(entry.sims?.length ? { sims: entry.sims } : {}) });
       }
 
@@ -2214,7 +2245,7 @@ export async function serveUi(
             if (match) simUiCache.delete(match.id);
           }
           if (action === "stop" && failed && !(await fleet.list()).some((b) => b.name === name)) return send(res, 200, { stopped: name });
-          const result = await run(`fleet_${action}`, { ...body, name });
+          const result = await run(`fleet_${action}`, { ...body, name }, { sender: YOU });
           if (action === "tell" || action === "prompt" || action === "interrupt") watches.get(name)?.refresh();
           return send(res, 200, result);
         }

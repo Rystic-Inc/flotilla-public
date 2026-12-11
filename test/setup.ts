@@ -7,6 +7,8 @@ import { join } from "node:path";
 process.env.FLOTILLA_AUDIT_DIR ??= mkdtempSync(join(tmpdir(), "flotilla-test-audit-"));
 process.env.FLOTILLA_WORK ??= join(mkdtempSync(join(tmpdir(), "flotilla-test-work-")), "work.json");
 process.env.FLOTILLA_OPEN ??= join(mkdtempSync(join(tmpdir(), "flotilla-test-open-")), "open.json");
+// Who sent each boat's prompts and steers, as the fleet notes it.
+process.env.FLOTILLA_SENDERS ??= mkdtempSync(join(tmpdir(), "flotilla-test-senders-"));
 // The relay state and the ids of the relay agents a test registers (kept beside it) stay out of the person's config.
 process.env.FLOTILLA_RELAY_STATE ??= join(mkdtempSync(join(tmpdir(), "flotilla-test-relay-")), "relay.json");
 

@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Fleet } from "./fleet.ts";
 import { asActor } from "./audit.ts";
+import { coordinatorSender } from "./senders.ts";
 import { redact } from "./redact.ts";
 import { goalFile, goalNotMet, goalText, openForGoal } from "./goal.ts";
 import { notifierFor } from "./notify.ts";
@@ -25,10 +26,12 @@ export async function serveMcp(fleet: Fleet, tools: FleetTool[] = fleetToolsFor(
   // home box, which records them from its turns, so the person is not told twice.
   const notifier = fleet.onBoat || process.env.FLOTILLA_DEPTH !== undefined ? undefined : notifierFor(fleet.config);
   if (notifier) tools = notifyOnRuling(tools, notifier, coordinator ? () => coordinator : undefined);
+  // Its messages to boats are the coordinator's; with none named, a boat's agent's own (it runs on the boat), else an agent's on this machine.
+  const sender = coordinator ? coordinatorSender(coordinator) : process.env.FLOTILLA_BOAT?.trim() || "Coordinator";
   for (const tool of tools) {
     server.registerTool(tool.name, { description: tool.description, inputSchema: tool.shape }, async (args: unknown) => {
       try {
-        return { content: [{ type: "text" as const, text: coordinatorText(await asActor(coordinator ? `coordinator:${coordinator}` : "mcp", () => tool.run(fleet, args ?? {}, { coordinator }))) }] };
+        return { content: [{ type: "text" as const, text: coordinatorText(await asActor(coordinator ? `coordinator:${coordinator}` : "mcp", () => tool.run(fleet, args ?? {}, { coordinator, sender }))) }] };
       } catch (e) {
         return { content: [{ type: "text" as const, text: `error: ${redact((e as Error).message)}` }], isError: true };
       }

@@ -12,6 +12,7 @@ import type { ModelUsage } from "./usage/reader.ts";
 import { STUCK_ABORT_RE, isTransient, pause, type AgentEvent } from "./boat.ts";
 import { STUCK_NOTE, type Fleet, type Turn } from "./fleet.ts";
 import { asActor } from "./audit.ts";
+import { FLOTILLA, YOU, joinSenders } from "./senders.ts";
 import { redact, rememberSecret } from "./redact.ts";
 import { isRysticEnabled } from "./simulators.ts";
 import { GOAL_MAX, type CoordinatorGoal } from "./goal.ts";
@@ -618,11 +619,14 @@ export interface CoordinatorBackend {
   onUsage: ((account: string, usage: ModelUsage[]) => void) | undefined;
   onMemory: (() => void) | undefined;
   onSeen: ((boat: string, promptId: string) => void) | undefined;
+  /** Who its messages to boats are from, as their feeds name it (`Coordinator <name>`); by its id when unset. */
+  sender?: () => string;
   steer(text: string, images?: ImageAttachment[], from?: SteerFrom): boolean;
   reset(): void;
   memory(): CoordinatorMemory;
   restore(m: CoordinatorMemory): boolean;
-  send(text: string, signal?: AbortSignal, opts?: { disallowTools?: string[]; images?: ImageAttachment[] }): AsyncGenerator<CoordinatorEvent>;
+  /** `sender`: who the message is from, noted on a coordinator's boat as its prompt's sender. */
+  send(text: string, signal?: AbortSignal, opts?: { disallowTools?: string[]; images?: ImageAttachment[]; sender?: string }): AsyncGenerator<CoordinatorEvent>;
   /** Ends the turn running in this process, as the server goes down; a turn that runs elsewhere carries on. */
   abort?(): void;
 }
@@ -648,6 +652,7 @@ export class Coordinator implements CoordinatorBackend {
   onMemory: (() => void) | undefined;
   /** Called when a wait showed the coordinator a boat's turn end. */
   onSeen: ((boat: string, promptId: string) => void) | undefined;
+  sender: (() => string) | undefined;
   /** Hands the running turn one more message from the person; absent between turns. */
   private tell: ((text: string, images?: ImageAttachment[]) => void) | undefined;
   /** Tools refused during an unattended turn (e.g. check-in); cleared if the person writes in. */
@@ -690,7 +695,12 @@ export class Coordinator implements CoordinatorBackend {
       return Promise.reject(new Error(`${t.name} is not allowed during an unattended turn; ask the person instead`));
     }
     return asActor(`coordinator:${this.id ?? "main"}`, () =>
-      t.run(this.fleet, args, { signal: this.waits.signal, coordinator: this.id, acknowledge: (boat, promptId) => this.onSeen?.(boat, promptId) }),
+      t.run(this.fleet, args, {
+        signal: this.waits.signal,
+        coordinator: this.id,
+        acknowledge: (boat, promptId) => this.onSeen?.(boat, promptId),
+        ...(this.sender ? { sender: this.sender() } : {}),
+      }),
     );
   }
 
@@ -904,7 +914,7 @@ export class CloudCoordinator implements CoordinatorBackend {
   private startError: string | undefined;
   private closed = false;
   /** Messages told into the running turn, kept until too old to send again if the agent server drops the turn. */
-  private told: { text: string; at: number }[] = [];
+  private told: { text: string; at: number; sender: string }[] = [];
   private now: () => number;
   private sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
 
@@ -994,11 +1004,13 @@ export class CloudCoordinator implements CoordinatorBackend {
     return this.startingPromise;
   }
 
-  steer(text: string, images?: ImageAttachment[], _from: SteerFrom = "person"): boolean {
+  steer(text: string, images?: ImageAttachment[], from: SteerFrom = "person"): boolean {
     if (!this.busy || !this.ready || this.closed || images?.length) return false;
     const at = this.now();
-    this.told = [...this.told.filter((t) => at - t.at <= RESEND_WINDOW_MS), { text, at }];
-    void this.fleet.steer(this.cloud.boat, text).catch(() => {});
+    // The person's own words, or the page's news of the boats.
+    const sender = from === "person" ? YOU : FLOTILLA;
+    this.told = [...this.told.filter((t) => at - t.at <= RESEND_WINDOW_MS), { text, at, sender }];
+    void this.fleet.steer(this.cloud.boat, text, sender).catch(() => {});
     return true;
   }
 
@@ -1033,7 +1045,7 @@ export class CloudCoordinator implements CoordinatorBackend {
     }
   }
 
-  async *send(text: string, signal?: AbortSignal, opts?: { disallowTools?: string[]; images?: ImageAttachment[] }): AsyncGenerator<CoordinatorEvent> {
+  async *send(text: string, signal?: AbortSignal, opts?: { disallowTools?: string[]; images?: ImageAttachment[]; sender?: string }): AsyncGenerator<CoordinatorEvent> {
     if (this.busy) {
       yield { kind: "error", message: "the coordinator is still working on the last message" };
       return;
@@ -1059,10 +1071,11 @@ export class CloudCoordinator implements CoordinatorBackend {
       }
       // A turn the agent server dropped is run again once, after the interrupt that lets the conversation take one.
       let ask = text;
+      let sender = opts?.sender;
       for (let healed = false; ; healed = true) {
         let dropped: string | undefined;
         let quiet = true;
-        for await (const e of this.turn(ask, healed, signal)) {
+        for await (const e of this.turn(ask, healed, signal, sender)) {
           if (e.kind === "error" && STUCK_ABORT_RE.test(e.message)) {
             dropped = e.message;
             continue;
@@ -1073,7 +1086,9 @@ export class CloudCoordinator implements CoordinatorBackend {
         if (dropped === undefined) break;
         if (!healed && !signal?.aborted) await this.fleet.interrupt(this.cloud.boat).catch(() => {});
         const at = this.now();
-        const again = [...(quiet ? [ask] : []), ...this.told.filter((t) => at - t.at <= RESEND_WINDOW_MS).map((t) => t.text)];
+        const recent = this.told.filter((t) => at - t.at <= RESEND_WINDOW_MS);
+        const again = [...(quiet ? [ask] : []), ...recent.map((t) => t.text)];
+        sender = joinSenders([...(quiet ? [sender] : []), ...recent.map((t) => t.sender)]);
         this.told = [];
         if (healed || signal?.aborted || !again.length) {
           yield { kind: "error", message: dropped };
@@ -1095,10 +1110,10 @@ export class CloudCoordinator implements CoordinatorBackend {
    * Starts a turn on the boat. A prompt Boat fails to take in a way asking again can clear is given
    * again after a pause, unless the boat shows a running turn that already holds it: that turn is followed.
    */
-  private async prompt(text: string, checked: boolean, signal?: AbortSignal): Promise<Turn> {
+  private async prompt(text: string, checked: boolean, signal?: AbortSignal, sender?: string): Promise<Turn> {
     for (let tries = 0; ; tries++) {
       try {
-        return await this.fleet.prompt(this.cloud.boat, text, { checked });
+        return await this.fleet.prompt(this.cloud.boat, text, { checked, ...(sender ? { sender } : {}) });
       } catch (e) {
         if (!isTransient(e) || tries >= PROMPT_RETRY_MS.length || signal?.aborted) throw e;
         await this.sleep(PROMPT_RETRY_MS[tries], signal);
@@ -1174,8 +1189,8 @@ export class CloudCoordinator implements CoordinatorBackend {
   }
 
   /** One prompt to the boat and what comes of it; a failed turn ends with its error. `checked` is for a conversation just reset. */
-  private async *turn(text: string, checked: boolean, signal?: AbortSignal): AsyncGenerator<CoordinatorEvent> {
-    yield* this.watch(await this.prompt(text, checked, signal), signal);
+  private async *turn(text: string, checked: boolean, signal?: AbortSignal, sender?: string): AsyncGenerator<CoordinatorEvent> {
+    yield* this.watch(await this.prompt(text, checked, signal, sender), signal);
   }
 
   /** What comes of a turn running on the boat, until it ends; a failed turn ends with its error. */

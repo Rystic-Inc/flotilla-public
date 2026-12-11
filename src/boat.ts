@@ -187,9 +187,10 @@ export interface AccountAiUsage {
 
 /** One thing an agent did, in the shape the CLI, the bridge and the UI all read. */
 export type AgentEvent =
-  | { kind: "prompt"; id: string; at: number; conversationId?: string; taskId?: string; text: string; status?: string; error?: string; restatesSteer?: true }
+  /** `sender`: who sent it, where Flotilla noted it (`senders.ts`); Boat does not record it. */
+  | { kind: "prompt"; id: string; at: number; conversationId?: string; taskId?: string; text: string; status?: string; error?: string; restatesSteer?: true; sender?: string }
   | { kind: "response"; id: string; at: number; conversationId?: string; text: string; model?: string; tools: ToolCall[] }
-  | { kind: "steer"; id: string; at: number; conversationId?: string; text: string }
+  | { kind: "steer"; id: string; at: number; conversationId?: string; text: string; sender?: string }
   | { kind: "delta"; text: string }
   | { kind: "done"; status: string; promptId?: string; conversationId?: string }
   | { kind: "error"; message: string }

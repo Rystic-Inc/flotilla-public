@@ -7,6 +7,7 @@ import { glanceFleet } from "./checkin.ts";
 import type { Config } from "./config.ts";
 import type { BoatInfo, Fleet } from "./fleet.ts";
 import { redactDeep } from "./redact.ts";
+import { coordinatorSender } from "./senders.ts";
 import { GOAL_MAX, goalText } from "./goal.ts";
 import { SIMULATORS, isRysticEnabled } from "./simulators.ts";
 import type { Notifier } from "./notify.ts";
@@ -22,6 +23,16 @@ export interface ToolContext {
   coordinator?: string;
   /** Tells the caller's check-ins it saw this turn end, so they do not report it again. */
   acknowledge?: (boat: string, promptId: string) => void;
+  /**
+   * Who a message this call sends is from (`senders.ts`), as the boat's feed names them: the person
+   * (`You`), a coordinator (`Coordinator <name>`) or a boat. Unset, a coordinator's call is its own.
+   */
+  sender?: string;
+}
+
+/** Who a call's messages are from: who the caller says, else the coordinator calling; unknown otherwise. */
+export function senderOf(ctx: ToolContext | undefined): string | undefined {
+  return ctx?.sender ?? (ctx?.coordinator ? coordinatorSender(ctx.coordinator) : undefined);
 }
 
 /** The longest one wait runs, so a coordinator waiting on one boat still looks over the others. */
@@ -285,6 +296,8 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
           ...(networkAllow.length ? { networkAllow } : {}),
           ...(ctx?.coordinator ? { coordinator: ctx.coordinator } : {}),
           ...(item ? { item } : {}),
+          // From the caller, never from the arguments: a coordinator cannot send as the person.
+          sender: senderOf(ctx),
           // On an open pull request: the boat's rules and first prompt say which, and to push there.
           ...(onto ? { extraRules: ontoPrRules(onto), ...(typeof a.task === "string" && a.task.trim() ? { task: `${ontoPrRules(onto)}\n\nYour task:\n${a.task}` } : {}) } : {}),
         });
@@ -326,7 +339,7 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
       shape: { name: z.string(), text: z.string(), fresh: z.boolean().optional().describe("Start a new conversation with no memory of the last") },
       run: async (fleet, a, ctx) => {
         await fleet.guard(a.name, ctx?.coordinator);
-        const t = await fleet.prompt(a.name, a.text, { fresh: a.fresh });
+        const t = await fleet.prompt(a.name, a.text, { fresh: a.fresh, sender: senderOf(ctx) });
         return { prompt_id: t.promptId, ...(t.reset ? { note: RESET_NOTE } : {}) };
       },
     },
@@ -336,7 +349,7 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
       shape: { name: z.string(), text: z.string() },
       run: async (fleet, a, ctx) => {
         await fleet.guard(a.name, ctx?.coordinator);
-        const r = await fleet.tell(a.name, a.text);
+        const r = await fleet.tell(a.name, a.text, { sender: senderOf(ctx) });
         return r.how === "steered" ? { delivered: "into the running turn" } : { delivered: "as a new turn", prompt_id: r.promptId, ...(r.reset ? { note: RESET_NOTE } : {}) };
       },
     },

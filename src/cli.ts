@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { setDefaultActor } from "./audit.ts";
+import { localSender } from "./senders.ts";
 import { CONFIG_PATH, defaultConfig, saveConfig } from "./config.ts";
 import { expandHome } from "./env.ts";
 import { Fleet, ownedHere } from "./fleet.ts";
@@ -721,6 +722,7 @@ async function main(argv: string[]): Promise<void> {
         type: values.type,
         ttlSeconds: values.ttl ? Math.round(Number(values.ttl) * 60) : undefined,
         task: values.task,
+        sender: localSender(),
         coordinator: values.coordinator,
         ...(values.item ? { item: values.item } : {}),
         network: values.network as "allow" | "open" | "deny" | undefined,
@@ -758,12 +760,12 @@ async function main(argv: string[]): Promise<void> {
       return;
     }
     case "prompt": {
-      const t = await fleet.prompt(need("a name", name), need("text", positionals[1]), { fresh: values.fresh });
+      const t = await fleet.prompt(need("a name", name), need("text", positionals[1]), { fresh: values.fresh, sender: localSender() });
       if (values.wait) return waitFor(name, t.promptId);
       return out({ prompt_id: t.promptId });
     }
     case "tell":
-      return out(await tool("fleet_tell").run(fleet, { name: need("a name", name), text: need("text", positionals[1]) }));
+      return out(await tool("fleet_tell").run(fleet, { name: need("a name", name), text: need("text", positionals[1]) }, { sender: localSender() }));
     case "interrupt":
       return out(await tool("fleet_interrupt").run(fleet, { name: need("a name", name) }));
     case "read":

@@ -16,6 +16,7 @@ import { githubTokenReach, reachWithin, type GitHubReach } from "./github-reach.
 import { launchedSandboxIds, openAuditLog, quietly } from "./audit.ts";
 import { WorkStore, isItemId } from "./work.ts";
 import { OpenStore } from "./open.ts";
+import { SenderLog } from "./senders.ts";
 import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
 import {
   FLOTILLA_SIMS_LABEL,
@@ -214,6 +215,8 @@ export interface LaunchOptions {
   ttlSeconds?: number;
   /** A first prompt, sent as soon as the boat is ready. */
   task?: string;
+  /** Who gives the first prompt (`senders.ts`): the person, a coordinator, a boat. */
+  sender?: string;
   /** Extra variables for the boat, e.g. what the relay needs. */
   env?: Record<string, string>;
   extraRules?: string;
@@ -988,6 +991,7 @@ export class Fleet {
   hooks: FleetHooks = {};
   private workStore: WorkStore | undefined;
   private openStore: OpenStore | undefined;
+  private senderLog: SenderLog | undefined;
   /** Boats taken as this install's in this process though their home label could not be written; tried again next start. */
   private ownIds = new Set<string>();
   /** A backfill of home labels under way: the fleet is listed once it ends, so no boat of this install is missed. */
@@ -1029,6 +1033,14 @@ export class Fleet {
   }
   set openItems(store: OpenStore) {
     this.openStore = store;
+  }
+
+  /** Who sent each boat's prompts and steers, as this machine noted them (`~/.config/flotilla/senders`, or `FLOTILLA_SENDERS`). */
+  get senders(): SenderLog {
+    return (this.senderLog ??= new SenderLog());
+  }
+  set senders(log: SenderLog) {
+    this.senderLog = log;
   }
 
   constructor(config: Config, boat: BoatClient, env: Record<string, string>, catalog: () => Promise<Catalog> = () => loadCatalog()) {
@@ -1770,7 +1782,7 @@ export class Fleet {
       }
       const info = { ...toInfo({ ...ready, labels: labelsOf(meta) }), ...(warnings.length ? { warnings } : {}) };
       if (!opts.task) return info;
-      const turn = await this.prompt(opts.name, opts.task, { fresh: true });
+      const turn = await this.prompt(opts.name, opts.task, { fresh: true, sender: opts.sender });
       return { ...info, conversationId: turn.conversationId, turn };
     } catch (e) {
       await this.boat.delete(created.id).catch(() => {});
@@ -1937,9 +1949,9 @@ export class Fleet {
   /**
    * Starts a turn. Continues the boat's conversation unless `fresh`; when that
    * conversation is stuck, resets it first and says so in the turn (unless the
-   * caller has just `checked`).
+   * caller has just `checked`). `sender` is noted as who sent it (`senders.ts`).
    */
-  async prompt(name: string, text: string, opts: { fresh?: boolean; checked?: boolean } = {}): Promise<Turn> {
+  async prompt(name: string, text: string, opts: { fresh?: boolean; checked?: boolean; sender?: string } = {}): Promise<Turn> {
     const b = await this.find(name);
     const resume = opts.fresh ? undefined : b.conversationId;
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
@@ -1951,6 +1963,7 @@ export class Fleet {
       ...(b.effort ? { reasoningEffort: b.effort } : {}),
       ...(resume ? { conversationId: resume } : { new: true }),
     });
+    this.senders.prompt(b.id, run.promptId, opts.sender);
     if (run.conversationId !== b.conversationId) {
       await this.boat.setLabels(b.id, labelsOf({ ...b, conversationId: run.conversationId }));
     }
@@ -1976,24 +1989,26 @@ export class Fleet {
     return { running, stuck: stuckTurn(last), events, ...(last?.status ? { ended: { status: last.status, ...(last.error ? { error: last.error } : {}) } } : {}) };
   }
 
-  /** Adds a message to the turn that is running; fails when none is. */
-  async steer(name: string, text: string): Promise<void> {
+  /** Adds a message to the turn that is running; fails when none is. `sender` is noted as who sent it. */
+  async steer(name: string, text: string, sender?: string): Promise<void> {
     const b = await this.find(name);
     await this.boat.steer(b.id, text, b.conversationId);
+    this.senders.steer(b.id, text, sender);
   }
 
   /** Gets a message to the agent whatever it is doing: into a running turn, or as a new one. */
-  async tell(name: string, text: string, opts: { checked?: boolean } = {}): Promise<{ how: "steered" } | ({ how: "prompted" } & Turn)> {
+  async tell(name: string, text: string, opts: { checked?: boolean; sender?: string } = {}): Promise<{ how: "steered" } | ({ how: "prompted" } & Turn)> {
     const b = await this.find(name);
     if (b.conversationId) {
       try {
         await this.boat.steer(b.id, text, b.conversationId);
+        this.senders.steer(b.id, text, opts.sender);
         return { how: "steered" };
       } catch (e) {
         if (!(e instanceof BoatError) || e.status !== 409) throw e;
       }
     }
-    return { how: "prompted", ...(await this.prompt(name, text, { checked: opts.checked })) };
+    return { how: "prompted", ...(await this.prompt(name, text, { checked: opts.checked, sender: opts.sender })) };
   }
 
   async interrupt(name: string): Promise<void> {
@@ -2040,10 +2055,11 @@ export class Fleet {
    * The conversation's events, oldest first. Boat rewrites a turn's prompt
    * event into each steer it continues; those copies are dropped unless
    * `echoes`, which a reader of turn status needs, as they carry its status.
+   * Each prompt and steer carries its sender where this machine noted one (`senders.ts`).
    */
   async history(name: string, conversationId?: string, opts: { echoes?: boolean } = {}): Promise<AgentEvent[]> {
     const b = await this.find(name);
-    const events = await this.boat.events(b.id, conversationId ?? b.conversationId);
+    const events = this.senders.annotate(b.id, await this.boat.events(b.id, conversationId ?? b.conversationId));
     return opts.echoes ? events : dropSteerEchoes(events);
   }
 
