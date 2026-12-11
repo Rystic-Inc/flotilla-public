@@ -1,0 +1,270 @@
+// The style sheet (src/ui/style.css, drawn in itself at /style) is the one home of Flotilla's style, and every
+// screen keeps to its rules (RYS-10322): light only; paper, ink and soft, a hairline rule, and red only to warn; no
+// shadows; only goals rounded; black for what is yours; selection a double rule; status in the tree's boxes; a page's
+// own CSS uses the sheet's tokens and holds no colour of its own; and the tree draws a failed row with the Failed box,
+// as corrected on 2026-12-10.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { test } from "node:test";
+import { defaultConfig } from "../src/config.ts";
+import { STYLE_MARK, withStyle } from "../src/style.ts";
+import { buildTree, treeHtml } from "../src/tree.ts";
+import { serveUi } from "../src/ui/server.ts";
+import type { WorkItem } from "../src/work.ts";
+
+const read = (p: string) => readFileSync(new URL(p, import.meta.url), "utf8");
+const SHEET = read("../src/ui/style.css");
+const INDEX = read("../src/ui/index.html");
+const TREE = read("../src/ui/tree.html");
+const SERVER = read("../src/ui/server.ts");
+const LOGIN = SERVER.slice(SERVER.indexOf("const LOGIN_PAGE = `"), SERVER.indexOf("</html>\n`;", SERVER.indexOf("const LOGIN_PAGE = `")));
+const SPECIMEN = read("../src/ui/style.html");
+const PAGES = { "index.html": INDEX, "tree.html": TREE, "sign-in page": LOGIN, "style.html": SPECIMEN };
+
+/** A page's own CSS: what is in its <style> elements. */
+const ownCss = (html: string) => [...html.matchAll(/<style>([\s\S]*?)<\/style>/g)].map((m) => m[1]).join("\n");
+const noComments = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, "");
+/** Every rule as [selector, body], @media blocks opened (their rules keep their own selectors). */
+const rules = (css: string) => [...noComments(css).matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => [m[1].trim(), m[2]] as const);
+const COLOUR = /#[0-9a-f]{3,8}\b|\brgba?\(|\bhsla?\(|\b(?:white|black|gr[ae]y|red|blue|green|yellow|orange)\b(?![-\w])/i;
+
+test("every page asks for the style sheet, and is served with it in its head", async () => {
+  for (const [name, html] of Object.entries(PAGES)) {
+    assert.ok(html.includes(STYLE_MARK), `${name} has no ${STYLE_MARK}`);
+    const out = withStyle(html);
+    assert.ok(out.includes("--paper: #ffffff;") && !out.includes(STYLE_MARK), `${name} is served without the style sheet`);
+    // The sheet comes before the page's own style, so the page's layout can build on it.
+    assert.ok(out.indexOf("--paper:") < out.indexOf(ownCss(html).slice(0, 40)), `${name}: the style sheet is not first`);
+  }
+  assert.ok(treeHtml().includes("--paper: #ffffff;"), "the tree page, live or saved, carries the style sheet");
+  // The specimen shows the CSS the pages are served with, read from the page itself, so the two cannot drift.
+  assert.match(withStyle(SPECIMEN), /<style id="style-sheet">/);
+  assert.match(SPECIMEN, /const sheet = document\.getElementById\("style-sheet"\)[^\n]*\n\s*const css = sheet \? sheet\.textContent/);
+
+  // The sign-in page, as a browser with no session is given it.
+  const ui = await serveUi(undefined, { config: defaultConfig(), port: 0, authToken: "style-test-token-0123456789", saveConfig: () => {} });
+  try {
+    const res = await fetch(ui.url);
+    assert.equal(res.status, 401);
+    const page = await res.text();
+    assert.match(page, /<title>Flotilla — Sign in<\/title>/);
+    assert.ok(page.includes("--paper: #ffffff;"), "the sign-in page is served with the style sheet");
+    assert.match(page, /<button class="primary" type="submit">Sign in<\/button>/, "Sign in is a primary (black) button");
+  } finally {
+    await ui.close();
+  }
+
+  // The style sheet as a page a person can open: /style.
+  const open = await serveUi(undefined, { config: defaultConfig(), port: 0, saveConfig: () => {} });
+  try {
+    const res = await fetch(new URL("/style", open.url));
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") ?? "", /text\/html/);
+    assert.match(res.headers.get("content-security-policy") ?? "", /style-src 'unsafe-inline'/);
+    const page = await res.text();
+    assert.equal(page, withStyle(SPECIMEN));
+    assert.ok(page.includes(SHEET), "/style holds the whole sheet");
+  } finally {
+    await open.close();
+  }
+});
+
+test("light only: no dark palette anywhere", () => {
+  // The sheet forces light even under a dark theme, as the reference does; nothing else names one.
+  const FORCED = ':root[data-theme="dark"] { color-scheme: light; }';
+  assert.ok(SHEET.includes(FORCED));
+  const sheets = { ...Object.fromEntries(Object.entries(PAGES).map(([name, html]) => [name, ownCss(html)])), "style.css": SHEET.replace(FORCED, "") };
+  for (const [name, css] of Object.entries(sheets)) {
+    assert.doesNotMatch(noComments(css), /prefers-color-scheme|color-scheme:\s*dark|data-theme="dark"/, name);
+  }
+  assert.match(SHEET, /:root \{[^}]*color-scheme: light;/);
+  for (const [name, html] of Object.entries(PAGES)) assert.doesNotMatch(html, /dataset\.theme|setAttribute\("data-theme"/, `${name} sets a theme`);
+});
+
+test("colours are the style sheet's five tokens, and no page holds one of its own", () => {
+  const css = noComments(SHEET);
+  const root = css.slice(css.indexOf(":root {"), css.indexOf("}", css.indexOf(":root {")) + 1);
+  const tokens = [...root.matchAll(/--([a-z-]+):\s*(#[0-9a-f]{6});/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(tokens, [["paper", "#ffffff"], ["ink", "#000000"], ["soft", "#555555"], ["rule", "#d9d9d9"], ["warn", "#c0392b"]]);
+  // Outside :root the sheet names no colour, only tokens.
+  assert.doesNotMatch(css.replace(root, ""), COLOUR);
+  for (const [name, html] of Object.entries(PAGES)) assert.doesNotMatch(noComments(ownCss(html)), COLOUR, `${name} names a colour of its own`);
+  // Inline styles and the scripts set no colour either.
+  assert.doesNotMatch(INDEX, /style\.(?:color|background)|style="[^"]*(?:color|background)/);
+  // The old blue accent and its kin are gone.
+  for (const [name, text] of Object.entries({ ...PAGES, "style.css": SHEET })) assert.doesNotMatch(text, /--accent|--panel|--bg\b|--shadow|--on-accent|5aa9ff|1f6fd1|257de0|171c23|0f1318/i, name);
+});
+
+test("every token a page or the sheet uses is defined in the sheet", () => {
+  const defined = new Set([...SHEET.matchAll(/(--[a-z-]+):/g)].map((m) => m[1]));
+  for (const [name, css] of Object.entries({ ...PAGES, "style.css": SHEET })) {
+    const used = [...css.matchAll(/var\((--[a-z-]+)/g)].map((m) => m[1]);
+    assert.deepEqual(used.filter((v) => !defined.has(v)), [], `${name} uses a token the style sheet does not define`);
+  }
+});
+
+test("no shadows; square corners everywhere but goals", () => {
+  for (const [name, css] of Object.entries({ ...PAGES, "style.css": SHEET })) {
+    const own = name === "style.css" ? css : ownCss(css);
+    assert.doesNotMatch(noComments(own), /box-shadow|text-shadow|drop-shadow/, `${name} has a shadow`);
+    for (const [sel, body] of rules(own)) {
+      const m = /border-radius:\s*([^;]+)/.exec(body);
+      if (!m) continue;
+      assert.ok(m[1].trim() === "0" || /goal/.test(sel), `${name}: "${sel}" is rounded`);
+    }
+  }
+  // In the tree's SVG only a goal box is rounded.
+  const rx = [...TREE.matchAll(/setAttribute\("rx"[^)]*\)/g)];
+  assert.equal(rx.length, 1);
+  assert.match(TREE, /if \(k === "goal" \|\| k === "goalmet"\) \{ r\.setAttribute\("rx"/);
+  assert.deepEqual([...TREE.matchAll(/<g class="(\w+)"><rect[^>]* rx=/g)].map((m) => m[1]), ["goal", "goalmet"], "the key rounds only the goals");
+  // And on the board, whose chips are the same boxes.
+  assert.equal([...INDEX.matchAll(/setAttribute\("rx"/g)].length, 1);
+  assert.match(INDEX, /if \(kind === "goal" \|\| kind === "goalmet"\) \{ r\.setAttribute\("rx", 8\)/);
+});
+
+test("red only warns: a spend meter near or at its limit, and Stop", () => {
+  const where = [...rules(SHEET), ...rules(ownCss(INDEX))].filter(([, body]) => /var\(--warn\)/.test(body)).map(([sel]) => sel);
+  assert.ok(where.length > 0);
+  for (const sel of where) assert.match(sel, /meter|usageChip|danger/, `"${sel}" is red`);
+  for (const [name, html] of Object.entries({ "tree.html": TREE, "sign-in page": LOGIN, "style.html": SPECIMEN })) assert.doesNotMatch(ownCss(html), /--warn/, name);
+  // A spend meter says its state in words, so the red never stands alone.
+  assert.match(INDEX, /text: "Limit reached"/);
+  assert.match(INDEX, /text: "Near the limit"/);
+  assert.match(INDEX, /left\.append\(" ", el\("span", "state", sev\.text\)\)/);
+  assert.match(INDEX, /\$\("stopBtn"\)\.classList\.toggle\("danger"/, "Stop is the danger button");
+});
+
+test("primary buttons are black, selection is a double rule, status uses the tree's boxes", () => {
+  assert.match(SHEET, /button\.primary \{[^}]*background: var\(--ink\)[^}]*color: var\(--paper\)/);
+  for (const id of ["newBoatBtn", "tellBtn", "askBtn", "launchBtn"]) assert.match(INDEX, new RegExp(`class="primary"[^>]*id="${id}"`), `#${id} is primary`);
+  // A selected boat and a chosen option: a second 1px rule just outside the box, never a fill. A chosen tab is on a rule.
+  assert.match(ownCss(INDEX), /\.boat\.sel \{ outline:1px solid var\(--ink\); outline-offset:var\(--sel-gap\); \}/);
+  assert.match(SHEET, /\.opt\.on, \.opt\.sel \{ font-weight: 700; outline: 1px solid var\(--ink\); outline-offset: var\(--rule-gap\); \}/);
+  assert.match(SHEET, /\.tab\.on \{ color: var\(--ink\); font-weight: 700; border-bottom: 2px solid var\(--ink\); \}/);
+  assert.match(ownCss(INDEX), /#setupBtn\.on \{ outline:1px solid var\(--ink\); outline-offset:var\(--rule-gap\); \}/);
+  for (const sheet of [SHEET, ownCss(INDEX)]) {
+    for (const [sel, body] of rules(sheet)) if (/\.sel\b|\.on\b|:checked/.test(sel) && !/checkbox/.test(sel)) assert.doesNotMatch(body, /background:\s*var\(--ink\)/, `${sel} is filled black`);
+  }
+  for (const id of ["tabAct", "tabRelay", "tabUsage"]) assert.match(INDEX, new RegExp(`class="tab[^"]*" id="${id}"`), `#${id} is a tab`);
+  assert.equal([...INDEX.matchAll(/class="opt" data-(?:usd|proxy)=/g)].length, 7, "setup's choices are options");
+  // A boat's status: working marches, on you is black with a ring, failed has the cross cap, done is a plain box,
+  // starting or stopped is open.
+  for (const [state, box] of [["Working", "run"], ["On you", "wait"], ["Failed", "fail"], ["Done", "agent"], ["Starting", "none"], ["Stopped", "none"]]) {
+    assert.match(INDEX, new RegExp(`\\["${state}", "${box}"\\]`), `${state} is drawn as ${box}`);
+  }
+  assert.match(INDEX, /const badge = chip\(st\[1\], st\[0\]\)/);
+  // The board's chips draw the tree's caps exactly: the failed cross and the met goal's tick.
+  assert.ok(INDEX.includes('mk("rect", { class: "cap", x: 0, y: 0, width: 16, height: H }, g); mk("path", { class: "glyph", d: `M5 ${y - 3}l6 6M11 ${y - 3}l-6 6` }, g);'));
+  assert.ok(INDEX.includes('mk("circle", { class: "cap", cx: 8, cy: y, r: 8 }, g); mk("path", { class: "glyph", d: `M4.6 ${y + 0.2}l2.4 2.6l4.4 -5.4` }, g);'));
+  assert.match(INDEX, /pick\.append\(chip\(c\.goal\.met \? "goalmet" : "goal"/, "a coordinator's goal is the tree's goal box");
+  // What you said has a black head; the coordinator's own words have no box.
+  assert.match(ownCss(INDEX), /\.ev\.prompt > \.who, \.ev\.steer > \.who, \.msg\.you > \.who \{ background:var\(--ink\); color:var\(--paper\);/);
+  // On or off is a filled or hollow square, never a coloured dot; a finished setup step is a black box with a tick.
+  assert.match(SHEET, /\.sq, \.mark\.live, \.mark\.off \{[^}]*background: var\(--ink\);/);
+  assert.match(SHEET, /\.sq\.off, \.mark\.off \{ background: var\(--paper\); \}/);
+  assert.match(INDEX, /cls === "live" \|\| cls === "off" \? "" : glyph/);
+  assert.match(INDEX, /\$\("setupDot"\)\.className = "sq" \+ \(s\.ready \? "" : " off"\)/);
+  assert.match(INDEX, /e\.textContent = done \? "✓" : n;/);
+  assert.match(ownCss(INDEX), /\.step\.done \.step-num \{ background:var\(--ink\); color:var\(--paper\); \}/);
+});
+
+test("the tree's motion: a changed box settles to its own stroke, and a running box keeps marching while it flashes", () => {
+  assert.match(SHEET, /@keyframes flash \{ from \{ stroke-width: 4; \} \}/, "the flash names no end stroke");
+  assert.match(SHEET, /\.tree \.run\.flash rect \{ animation: flash var\(--flash\) ease-out 1, march var\(--march\) linear infinite; \}/);
+  assert.match(TREE, /\(prev && prev\[key\] !== sig \? " flash" : ""\)/, "the tree marks a changed box");
+  assert.match(SHEET, /@media \(prefers-reduced-motion: reduce\)/);
+});
+
+/** A small DOM for the tree page's script, as tree.test.ts uses. */
+function drawTree(html: string) {
+  type El = { tag: string; attrs: Record<string, string>; children: El[]; text: string };
+  const el = (tag: string): El => {
+    const e: any = { tag, attrs: {}, children: [], text: "" };
+    e.setAttribute = (k: string, v: unknown) => void (e.attrs[k] = String(v));
+    e.appendChild = (c: El) => void e.children.push(c);
+    e.addEventListener = () => {};
+    Object.defineProperty(e, "textContent", { get: () => e.text, set: (v: string) => void ((e.text = String(v)), (e.children = [])) });
+    return e;
+  };
+  const ids: Record<string, El> = {};
+  const open = html.indexOf("<script>") + "<script>".length;
+  const noop = () => 0;
+  runInNewContext(html.slice(open, html.indexOf("</script>", open)), {
+    document: { getElementById: (id: string) => (ids[id] ??= el(id)), createElement: el, createElementNS: (_: string, tag: string) => el(tag), createTextNode: (text: string) => Object.assign(el("#text"), { text }), title: "" },
+    localStorage: { getItem: () => null, setItem: noop },
+    history: { replaceState: noop },
+    location: { hash: "", pathname: "/tree", search: "" },
+    setInterval: noop,
+    setTimeout: noop,
+    clearTimeout: noop,
+  });
+  return ids.tree.children[0].children[1].children.filter((g) => g.tag === "g");
+}
+
+test("a failed item is drawn with the Failed box: heavy outline, black cap and a cross; a met goal with a tick cap", () => {
+  const item = (o: Partial<WorkItem>): WorkItem => ({ id: `w${o.title}`, title: "x", group: "Wave 1", state: "now", boats: [], history: [], createdAt: 1, updatedAt: 1, coordinator: "c1", ...o }) as WorkItem;
+  const tree = buildTree({
+    coordinators: [
+      { id: "c1", name: "Helm", busy: false, goal: { text: "Checkout shipped", met: false } },
+      { id: "c2", name: "Quay", busy: false, goal: { text: "Docs released", met: true } },
+    ] as any,
+    boats: [{ name: "b-fail", state: "failed", coordinator: "c1", item: "wBroken" }] as any,
+    items: [
+      item({ title: "Broken", boats: ["b-fail"] }),
+      item({ title: "Red build", pr: { url: "https://github.com/o/r/pull/4", repo: "o/r", number: 4, state: "open", checks: "failing" } }),
+      item({ title: "Shipped docs", state: "done", coordinator: "c2", pr: { url: "https://github.com/o/r/pull/5", repo: "o/r", number: 5, state: "merged" } }),
+    ],
+  });
+  const rows = tree.owners.flatMap((o) => o.branches.flatMap((b) => b.items));
+  assert.deepEqual(rows.filter((i) => i.rc === "fail").map((i) => [i.l, i.r]), [["Broken", "blocked: boat failed"], ["Red build", "#4 failing"]]);
+
+  const gs = drawTree(treeHtml(tree));
+  const failed = gs.filter((g) => g.attrs.class.split(" ")[0] === "fail");
+  assert.deepEqual(failed.map((g) => g.children.find((c) => c.tag === "text")!.text), ["blocked: boat failed", "#4 failing"]);
+  for (const g of failed) {
+    const rect = g.children.find((c) => c.tag === "rect" && !c.attrs.class)!;
+    const cap = g.children.find((c) => c.attrs.class === "cap")!, glyph = g.children.find((c) => c.attrs.class === "glyph")!;
+    const x = Number(rect.attrs.x), y = Number(rect.attrs.y) + Number(rect.attrs.height) / 2;
+    assert.equal(rect.attrs.rx, undefined, "a failed box is square");
+    // The cap: a black square, the box's height, at its left end, with a cross of two strokes (reference 2).
+    assert.equal(cap.tag, "rect");
+    assert.deepEqual([cap.attrs.x, cap.attrs.y, cap.attrs.width, cap.attrs.height].map(Number), [x, y - 8, 16, 16]);
+    assert.equal(glyph.attrs.d, `M${x + 5} ${y - 3}l6 6M${x + 11} ${y - 3}l-6 6`);
+    // The label starts 22 in, after the cap.
+    assert.equal(Number(g.children.find((c) => c.tag === "text")!.attrs.x), x + 22);
+  }
+  const met = gs.filter((g) => g.attrs.class.split(" ")[0] === "goalmet");
+  assert.equal(met.length, 1);
+  {
+    const rect = met[0].children.find((c) => c.tag === "rect")!, cap = met[0].children.find((c) => c.attrs.class === "cap")!;
+    const glyph = met[0].children.find((c) => c.attrs.class === "glyph")!, x = Number(rect.attrs.x), y = Number(rect.attrs.y) + 8;
+    assert.equal(rect.attrs.rx, "8", "a goal stays rounded");
+    // The tick cap: a black circle at the pill's left end, and a tick (reference 2).
+    assert.equal(cap.tag, "circle");
+    assert.deepEqual([cap.attrs.cx, cap.attrs.cy, cap.attrs.r].map(Number), [x + 8, y, 8]);
+    assert.equal(glyph.attrs.d, `M${x + 4.6} ${y + 0.2}l2.4 2.6l4.4 -5.4`);
+  }
+  const notMet = gs.filter((g) => g.attrs.class.split(" ")[0] === "goal");
+  assert.equal(notMet.length, 1);
+  assert.equal(notMet[0].children.some((c) => c.attrs.class === "cap"), false);
+
+  // The key: a swatch for every box, drawn with the tree's own classes; Failed among them.
+  const key = TREE.slice(TREE.indexOf('<div class="legend">'), TREE.indexOf("</details>"));
+  assert.deepEqual([...key.matchAll(/<g class="(\w+)">/g)].map((m) => m[1]), ["person", "agent", "wait", "fail", "none", "future", "goal", "goalmet", "run"]);
+  assert.match(key, /<g class="fail"><rect x="4" y="4" width="36" height="16"\/><rect class="cap" x="4" y="4" width="16" height="16"\/><path class="glyph" d="M9 9l6 6M15 9l-6 6"\/><\/g><\/svg>Failed</);
+  assert.match(key, /<g class="goalmet"><rect [^>]*rx="8"[^>]*\/><circle class="cap" cx="12" cy="12" r="8"\/><path class="glyph" d="M8\.6 12\.2l2\.4 2\.6l4\.4 -5\.4"\/><\/g><\/svg>Goal met</);
+  // The box styles the sheet draws, for both the SVG tree and a page's HTML boxes.
+  for (const k of ["person", "agent", "wait", "fail", "none", "run", "future", "goal", "goalmet"]) assert.match(SHEET, new RegExp(`svg \\.${k} > `), `the sheet draws ${k}`);
+  // Zach's corrections (reference 2), value for value.
+  assert.match(SHEET, /svg \.fail > rect \{ fill: var\(--paper\); stroke: var\(--ink\); stroke-width: 2; \}/);
+  assert.match(SHEET, /svg \.fail > \.cap \{ fill: var\(--ink\); stroke: var\(--ink\); stroke-width: 2; \}/);
+  assert.match(SHEET, /svg \.fail > text \{ fill: var\(--ink\); font-weight: 700; \}/);
+  assert.match(SHEET, /svg \.goal > rect \{ fill: var\(--paper\); stroke: var\(--ink\); stroke-width: 1\.5; \}/);
+  assert.match(SHEET, /svg \.goal > text \{ fill: var\(--ink\); font-weight: 600; \}/);
+  assert.match(SHEET, /svg \.goalmet > rect \{ fill: var\(--paper\); stroke: var\(--ink\); stroke-width: 1; \}/);
+  assert.match(SHEET, /svg \.goalmet > \.cap \{ fill: var\(--ink\); stroke: none; \}/);
+  assert.match(SHEET, /svg \.goalmet > text \{ fill: var\(--ink\); \}/);
+  assert.match(SHEET, /svg \.glyph \{ fill: none; stroke: var\(--paper\); stroke-width: 1\.6; \}/);
+});

@@ -13,6 +13,7 @@ import { parseCatalog } from "../src/catalog.ts";
 import { defaultConfig } from "../src/config.ts";
 import { Fleet, type BoatInfo } from "../src/fleet.ts";
 import { serveUi } from "../src/ui/server.ts";
+import { withStyle } from "../src/style.ts";
 import { WorkStore } from "../src/work.ts";
 
 const CATALOG = parseCatalog(JSON.parse(readFileSync(new URL("./fixtures/provider-models.json", import.meta.url), "utf8")));
@@ -292,8 +293,11 @@ test("the page's markup has every element its script looks up, and the launch fo
 });
 
 test("the page loads nothing from outside itself, as its content security policy requires", async () => {
-  const head = PAGE.slice(0, PAGE.indexOf("<script>"));
-  assert.equal(/<link\b|<script[^>]+src=/i.test(PAGE), false);
+  // As served: the style sheet (src/ui/style.css) is put in the page's head, not linked.
+  const served = withStyle(PAGE);
+  assert.ok(served.includes("--paper:"), "the style sheet is in the page");
+  const head = served.slice(0, served.indexOf("<script>"));
+  assert.equal(/<link\b|<script[^>]+src=/i.test(served), false);
   // Up to the script: the styles and the markup.
   assert.equal(/@import|url\(|\ssrc="(?!data:)/i.test(head), false);
   assert.equal(/\son[a-z]+="/i.test(head), false, "an inline event handler attribute");
@@ -309,7 +313,7 @@ test("the page loads nothing from outside itself, as its content security policy
     assert.equal(res.headers.get("x-frame-options"), "DENY");
     assert.equal(res.headers.get("x-content-type-options"), "nosniff");
     assert.equal(res.headers.get("referrer-policy"), "no-referrer");
-    assert.equal(await res.text(), PAGE);
+    assert.equal(await res.text(), served);
   } finally {
     await p.ui.close();
   }

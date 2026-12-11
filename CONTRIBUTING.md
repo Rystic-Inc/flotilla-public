@@ -36,7 +36,8 @@ node bin/flotilla.mjs help
   - `work.ts`, `work-tracker.ts` — work items (`work.json`) and how they move from Boat and GitHub
   - `tree.ts`, `ls.ts` — the work tree (`/tree`, `flotilla tree`) and the `flotilla ls` table
   - `relay/` — Agent Relay client, bridge, and CLI helpers
-  - `ui/` — local web UI (`server.ts` and `index.html`)
+  - `ui/` — local web UI (`server.ts`, `index.html`, and the work tree's `tree.html`)
+  - `ui/style.css`, `style.ts` — the style sheet every page is served with, and the helper that puts it in a page's head; `ui/style.html` is the sheet drawn in itself, served at `/style`
   - `usage/` — token/cost ledger, pricing table, plan limits, and readers
 - `test/` — `node:test` suites using in-memory fakes
 - `docs/` — architecture notes and measured findings
@@ -47,6 +48,7 @@ node bin/flotilla.mjs help
 - **Erasable TypeScript syntax only**: `tsconfig.json` sets `erasableSyntaxOnly: true` so Node can execute `.ts` files directly without transpilation. Avoid `enum`, `namespace`, and constructor parameter properties.
 - **Strict TypeScript**: Keep `npm run typecheck` (`tsc --noEmit`) clean with zero errors.
 - **Minimal dependencies**: Prefer Node built-ins (`node:test`, `node:assert`, `node:http`, `node:util`, `fetch`, etc.) before adding new npm dependencies.
+- **One style sheet**: Colours, fonts, buttons and the tree's box states live in `src/ui/style.css` (open `/style` to see it). A page's own `<style>` is its layout, written in the sheet's tokens; `test/style.test.ts` checks the rules.
 - **Never commit secrets**: Never put API keys, OAuth tokens, or personal config files in commits, tests, or issue logs.
 
 ## Submitting a pull request

@@ -6,6 +6,7 @@
 import { readFileSync } from "node:fs";
 import { UNKNOWN_PERSON } from "./config.ts";
 import { redactDeep } from "./redact.ts";
+import { withStyle } from "./style.ts";
 import { openSummary, type OpenItem } from "./open.ts";
 import { asRead, type WorkItem, type WorkState } from "./work.ts";
 
@@ -36,7 +37,8 @@ export interface TreeBoat {
   glance?: { working?: boolean; failed?: boolean; status?: string; reason?: string; latest?: string; prs?: { url: string; label?: string }[] };
 }
 
-export type BoxStyle = "person" | "agent" | "none" | "run" | "wait" | "future";
+/** A box's style on the page (DISPLAY-RULES.md): `fail` is a boat that failed or a pull request whose check fails with no chat on it. */
+export type BoxStyle = "person" | "agent" | "none" | "run" | "wait" | "future" | "fail";
 
 export interface TreeItem {
   l: string;
@@ -150,6 +152,12 @@ function openPr(pr: NonNullable<WorkItem["pr"]>): string {
   return `#${pr.number} green`;
 }
 
+/** An open pull request's box: running while a chat works on it, failed when a check fails and none does, else open. */
+function prBox(pr: NonNullable<WorkItem["pr"]>, working: boolean): { r: string; rc: BoxStyle } {
+  const r = openPr(pr);
+  return { r, rc: working ? "run" : r.endsWith(" failing") ? "fail" : "none" };
+}
+
 /** The right box of an item, from DISPLAY-RULES.md's table and nowhere else. */
 function rightBox(item: WorkItem, pr: WorkItem["pr"], live: TreeBoat[], ranBefore: boolean, waitsFor: WorkItem[] = []): { r: string; rc: BoxStyle } {
   // Running means Boat shows a turn running; a boat still launching has none yet.
@@ -160,7 +168,7 @@ function rightBox(item: WorkItem, pr: WorkItem["pr"], live: TreeBoat[], ranBefor
     case "you":
       return { r: pr?.state === "open" ? "your yes" : "your hands", rc: "wait" };
     case "waiting": {
-      if (pr?.state === "open") return { r: openPr(pr), rc: "none" };
+      if (pr?.state === "open") return prBox(pr, false);
       // What it waits for comes first: one item by its open pull request when it has one, several by their number.
       const first = waitsFor[0]?.pr?.state === "open" ? waitsFor[0].pr : undefined;
       if (waitsFor.length) return { r: waitsFor.length === 1 ? (first ? `after #${first.number}` : "after 1 item") : `after ${waitsFor.length} items`, rc: "none" };
@@ -170,11 +178,11 @@ function rightBox(item: WorkItem, pr: WorkItem["pr"], live: TreeBoat[], ranBefor
     case "left":
       return { r: "not started", rc: "future" };
     case "now": {
-      if (pr?.state === "open") return { r: openPr(pr), rc: working ? "run" : "none" };
+      if (pr?.state === "open") return prBox(pr, working);
       if (pr?.state === "closed") return { r: "blocked: PR closed", rc: "none" };
       if (pr?.state === "merged") return { r: "blocked: merged", rc: "none" };
       if (working) return { r: "running", rc: "run" };
-      if (live.some((b) => FAILED.has(b.state) || b.glance?.failed)) return { r: "blocked: boat failed", rc: "none" };
+      if (live.some((b) => FAILED.has(b.state) || b.glance?.failed)) return { r: "blocked: boat failed", rc: "fail" };
       if (live.some((b) => b.state === "launching")) return { r: "blocked: boat starting", rc: "none" };
       if (live.length) return { r: "blocked: boat idle", rc: "none" };
       return { r: ranBefore ? "blocked: boat gone" : "blocked: no boat", rc: "none" };
@@ -286,7 +294,7 @@ function boatItem(b: TreeBoat): TreeItem {
     lines(`Boat ${b.name}, on no work item`, `Boat state: ${b.glance?.working ? "working" : b.state}`, `Started by ${by}`, pr && `Pull request: ${pr.url}`, b.createdAt && `Launched ${utc(b.createdAt)}`);
   const l = clip(b.name, MAX.item);
   if (b.glance?.working) return { l, r: "running", t, lc: "agent", rc: "run", s: "now", by };
-  if (FAILED.has(b.state) || b.glance?.failed) return { l, r: "blocked: boat failed", t, lc: "agent", rc: "none", s: "now", by };
+  if (FAILED.has(b.state) || b.glance?.failed) return { l, r: "blocked: boat failed", t, lc: "agent", rc: "fail", s: "now", by };
   if (b.state === "launching") return { l, r: "blocked: boat starting", t, lc: "agent", rc: "none", s: "now", by };
   if (b.glance?.status === "needs_you") return { l, r: "your hands", t, lc: "wait", rc: "wait", s: "you", by };
   if (GONE.has(b.state)) return { l, r: "✓ done", t, lc: "agent", rc: "agent", s: "done", by };
@@ -668,7 +676,7 @@ const PAGE = new URL("./ui/tree.html", import.meta.url);
 
 /** The page's HTML; with a tree, that tree is baked in, so the file opens with no server. */
 export function treeHtml(tree?: Tree): string {
-  const page = readFileSync(PAGE, "utf8");
+  const page = withStyle(readFileSync(PAGE, "utf8"));
   if (!tree) return page;
   tree = redactDeep(tree);
   // A reader that runs no script (or reads the file as text) gets the same tree as an outline.

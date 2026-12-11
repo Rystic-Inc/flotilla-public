@@ -65,9 +65,12 @@ import { WORK_SYNC_SECONDS, WorkTracker, type PrNews, type WorkTrackerOptions } 
 import { flotillaRevision } from "../version.ts";
 import { buildTree, treeHtml, type Tree, type TreeBoat } from "../tree.ts";
 import { treeViewToken } from "../remote.ts";
+import { withStyle } from "../style.ts";
 import { GOAL_GROUP, endGoalCommand, goalNotMet, openForGoal } from "../goal.ts";
 
 const PAGE = new URL("./index.html", import.meta.url);
+/** The style sheet drawn in itself (src/ui/style.css's specimen page), served at /style. */
+const STYLE_PAGE = new URL("./style.html", import.meta.url);
 export { GOAL_GROUP } from "../goal.ts";
 
 /** Polls one boat's events while a page is watching it, and fans them out. */
@@ -674,15 +677,17 @@ const LOGIN_PAGE = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Flotilla — Sign in</title>
+<!-- style.css -->
 <style>
-  :root { color-scheme: dark; }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0f1115; color: #e6e8ec; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-  main { width: min(380px, 90vw); padding: 24px; border: 1px solid #262a33; border-radius: 10px; background: #161920; }
-  h1 { margin: 0 0 8px; font-size: 18px; }
-  p { margin: 0 0 16px; color: #9aa3b2; }
-  input { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #2e3440; border-radius: 6px; background: #0f1115; color: #e6e8ec; font: inherit; }
-  button { margin-top: 12px; width: 100%; padding: 10px 12px; border: 0; border-radius: 6px; background: #3b82f6; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
-  #err { margin-top: 12px; color: #f87171; min-height: 1.4em; }
+  /* The sign-in page's layout. Colours, fonts, controls and the failed box are the style sheet's (src/ui/style.css). */
+  body { display: flex; justify-content: center; align-items: flex-start; padding: 90px 16px; font-size: var(--t-ui); }
+  main { width: 100%; max-width: 400px; padding: 22px; border: 1px solid var(--ink); }
+  main, form { display: flex; flex-direction: column; gap: 12px; }
+  h1 { margin: 0; font-size: 18px; font-weight: 700; line-height: 1.2; }
+  p { margin: 0; color: var(--soft); }
+  p code { color: var(--ink); }
+  input { width: 100%; }
+  button { width: 100%; }
 </style>
 </head>
 <body>
@@ -691,14 +696,15 @@ const LOGIN_PAGE = `<!doctype html>
   <p>Enter the access token from <code>flotilla cloud open</code> to continue.</p>
   <form id="f">
     <input id="tok" type="password" placeholder="Access token" autocomplete="off" required>
-    <button type="submit">Sign in</button>
+    <button class="primary" type="submit">Sign in</button>
   </form>
-  <div id="err"></div>
+  <div id="err" class="alert" role="alert" hidden><span class="cap cross" aria-hidden="true"></span><span class="grow" id="errText"></span></div>
 </main>
 <script>
-const err = document.getElementById("err");
+const err = document.getElementById("err"), errText = document.getElementById("errText");
+function fail(text) { errText.textContent = text; err.hidden = !text; }
 async function login(token) {
-  err.textContent = "";
+  fail("");
   const r = await fetch("/api/auth/login", {
     method: "POST",
     headers: { "content-type": "application/json", "x-flotilla": "1" },
@@ -706,7 +712,7 @@ async function login(token) {
   });
   const d = await r.json().catch(() => ({}));
   if (r.ok) { location.replace(location.pathname === "/tree" || d.view === "tree" ? "/tree" : "/"); return; }
-  err.textContent = d.error || "Invalid access token.";
+  fail(d.error || "Invalid access token.");
 }
 document.getElementById("f").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -1807,7 +1813,7 @@ export async function serveUi(
         } else if (!isAuthenticated(req, authToken)) {
           if (req.method === "GET" && (path === "/" || path === "/tree")) {
             res.writeHead(401, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
-            return void res.end(LOGIN_PAGE);
+            return void res.end(withStyle(LOGIN_PAGE));
           }
           return send(res, 401, { error: "unauthorized" });
         }
@@ -1815,7 +1821,11 @@ export async function serveUi(
 
       if (req.method === "GET" && path === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
-        return void res.end(readFileSync(PAGE));
+        return void res.end(withStyle(readFileSync(PAGE, "utf8")));
+      }
+      if (req.method === "GET" && path === "/style") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
+        return void res.end(withStyle(readFileSync(STYLE_PAGE, "utf8")));
       }
       if (req.method === "GET" && path === "/tree") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });

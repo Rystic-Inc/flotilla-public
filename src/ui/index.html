@@ -4,288 +4,291 @@
 <meta charset="utf-8">
 <title>Flotilla</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- style.css -->
 <style>
-  :root { color-scheme:dark; --bg:#0f1318; --panel:#171c23; --line:#2a323d; --text:#e6e9ee; --dim:#8b96a5; --accent:#5aa9ff; --ok:#4cc38a; --warn:#e5b454; --bad:#ef6b6b;
-    --meter:#338ced; --m-warn:#fbb315; --m-crit:#dc3c3d; --live:#0aac23;
-    /* Text on an accent or ok fill, and the shadow under anything that floats over the page. */
-    --on-accent:#08131f; --shadow:0 14px 36px rgba(0,0,0,.55); }
-  @media (prefers-color-scheme: light) { :root { color-scheme:light; --bg:#f5f6f8; --panel:#fff; --line:#d9dee5; --text:#1b2027; --dim:#5d6876; --accent:#1f6fd1; --ok:#1d8a55; --warn:#a56a00; --bad:#c0392b; --meter:#257de0;
-    --on-accent:#fff; --shadow:0 14px 36px rgba(24,36,56,.18); } }
-  * { box-sizing: border-box; }
-  [hidden] { display: none !important; }
-  body { margin:0; font:14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); height:100vh; display:grid; grid-template-rows:auto 1fr; grid-template-columns:minmax(0,1fr); }
-  header { display:flex; flex-wrap:wrap; gap:8px 10px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); }
-  header h1 { font-size:16px; margin:0 6px 0 0; }
-  main { display:grid; grid-template-columns:clamp(200px,18vw,260px) minmax(0,1fr) clamp(320px,28vw,420px); min-height:0; }
-  section { display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--line); }
+  /* The board, its popovers, dialogs, usage and setup: this page's layout, in the style sheet's tokens. Colours,
+     fonts, buttons, the status boxes, tabs, options, meters and motion are the style sheet's (src/ui/style.css). */
+  body { height:100vh; display:grid; grid-template-rows:auto 1fr; grid-template-columns:minmax(0,1fr); font-size:var(--t-ui); }
+  header { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--ink); }
+  header h1 { font-size:16px; font-weight:800; margin:0 4px 0 0; }
+  main { display:grid; grid-template-columns:clamp(220px,18vw,280px) minmax(0,1fr) clamp(320px,26vw,400px); min-height:0; }
+  section { display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--ink); }
   section:last-child { border-right:0; }
-  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin:0; padding:10px 14px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; gap:8px; }
-  h2 select, h2 button { text-transform:none; letter-spacing:0; font-size:12px; padding:2px 6px; color:var(--text); }
-  h2 .right { display:flex; gap:6px; align-items:center; min-width:0; } h2 select { max-width:190px; }
-  h2 .busy { font-weight:400; text-transform:none; letter-spacing:0; margin-left:6px; } h2 .busy::after { content:"…"; }
-  .scroll { overflow:auto; flex:1; padding:10px 14px; }
-  input, select, textarea, button { font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
-  button { cursor:pointer; } button.primary { background:var(--accent); border-color:var(--accent); color:var(--on-accent); font-weight:600; } button:disabled { opacity:.5; cursor:default; }
-  button:not(:disabled):not(.primary):hover { border-color:color-mix(in srgb, var(--text) 40%, var(--line)); } button.primary:not(:disabled):hover { filter:brightness(1.08); }
-  :focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
-  .boat { padding:8px 10px; border:1px solid var(--line); border-radius:8px; margin-bottom:8px; background:var(--panel); cursor:pointer; }
-  .boat:hover { border-color:color-mix(in srgb, var(--accent) 45%, var(--line)); }
-  .boat.sel { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 8%, var(--panel)); } .boat .name { font-weight:600; min-width:0; overflow-wrap:anywhere; } .boat .meta { color:var(--dim); font-size:12px; overflow-wrap:anywhere; }
-  .bhead { display:flex; align-items:flex-start; justify-content:space-between; gap:8px; }
-  .badge { font-size:11px; padding:1px 6px; border-radius:10px; border:1px solid var(--line); flex:none; white-space:nowrap; margin-top:1px; }
-  .badge.running, .badge.launching { color:var(--warn); border-color:var(--warn); } .badge.failed { color:var(--bad); border-color:var(--bad); } .boat .meta.err { color:var(--text); margin-top:4px; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; } .badge.idle, .badge.ready { color:var(--ok); border-color:var(--ok); }
-  .ev { margin-bottom:10px; padding:8px 10px; border-radius:8px; background:var(--panel); border:1px solid var(--line); white-space:pre-wrap; overflow-wrap:anywhere; }
-  .ev .who { font-size:11px; color:var(--dim); text-transform:uppercase; letter-spacing:.05em; margin-bottom:2px; }
-  .ev.prompt { border-left:3px solid var(--accent); } .ev.steer { border-left:3px solid var(--warn); } .ev.said { border-left:3px solid var(--ok); } .ev.failed { border-left:3px solid var(--bad); }
-  .tool { font:12px ui-monospace, Menlo, monospace; color:var(--dim); margin:2px 0; }
-  .row { display:flex; gap:8px; padding:10px 14px; border-top:1px solid var(--line); } .row textarea, .row input { flex:1; resize:none; }
-  .msg { margin-bottom:10px; white-space:pre-wrap; overflow-wrap:anywhere; } .msg.you { color:var(--accent); } .msg .tool { display:block; }
-  .msg.relayin { border-left:3px solid var(--warn); padding-left:8px; }
-  .tabs button { border:0; background:none; color:var(--dim); padding:0 0 0 12px; font-size:12px; } .tabs button.on { color:var(--text); font-weight:600; }
-  .empty { color:var(--dim); } .relay .from { font-weight:600; } .relay .to { color:var(--dim); }
-  .empty.big { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; min-height:60%; text-align:center; padding:24px 16px; }
-  .empty.big b { color:var(--text); font-size:15px; font-weight:600; } .empty.big span { max-width:38ch; }
-
-  /* New boat: one button in the header; the launch form drops down from it as a popover of labelled fields. */
-  .newboat { position:relative; flex:none; }
-  .pop { position:absolute; top:calc(100% + 8px); left:0; z-index:20; width:min(460px, calc(100vw - 28px)); max-height:calc(100vh - 76px); overflow:auto; background:var(--panel); border:1px solid var(--line); border-radius:12px; box-shadow:var(--shadow); padding:14px 16px 16px; }
-  .pop-head { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; } .pop-head b { font-size:15px; }
-  form.launch { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px 12px; }
-  .wide { grid-column:1 / -1; }
-  .fld { display:flex; flex-direction:column; gap:4px; min-width:0; font-size:12px; color:var(--dim); }
-  .fld .fl { display:flex; justify-content:space-between; gap:8px; } .fld .opt { font-weight:400; }
-  .fld > select, .fld > input, .fld > textarea { width:100%; min-width:0; font-size:14px; color:var(--text); }
-  .pop input, .pop select, .pop textarea { background:var(--bg); } .pop textarea { resize:vertical; min-height:62px; }
-  #effortFld[hidden] + .fld { grid-column:1 / -1; }
-  details.more-opts > summary { cursor:pointer; user-select:none; font-size:13px; color:var(--dim); padding:2px 0; } details.more-opts > summary:hover { color:var(--text); }
-  details.more-opts[open] > summary { margin-bottom:10px; color:var(--text); }
-  /* The Launch button stays in reach however long the form above it grows. */
-  .pop-foot { display:flex; align-items:center; gap:8px; position:sticky; bottom:-16px; margin:0 -16px -16px; padding:10px 16px 14px; background:var(--panel); border-top:1px solid var(--line); border-radius:0 0 12px 12px; }
-  /* Something went wrong and the person should read it: never dim, never only a colour. */
-  .alert { display:flex; gap:8px; align-items:flex-start; padding:8px 10px; border-radius:8px; font-size:13px; color:var(--text); border:1px solid color-mix(in srgb, var(--bad) 55%, var(--line)); background:color-mix(in srgb, var(--bad) 10%, var(--panel)); overflow-wrap:anywhere; }
-  .alert .grow { min-width:0; white-space:pre-wrap; } .alert button { font-size:12px; padding:2px 8px; flex:none; } .alert .mark { margin-top:4px; flex:none; }
-  #boatsErr { margin:10px 14px 0; }
-  /* The header's one line of news: what just happened, in its tone. Click it to read a long one in full. */
-  #status { flex:1 1 0; min-width:0; display:flex; align-items:center; gap:6px; font-size:13px; color:var(--dim); }
-  #status .st-text { border:0; background:none; padding:0; font:inherit; color:inherit; text-align:left; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer; }
-  #status.err .st-text, #status.warn .st-text { color:var(--text); }
-  #status .x { border:0; background:none; color:var(--dim); padding:0 4px; font-size:15px; line-height:1; flex:none; } #status .x:hover { color:var(--text); }
-  #status.open { flex-basis:100%; order:10; align-items:flex-start; } #status.open .st-text { white-space:pre-wrap; overflow-wrap:anywhere; }
-
-  /* Usage: figures wear the text colours; only a meter's fill and a status mark carry colour. */
-  #more { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px 12px; }
-  .chip { flex:none; white-space:nowrap; font-size:12px; padding:4px 10px; border-radius:14px; display:flex; gap:6px; align-items:center; }
-  .chip b { font-weight:600; } .chip .sep { color:var(--dim); }
-  .mark { font-size:10px; } .mark.warn { color:var(--m-warn); } .mark.crit { color:var(--m-crit); } .mark.live { color:var(--live); } .mark.off { color:var(--dim); }
-  .ubar { display:flex; gap:10px; align-items:center; }
-  .seg { display:inline-flex; border:1px solid var(--line); border-radius:6px; overflow:hidden; }
-  .seg button { border:0; border-radius:0; background:none; color:var(--dim); padding:4px 10px; font-size:13px; } .seg button + button { border-left:1px solid var(--line); }
-  .seg button.on { background:var(--panel); color:var(--text); font-weight:600; }
+  /* A pane's head: its name in caps, its controls to the right. */
+  h2 { font-size:var(--t-caps); font-weight:600; text-transform:uppercase; letter-spacing:var(--caps-track); color:var(--soft); margin:0; padding:9px 14px; min-height:42px; border-bottom:1px solid var(--ink); display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px 14px; }
+  h2 > span:first-child { display:inline-flex; align-items:center; gap:8px; white-space:nowrap; }
+  h2 select, h2 button { text-transform:none; letter-spacing:0; }
+  h2 select { font-size:var(--t-data); padding:3px 6px; max-width:190px; }
+  h2 .right { display:flex; gap:12px; align-items:center; min-width:0; margin-left:auto; }
+  h2 .busy { display:inline-flex; }
+  h2 .n { font-family:var(--mono); font-weight:500; letter-spacing:0; color:var(--ink); }
+  .tabs { display:flex; gap:14px; }
+  .scroll { overflow:auto; flex:1; padding:12px 14px; }
+  .sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+  .sub { color:var(--soft); font-size:var(--t-data); }
   .grow { flex:1; }
-  .tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; margin:12px 0; }
-  .tile, .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
-  .tile .tl { font-size:12px; color:var(--dim); } .tile .tv { font-size:22px; font-weight:600; line-height:1.3; } .tile .ts { font-size:12px; color:var(--dim); }
-  .card { margin-bottom:12px; padding:12px 14px 14px; }
-  .card h3 { margin:0; font-size:14px; font-weight:600; display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; } .card h3 .sub { font-weight:400; }
-  h3.sect { font-size:12px; font-weight:500; color:var(--dim); margin:16px 0 4px; }
-  .sub { color:var(--dim); font-size:12px; }
-  .tag { display:inline-block; max-width:220px; overflow:hidden; text-overflow:ellipsis; vertical-align:middle; font-size:11px; color:var(--dim); border:1px solid var(--line); border-radius:10px; padding:0 6px; white-space:nowrap; font-weight:400; }
-  .meter { margin-top:12px; }
-  .mhead { display:flex; justify-content:space-between; gap:12px; font-size:13px; align-items:baseline; }
-  .mval { color:var(--dim); text-align:right; } .mval b { color:var(--text); font-weight:600; }
-  .track { --fill:var(--meter); height:8px; border-radius:4px; margin-top:5px; overflow:hidden; background:color-mix(in srgb, var(--fill) 22%, transparent); }
-  .fill { height:100%; border-radius:4px; background:var(--fill); } .fill.some { min-width:4px; }
-  .meter.warn .track { --fill:var(--m-warn); } .meter.crit .track { --fill:var(--m-crit); }
-  .tw { overflow-x:auto; }
-  table.u { width:100%; border-collapse:collapse; font-size:13px; }
-  table.u th { text-align:left; font-weight:500; color:var(--dim); font-size:12px; padding:6px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
-  table.u td { padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
-  table.u th.n, table.u td.n { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
-  table.u tr:last-child td { border-bottom:0; } table.u tfoot td { font-weight:600; border-top:1px solid var(--line); }
-  table.u td:first-child, table.u th:first-child { padding-left:0; } table.u td:last-child, table.u th:last-child { padding-right:0; }
-  table.u .nm { font-weight:600; overflow-wrap:anywhere; } table.u td:first-child { min-width:150px; } table.u td.n .sub { white-space:normal; }
-  dialog { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:16px 18px; width:min(680px, 92vw); }
-  dialog::backdrop { background:rgba(0,0,0,.5); }
-  dialog h3 { margin:0 0 4px; font-size:16px; display:flex; justify-content:space-between; align-items:center; } dialog h3 button { font-size:12px; font-weight:400; padding:3px 8px; } dialog h4 { margin:16px 0 8px; font-size:13px; }
-  .acct { display:flex; gap:12px; align-items:center; padding:9px 0; border-bottom:1px solid var(--line); } .acct .nm { font-weight:600; } .acct button { font-size:12px; padding:3px 8px; }
-  .fields { display:grid; grid-template-columns:1fr 1fr; gap:8px; } .fields #newDir, .fields #newSecret { grid-column:1 / -1; } .fields button { justify-self:start; }
-  .fields .full { grid-column:1 / -1; }
-  .fields textarea { resize:vertical; font:inherit; }
-  #packNote { display:inline-flex; flex-wrap:wrap; align-items:center; gap:6px 8px; }
-  #packNote button { font-size:12px; padding:2px 8px; }
-  .pack-actions { display:flex; gap:6px; flex:none; flex-wrap:wrap; }
-  .pack-check { display:inline-flex; align-items:center; gap:6px; font-size:13px; color:var(--text); cursor:pointer; }
-  .pack-check input { margin:0; padding:0; accent-color:var(--accent); cursor:pointer; }
-  .pack-accts { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; font-size:12px; color:var(--dim); }
-  #packFormResult { margin-top:8px; min-height:1.4em; }
-  #newResult { margin-top:8px; min-height:1.4em; } code { font:12px ui-monospace, Menlo, monospace; }
-  .fine { color:var(--dim); font-size:12px; margin:14px 0 4px; max-width:70ch; }
+  .empty { color:var(--soft); }
+  .empty.big { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; min-height:60%; text-align:center; padding:24px 16px; }
+  .empty.big b { color:var(--ink); font-size:var(--t-body); font-weight:600; } .empty.big span { max-width:38ch; }
 
-  /* Coordinators: one tab each, and the boats list grouped under the coordinator each boat works for. */
-  .ctabs { display:flex; gap:6px; padding:8px 14px; border-bottom:1px solid var(--line); overflow-x:auto; flex:none; }
-  .ctab { flex:none; display:flex; align-items:center; border:1px solid var(--line); border-radius:14px; background:var(--panel); max-width:320px; }
-  .ctab button { border:0; background:none; font-size:12px; padding:3px 4px 3px 10px; display:flex; gap:6px; align-items:center; min-width:0; color:var(--dim); }
-  .ctab button.x { padding:3px 9px 3px 4px; } .ctab button.x:hover { color:var(--text); }
-  .ctab.on { border-color:var(--accent); } .ctab.on button.pick { color:var(--text); font-weight:600; }
-  .ctab .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .ctab .n { font-size:11px; font-weight:400; color:var(--dim); }
-  .ctab .goal { font-size:11px; font-weight:400; color:var(--dim); white-space:nowrap; flex:none; } .ctab .goal.met { color:var(--ok, var(--accent)); }
-  .ctab .cloud-mark { font-size:11px; color:var(--accent); flex:none; }
-  .dot { width:7px; height:7px; border-radius:50%; background:var(--warn); flex:none; }
-  #coordCloudTag { font-size:11px; color:var(--accent); border:1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); border-radius:10px; padding:1px 7px; white-space:nowrap; max-width:150px; overflow:hidden; text-overflow:ellipsis; font-weight:400; text-transform:none; letter-spacing:0; }
-  .newcoord { position:relative; flex:none; }
-  .coord-pop { left:auto; right:0; width:min(380px, calc(100vw - 28px)); padding:12px 14px 14px; text-transform:none; letter-spacing:0; font-weight:400; color:var(--text); }
-  .coord-opt { width:100%; text-align:left; display:flex; flex-direction:column; gap:2px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--text); }
-  .coord-opt:hover { border-color:var(--accent); }
-  .coord-opt b { font-size:13px; font-weight:600; }
-  .coord-opt .sub { font-size:12px; white-space:normal; }
-  .coord-sep { height:1px; background:var(--line); margin:12px 0; }
-  .coord-cloud-head { display:flex; flex-direction:column; gap:2px; margin-bottom:8px; }
-  .coord-cloud-head b { font-size:13px; font-weight:600; }
-  .coord-warn { display:flex; gap:7px; align-items:flex-start; padding:8px 10px; border-radius:8px; font-size:12px; line-height:1.4; color:var(--text); border:1px solid color-mix(in srgb, var(--warn) 55%, var(--line)); background:color-mix(in srgb, var(--warn) 10%, var(--bg)); margin-bottom:10px; white-space:normal; }
-  .coord-warn .mark { margin-top:2px; flex:none; }
-  form.cloud-coord { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:8px 10px; }
-  form.cloud-coord .fld > select, form.cloud-coord .fld > input { font-size:13px; padding:5px 7px; }
-  form.cloud-coord .pop-foot { position:static; margin:6px -14px -14px; padding:10px 14px 12px; }
-  .bgroup { margin-top:12px; } .bgroup:first-child { margin-top:0; } .bgroup.collapsed + .bgroup { margin-top:6px; }
-  .group { display:flex; align-items:center; gap:6px; width:100%; margin:0 0 6px; padding:3px 4px; border:0; border-radius:6px; background:none; font-size:12px; color:var(--dim); text-align:left; cursor:pointer; }
+  /* Boats: a box each, its status a tree box; the selected one has the double rule 3 outside. */
+  .bgroup { margin-top:14px; } .bgroup:first-child { margin-top:0; } .bgroup.collapsed + .bgroup { margin-top:8px; }
+  .group { display:flex; align-items:baseline; gap:6px; width:100%; margin:0 0 8px; padding:2px 0; border:0; background:none; font:400 var(--t-ui) var(--sans); color:var(--soft); text-align:left; cursor:pointer; }
   .bgroup.collapsed .group { margin-bottom:0; }
-  .group:hover { background:color-mix(in srgb, var(--text) 6%, transparent); } .group:hover .chev { color:var(--text); }
-  .group .chev { flex:none; font-size:11px; line-height:1; width:10px; text-align:center; transition:transform .12s; }
+  .group:hover { text-decoration:none; } .group:hover .gn { text-decoration:underline; text-underline-offset:2px; } .group:hover .chev { color:var(--ink); }
+  .group .chev { flex:none; font-size:var(--t-box); line-height:1; width:10px; text-align:center; transition:transform .12s; }
   .group[aria-expanded="true"] .chev { transform:rotate(90deg); }
   @media (prefers-reduced-motion: reduce) { .group .chev { transition:none; } }
-  .group .gn { font-weight:600; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1 1 auto; min-width:0; }
+  .group .gn { font-weight:700; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1 1 auto; min-width:0; }
   .group .gs { flex:none; white-space:nowrap; }
-  .bgroup.collapsed .group .gs { padding:0 6px; border:1px solid var(--line); border-radius:10px; background:var(--panel); font-size:11px; }
-  .group.on .gn { color:var(--accent); }
-  #boatCoord { flex:0 1 auto; max-width:160px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  #launchCoord { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .bgroup.collapsed .group .gs { color:var(--ink); }
+  .group.on .gn { text-decoration:underline 2px; text-underline-offset:4px; }
+  .boat { display:flex; flex-direction:column; gap:6px; padding:9px 10px; border:1px solid var(--ink); margin-bottom:10px; background:var(--paper); cursor:pointer; }
+  .boat:hover .name { text-decoration:underline; text-underline-offset:2px; }
+  .boat.sel { outline:1px solid var(--ink); outline-offset:var(--sel-gap); }
+  .bhead { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .boat .name { font:700 var(--t-ui) var(--mono); min-width:0; overflow-wrap:anywhere; }
+  .boat .meta { color:var(--soft); font:var(--t-data)/1.45 var(--mono); overflow-wrap:anywhere; }
+  .boat .meta.err, .boat .reason { color:var(--ink); font:var(--t-ui)/1.45 var(--sans); display:-webkit-box; -webkit-box-orient:vertical; overflow:hidden; }
+  .boat .meta.err { -webkit-line-clamp:3; } .boat .reason { -webkit-line-clamp:2; }
+  .badge { flex:none; }
+  .rchips { display:flex; flex-wrap:wrap; gap:5px; }
+  .rchip { display:inline-flex; line-height:0; text-decoration:none; }
+  .rchip:hover .chip text { text-decoration:underline; }
+  /* A boat that has just appeared draws heavy for a moment, so a launch is seen to land. */
+  .boat.fresh { animation:fresh var(--flash) ease-out 1; }
+  @keyframes fresh { from { outline:4px solid var(--ink); outline-offset:0; } }
+  @media (prefers-reduced-motion: reduce) { .boat.fresh { animation:none; } }
 
-  /* Plain-language activity, folded steps, boat status words and result chips. */
-  h2 button { white-space:nowrap; flex:none; }
-  #coordAccount { min-width:0; max-width:130px; }
-  .steps-toggle { display:inline-flex; align-items:center; gap:5px; font-size:12px; text-transform:none; letter-spacing:0; font-weight:400; color:var(--dim); cursor:pointer; user-select:none; white-space:nowrap; flex:none; }
-  .steps-toggle input { margin:0; padding:0; accent-color:var(--accent); cursor:pointer; }
-  .steps-toggle:hover { color:var(--text); }
-  details.steps { margin-top:6px; font-size:12px; color:var(--dim); }
-  details.steps:first-child { margin-top:2px; }
-  details.steps > summary { cursor:pointer; list-style:none; display:inline-flex; align-items:center; gap:5px; padding:1px 0; user-select:none; }
+  /* Activity, relay and chat: a box per message, its head on a hairline. What you said has a black head. */
+  #activity, #relay, #chat { display:flex; flex-direction:column; gap:10px; }
+  .ev, .msg.you, .msg.relayin { border:1px solid var(--ink); white-space:normal; overflow-wrap:anywhere; flex:none; }
+  .ev > .who, .msg > .who { display:flex; align-items:center; gap:6px; padding:4px 10px; border-bottom:1px solid var(--rule); font-size:var(--t-caps); font-weight:600; letter-spacing:var(--caps-track); text-transform:uppercase; color:var(--soft); }
+  .ev.prompt > .who, .ev.steer > .who, .msg.you > .who { background:var(--ink); color:var(--paper); border-bottom:0; }
+  .ev.failed { border-width:2px; }
+  .ev.failed > .who { background:var(--paper); color:var(--ink); border-bottom:1px solid var(--rule); }
+  .ev > .who .cap, .msg > .who .cap { width:14px; height:14px; }
+  .ev > .txt, .msg > .txt { padding:8px 10px; white-space:pre-wrap; }
+  .ev > details.steps, .ev > .ev-actions { padding:0 10px 8px; }
+  .ev > .who + details.steps { padding-top:8px; }
+  .relay .ev > .who { text-transform:none; letter-spacing:0; font:400 var(--t-data) var(--mono); color:var(--soft); }
+  .relay .from { font-weight:700; color:var(--ink); } .relay .to { color:var(--soft); }
+  .tool { font:var(--t-data)/1.45 var(--mono); color:var(--soft); margin:2px 0; }
+  .msg { white-space:pre-wrap; overflow-wrap:anywhere; flex:none; } .msg .tool { display:block; }
+  .msg.note-err { display:flex; gap:8px; align-items:flex-start; border:2px solid var(--ink); padding:0 8px 0 0; white-space:normal; }
+  .msg.note-err > .cap { align-self:stretch; height:auto; }
+  .msg.note-err > .grow { padding:6px 0; white-space:pre-wrap; }
+  .msg-imgs { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px; }
+  .msg-imgs:last-child { margin-bottom:0; }
+  .msg-imgs a { display:inline-block; line-height:0; overflow:hidden; border:1px solid var(--ink); }
+  .msg-imgs img { max-width:220px; max-height:160px; object-fit:contain; display:block; }
+  .steps-toggle { display:inline-flex; align-items:center; gap:6px; font:400 var(--t-ui) var(--sans); text-transform:none; letter-spacing:0; color:var(--soft); cursor:pointer; user-select:none; white-space:nowrap; flex:none; }
+  .steps-toggle:hover { color:var(--ink); }
+  details.steps { font:var(--t-data)/1.45 var(--mono); color:var(--soft); }
+  details.steps > summary { cursor:pointer; list-style:none; display:block; user-select:none; }
   details.steps > summary::-webkit-details-marker { display:none; }
-  details.steps > summary::before { content:"▸"; font-size:11px; transition:transform .12s; }
-  details.steps[open] > summary::before { content:"▾"; }
-  details.steps > summary:hover { color:var(--text); }
-  .steps-list { margin-top:4px; padding-left:10px; border-left:2px solid var(--line); }
+  details.steps > summary::before { content:"▸ "; }
+  details.steps[open] > summary::before { content:"▾ "; }
+  details.steps > summary:hover { color:var(--ink); }
+  .steps-list { margin-top:4px; padding-left:10px; border-left:1px solid var(--ink); }
   .msg .words { white-space:pre-wrap; overflow-wrap:anywhere; }
-  .badge.working { color:var(--warn); border-color:var(--warn); }
-  .badge.launching::before { content:""; display:inline-block; width:6px; height:6px; border-radius:50%; background:currentColor; margin-right:5px; vertical-align:1px; animation:pulse 1.2s ease-in-out infinite; }
-  @keyframes pulse { 50% { opacity:.25; } } @media (prefers-reduced-motion: reduce) { .badge.launching::before { animation:none; } }
-  /* A boat that has just appeared is ringed for a few seconds, so a launch is seen to land. */
-  .boat.fresh { border-color:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent); }
-  h2 .n { font-weight:400; letter-spacing:0; margin-left:4px; }
-  .ev .ev-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; white-space:normal; }
-  #stopBtn.danger:not(:disabled) { color:var(--bad); border-color:color-mix(in srgb, var(--bad) 45%, var(--line)); }
+  .ev .ev-actions { display:flex; gap:8px; flex-wrap:wrap; }
+
+  /* The bar under the activity, and the coordinator's composer: a field, then its buttons. */
+  .row { display:flex; gap:8px; padding:10px 14px; border-top:1px solid var(--ink); } .row textarea, .row input { flex:1; resize:none; }
   #tellRow { flex-wrap:wrap; align-items:center; }
-  .tell-form { display:flex; gap:6px; flex:1 1 220px; min-width:0; }
+  .tell-form { display:flex; gap:8px; flex:1 1 220px; min-width:0; }
   .tell-form #tell { flex:1 1 120px; min-width:0; }
   #tell.nudge { animation:tell-nudge .35s ease; }
-  @keyframes tell-nudge { 0%,100% { border-color:var(--line); } 40% { border-color:var(--accent); box-shadow:0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent); } }
-  .boat-actions { display:flex; gap:6px; align-items:center; flex:0 1 auto; min-width:0; }
+  @keyframes tell-nudge { 40% { outline:2px solid var(--ink); outline-offset:1px; } }
+  .boat-actions { display:flex; gap:8px; align-items:center; flex:0 1 auto; min-width:0; }
+  #boatCoord { flex:0 1 auto; max-width:160px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; }
   .net-wrap { position:relative; display:inline-flex; flex:none; }
-  .net-btn { display:inline-flex; align-items:center; justify-content:center; width:34px; height:34px; padding:0; color:var(--dim); }
-  .net-btn:not(:disabled):hover { color:var(--text); }
-  .net-btn.is-open:not(:disabled) { color:var(--warn); border-color:color-mix(in srgb, var(--warn) 45%, var(--line)); }
-  .net-btn.is-deny:not(:disabled) { color:var(--bad); border-color:color-mix(in srgb, var(--bad) 45%, var(--line)); }
+  .net-btn { display:inline-flex; align-items:center; justify-content:center; width:33px; height:33px; padding:0; }
+  /* Open to the whole internet reads as the tree's open box: dashed. */
+  .net-btn.is-open:not(:disabled) { border-style:dashed; }
   .net-btn .shackle-open, .net-btn .deny-mark { display:none; }
   .net-btn.is-open .shackle-closed { display:none; }
   .net-btn.is-open .shackle-open { display:block; }
   .net-btn.is-deny .keyhole { display:none; }
   .net-btn.is-deny .deny-mark { display:block; }
-  .net-tip { position:absolute; bottom:calc(100% + 8px); left:50%; z-index:30; width:260px; max-width:calc(100vw - 32px); padding:8px 10px; border-radius:8px; background:var(--panel); border:1px solid var(--line); box-shadow:var(--shadow); color:var(--text); font-size:12px; line-height:1.4; text-align:left; pointer-events:none; opacity:0; visibility:hidden; transform:translate(-50%, 3px); transition:opacity .12s ease, transform .12s ease, visibility .12s; }
-  .net-tip b { display:block; margin-bottom:2px; font-weight:600; }
-  .net-tip span { color:var(--dim); }
+  .net-tip { position:absolute; bottom:calc(100% + 8px); left:50%; z-index:30; width:260px; max-width:calc(100vw - 32px); padding:8px 10px; background:var(--paper); border:1px solid var(--ink); color:var(--ink); font:var(--t-data)/1.45 var(--sans); text-align:left; white-space:normal; pointer-events:none; opacity:0; visibility:hidden; transform:translate(-50%, 3px); transition:opacity .12s ease, transform .12s ease, visibility .12s; }
+  .net-tip b { display:block; margin-bottom:2px; font-weight:700; }
+  .net-tip span { color:var(--soft); }
   .net-wrap:not(.tip-off):hover .net-tip, .net-wrap:not(.tip-off):focus-within .net-tip { opacity:1; visibility:visible; transform:translate(-50%, 0); }
   @media (prefers-reduced-motion: reduce) { .net-tip { transition:none; } #tell.nudge { animation:none; } }
-  .msg.you { color:var(--text); background:color-mix(in srgb, var(--accent) 12%, var(--panel)); border:1px solid color-mix(in srgb, var(--accent) 30%, var(--line)); border-radius:10px; padding:6px 10px; width:fit-content; max-width:calc(100% - 24px); margin-left:auto; }
-  .msg.note-err { color:var(--text); border-left:3px solid var(--bad); padding-left:8px; }
+  .composer { display:flex; flex-direction:column; border-top:1px solid var(--ink); }
+  .composer .row { border-top:0; }
+  .composer.dragover { outline:2px dashed var(--ink); outline-offset:-4px; }
   #askBtn { align-self:flex-end; }
-  .badge.needs-you { color:var(--accent); border-color:var(--accent); font-weight:600; }
-  .badge.done { color:var(--ok); border-color:var(--ok); }
-  .boat .reason { margin-top:4px; color:var(--text); display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
-  .rchips { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }
-  .rchip { font-size:11px; line-height:1.3; padding:1px 7px; border-radius:10px; border:1px solid var(--line); color:var(--dim); text-decoration:none; background:var(--bg); }
-  .rchip.pr { color:var(--accent); border-color:color-mix(in srgb, var(--accent) 45%, var(--line)); }
-  .rchip.pr:hover { text-decoration:underline; }
-  .rchip.ok { color:var(--ok); border-color:color-mix(in srgb, var(--ok) 45%, var(--line)); }
+  .thumbs { display:flex; flex-wrap:wrap; gap:8px; padding:10px 14px 0; }
+  .thumb { position:relative; width:56px; height:56px; border:1px solid var(--ink); overflow:hidden; flex:none; }
+  .thumb img { width:100%; height:100%; object-fit:cover; display:block; }
+  .thumb button.rm { position:absolute; top:0; right:0; width:18px; height:18px; padding:0; border:0; background:var(--ink); color:var(--paper); font-size:var(--t-data); line-height:18px; text-align:center; }
+  .composer-err { padding:6px 14px 0; font-size:var(--t-data); font-weight:700; }
 
-  /* Simulators: optional checkboxes with logos and per-boat dashboard links (hidden unless Rystic is enabled). */
-  .sims-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; font-size:12px; color:var(--dim); }
-  .sims-bar .sims-lbl { font-weight:500; }
-  .sims-list { display:inline-flex; flex-wrap:wrap; gap:6px; align-items:center; }
-  .sim-opt { display:inline-flex; align-items:center; gap:5px; padding:3px 8px; border:1px solid var(--line); border-radius:14px; background:var(--panel); color:var(--text); cursor:pointer; user-select:none; line-height:1.2; }
-  .sim-opt:has(input:checked) { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 14%, var(--panel)); }
-  .sim-opt input { margin:0; padding:0; accent-color:var(--accent); cursor:pointer; }
-  .sim-logo { width:15px; height:15px; border-radius:3px; flex:none; display:block; }
-  .sim-more { font-size:12px; padding:2px 8px; border-radius:14px; color:var(--dim); }
-  .rystic-box { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
+  /* The header: New boat, the one line of news, today's spend, Accounts and Setup (its square on once set up). */
+  .newboat { position:relative; flex:none; }
+  #status { flex:1 1 0; min-width:0; display:flex; align-items:center; gap:6px; color:var(--soft); }
+  #status .st-text { border:0; background:none; padding:0; font:inherit; color:inherit; text-align:left; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #status.err .st-text, #status.warn .st-text { color:var(--ink); }
+  #status.err .st-text { font-weight:700; }
+  #status .x { border:0; background:none; color:var(--soft); padding:0 4px; font-size:15px; line-height:1; flex:none; } #status .x:hover { color:var(--ink); }
+  #status.open { flex-basis:100%; order:10; align-items:flex-start; } #status.open .st-text { white-space:pre-wrap; overflow-wrap:anywhere; }
+  #usageChip { flex:none; display:flex; gap:6px; align-items:baseline; border:0; background:none; padding:4px 2px; font:400 var(--t-ui) var(--sans); color:var(--soft); }
+  #usageChip b { font:600 var(--t-ui) var(--mono); color:var(--ink); } #usageChip .sep { color:var(--soft); }
+  #usageChip .sub { font-size:var(--t-ui); }
+  #usageChip .mark { color:var(--warn); }
+  .setup-btn { display:inline-flex; gap:7px; align-items:center; }
+  #setupBtn.on { outline:1px solid var(--ink); outline-offset:var(--rule-gap); }
+  .mark { font-size:10px; } .mark.warn, .mark.crit { color:var(--ink); }
+
+  /* New boat and new coordinator: a panel of labelled fields; labels in caps, data in mono. */
+  .pop { position:absolute; top:calc(100% + 8px); left:0; z-index:20; width:min(480px, calc(100vw - 28px)); max-height:calc(100vh - 76px); overflow:auto; background:var(--paper); border:1px solid var(--ink); padding:16px; }
+  .pop-head { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; } .pop-head b { font-size:var(--t-body); }
+  form.launch { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; }
+  .wide { grid-column:1 / -1; }
+  .fld { display:flex; flex-direction:column; gap:4px; min-width:0; color:var(--soft); }
+  .fld .fl { display:flex; justify-content:space-between; gap:8px; font-size:var(--t-caps); font-weight:600; letter-spacing:var(--caps-track); text-transform:uppercase; }
+  .fld .fo { font:400 var(--t-ui) var(--sans); letter-spacing:0; text-transform:none; }
+  .fld > select, .fld > input, .fld > textarea { width:100%; min-width:0; font-size:var(--t-ui); color:var(--ink); }
+  #model, #effort, #account, #size, #ttl, #network, #launchName, #ccModel, #ccAccount, #ccTtl, #ccSize, #coordAccount, #newName, #newVar, #packName { font-family:var(--mono); font-size:var(--t-data); }
+  .pop textarea { resize:vertical; min-height:64px; }
+  #effortFld[hidden] + .fld { grid-column:1 / -1; }
+  details.more-opts > summary { cursor:pointer; user-select:none; list-style:none; font-weight:700; color:var(--ink); padding:2px 0; }
+  details.more-opts > summary::-webkit-details-marker { display:none; }
+  details.more-opts > summary::before { content:"▸ "; } details.more-opts[open] > summary::before { content:"▾ "; }
+  details.more-opts > summary .sub { font:400 var(--t-data) var(--mono); }
+  details.more-opts[open] > summary { margin-bottom:12px; }
+  #more { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; }
+  #launchCoord { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #packNote { display:inline-flex; flex-wrap:wrap; align-items:center; gap:6px 8px; }
+  /* The Launch button stays in reach however long the form above it grows. */
+  .pop-foot { display:flex; align-items:center; gap:8px; position:sticky; bottom:-16px; margin:0 -16px -16px; padding:12px 16px; background:var(--paper); border-top:1px solid var(--ink); }
+  .pop-foot .sub { font-size:var(--t-ui); }
+  /* Something went wrong and the person should read it: the failed box (style sheet), never only a colour. */
+  .alert { font-size:var(--t-ui); }
+  .alert .grow { min-width:0; white-space:pre-wrap; }
+  #boatsErr { margin:12px 14px 0; }
+  .sims-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; font-size:var(--t-data); color:var(--soft); }
+  .sims-bar .sims-lbl { font-size:var(--t-caps); font-weight:600; letter-spacing:var(--caps-track); text-transform:uppercase; }
+  .sims-list { display:inline-flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .sim-opt { display:inline-flex; align-items:center; gap:6px; padding:4px 8px; border:1px solid var(--ink); color:var(--ink); cursor:pointer; user-select:none; line-height:1.2; font-family:var(--mono); }
+  .sim-opt:has(input:checked) { font-weight:700; outline:1px solid var(--ink); outline-offset:var(--rule-gap); }
+  .sim-logo { width:15px; height:15px; flex:none; display:block; }
+  .boat-sims { display:flex; flex-wrap:wrap; gap:5px; }
+  .sim-chip { display:inline-flex; align-items:center; gap:4px; height:16px; font:var(--t-box)/1 var(--mono); color:var(--ink); border:1px solid var(--ink); padding:0 6px; }
+  .sim-chip .sim-logo { width:11px; height:11px; }
+  .sim-links { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; padding:8px 14px; border-bottom:1px solid var(--ink); font-size:var(--t-data); }
+  .sim-link { display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border:1px solid var(--ink); color:var(--ink); text-decoration:none; font-family:var(--mono); }
+  .sim-link:hover { text-decoration:underline; }
+  .sim-links button { margin-left:auto; }
+  .newcoord { position:relative; flex:none; }
+  .coord-pop { left:auto; right:0; width:min(400px, calc(100vw - 28px)); text-transform:none; letter-spacing:0; font-weight:400; color:var(--ink); }
+  .coord-opt { width:100%; text-align:left; display:flex; flex-direction:column; gap:2px; padding:9px 10px; font-weight:400; white-space:normal; }
+  .coord-opt b { font-size:var(--t-ui); font-weight:700; }
+  .coord-sep { border-top:1px solid var(--ink); margin:14px 0; }
+  .coord-cloud-head { display:flex; flex-direction:column; gap:2px; margin-bottom:10px; }
+  .coord-cloud-head b { font-size:var(--t-ui); font-weight:700; }
+  .coord-warn { display:flex; gap:8px; align-items:flex-start; padding:8px 10px; font-size:var(--t-data); line-height:1.45; border:1px solid var(--ink); margin-bottom:12px; white-space:normal; }
+  .coord-warn .mark { margin-top:2px; flex:none; }
+  form.cloud-coord { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px 12px; }
+  form.cloud-coord .pop-foot { position:static; margin:6px -16px -16px; }
+  #coordCloudTag { font:400 var(--t-data)/1.4 var(--mono); color:var(--ink); border:1px solid var(--ink); padding:1px 6px; white-space:nowrap; max-width:150px; overflow:hidden; text-overflow:ellipsis; text-transform:none; letter-spacing:0; }
+  #coordAccount { min-width:0; max-width:120px; }
+
+  /* Coordinators: one tab each, its name and its goal as the tree draws one; the open one on a 2px rule. */
+  .ctabs { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; padding:9px 14px; border-bottom:1px solid var(--rule); flex:none; }
+  .ctab { display:inline-flex; align-items:center; gap:2px; max-width:100%; }
+  .ctab button { border:0; background:none; padding:2px 0; display:inline-flex; gap:6px; align-items:center; min-width:0; font:400 var(--t-ui) var(--sans); color:var(--ink); }
+  .ctab button.pick:hover .nm { text-decoration:underline; text-underline-offset:2px; }
+  .ctab button.x { padding:2px 2px 2px 4px; color:var(--soft); } .ctab button.x:hover { color:var(--ink); text-decoration:none; }
+  .ctab .nm { font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; border-bottom:2px solid transparent; }
+  .ctab.on .nm { border-bottom-color:var(--ink); }
+  .ctab .n { font:400 var(--t-data) var(--mono); color:var(--soft); }
+  .ctab .cloud-mark { flex:none; }
+
+  /* Usage: counts as in the tree's header; spend meters three across; tables on hairlines, data in mono. */
+  .ubar { display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+  .seg { display:inline-flex; gap:14px; }
+  #usageBody > .nums { margin:16px 0 22px; }
+  .card { margin:0 0 20px; display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 200px), 1fr)); gap:12px 18px; }
+  .card > h3, .card > .tw, .card > .sub { grid-column:1 / -1; }
+  .card h3 { margin:0; font-size:var(--t-ui); font-weight:700; display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; } .card h3 .sub { font-weight:400; }
+  h3.sect { font-size:var(--t-caps); font-weight:600; text-transform:uppercase; letter-spacing:var(--caps-track); color:var(--soft); margin:22px 0 4px; }
+  .tag { display:inline-block; max-width:220px; overflow:hidden; text-overflow:ellipsis; vertical-align:middle; font:400 var(--t-box)/1.4 var(--mono); color:var(--ink); border:1px solid var(--ink); padding:0 5px; white-space:nowrap; }
+  .meter .mhead > span:first-child { display:inline-flex; gap:4px; align-items:baseline; flex-wrap:wrap; }
+  .tw { overflow-x:auto; }
+  table.u { width:100%; border-collapse:collapse; font-size:var(--t-ui); }
+  table.u th { text-align:left; font-weight:600; color:var(--soft); font-size:var(--t-caps); text-transform:uppercase; letter-spacing:var(--caps-track); padding:6px 14px 6px 0; border-bottom:1px solid var(--ink); white-space:nowrap; }
+  table.u td { padding:6px 14px 6px 0; border-bottom:1px solid var(--rule); vertical-align:top; }
+  table.u th.n, table.u td.n { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; padding-right:0; padding-left:14px; }
+  table.u td.n { font:var(--t-data)/1.45 var(--mono); } table.u td.n .sub { white-space:normal; }
+  table.u tr:last-child td { border-bottom:0; } table.u tfoot td { font-weight:700; border-top:1px solid var(--ink); }
+  table.u .nm { font-family:var(--mono); font-weight:700; overflow-wrap:anywhere; } table.u .nm.coord { font-family:var(--sans); }
+  table.u td:first-child { min-width:150px; } table.u td > .sub { font-family:var(--mono); }
+  .fine { color:var(--soft); font-size:var(--t-data); margin:18px 0 4px; max-width:70ch; }
+
+  /* Dialogs: a panel; rows on hairlines, names in mono, section heads in caps on an ink rule. */
+  dialog { padding:20px 22px; width:min(680px, 92vw); font-size:var(--t-ui); }
+  dialog h3 { margin:0 0 6px; font-size:18px; font-weight:800; display:flex; justify-content:space-between; align-items:center; }
+  dialog h4 { margin:20px 0 10px; padding-bottom:6px; border-bottom:1px solid var(--ink); font-size:var(--t-caps); font-weight:600; letter-spacing:var(--caps-track); text-transform:uppercase; color:var(--soft); }
+  dialog > p.sub { margin:0 0 10px; }
+  .acct { display:flex; gap:12px; align-items:center; padding:9px 0; border-bottom:1px solid var(--rule); } .acct .nm { font-family:var(--mono); font-weight:700; }
+  .fields { display:grid; grid-template-columns:1fr 1fr; gap:8px; } .fields #newDir, .fields #newSecret { grid-column:1 / -1; } .fields button { justify-self:start; }
+  .fields .full { grid-column:1 / -1; }
+  .fields textarea { resize:vertical; }
+  .pack-actions { display:flex; gap:6px; flex:none; flex-wrap:wrap; }
+  .pack-check { display:inline-flex; align-items:center; gap:6px; color:var(--ink); cursor:pointer; }
+  .pack-accts { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; font-size:var(--t-data); color:var(--soft); }
+  #packFormResult, #newResult { margin-top:8px; min-height:1.4em; }
+  .rystic-box { margin-top:20px; padding-top:14px; border-top:1px solid var(--ink); }
   .rystic-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
-  .rystic-head h4 { margin:0; font-size:13px; }
+  .rystic-head h4 { margin:0; padding:0; border:0; font-size:var(--t-ui); font-weight:700; letter-spacing:0; text-transform:none; color:var(--ink); }
   .rystic-form { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
   .rystic-form input { flex:1 1 220px; min-width:0; }
-  .boat-sims { display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }
-  .sim-chip { display:inline-flex; align-items:center; gap:4px; font-size:11px; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:1px 6px; background:var(--bg); }
-  .sim-chip .sim-logo { width:12px; height:12px; }
-  .sim-links { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; padding:8px 14px; border-bottom:1px solid var(--line); background:var(--panel); font-size:12px; }
-  .sim-links .sub { margin-right:2px; }
-  .sim-link { display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border:1px solid var(--line); border-radius:14px; background:var(--bg); color:var(--text); text-decoration:none; }
-  .sim-link:hover { border-color:var(--accent); color:var(--accent); }
-  .sim-links button { font-size:12px; padding:2px 6px; margin-left:auto; }
 
-  /* First-run setup view, setup check, and starter task cards */
-  a { color:var(--accent); text-decoration:none; } a:hover { text-decoration:underline; }
-  .setup-btn { display:inline-flex; gap:6px; align-items:center; }
-  #setupView { overflow:auto; padding:24px 18px 40px; }
-  .setup-wrap { max-width:740px; margin:0 auto; display:flex; flex-direction:column; gap:14px; }
-  .setup-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; }
-  .setup-head h2 { border:0; padding:0; font-size:20px; text-transform:none; letter-spacing:0; color:var(--text); }
-  .setup-head p { margin:6px 0 0; color:var(--dim); max-width:62ch; }
-  .step { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; display:flex; flex-direction:column; gap:10px; }
-  .step.done { border-color:color-mix(in srgb, var(--ok) 45%, var(--line)); }
+  /* Setup: a card per step, its number a box that turns black with a tick once done; options in mono. */
+  #setupView { overflow:auto; padding:24px 16px 40px; }
+  .setup-wrap { max-width:860px; margin:0 auto; display:flex; flex-direction:column; gap:14px; }
+  .setup-head { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; }
+  .setup-head h2 { display:block; border:0; padding:0; min-height:0; font-size:var(--t-head); font-weight:700; line-height:1.25; text-transform:none; letter-spacing:0; color:var(--ink); }
+  .setup-head p { margin:4px 0 0; color:var(--soft); max-width:62ch; }
+  .step { border:1px solid var(--ink); padding:14px 16px; display:flex; flex-direction:column; gap:10px; }
   .step-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
-  .step-title { display:flex; align-items:center; gap:8px; font-weight:600; font-size:15px; }
-  .step-num { width:22px; height:22px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; font-size:12px; border:1px solid var(--line); color:var(--dim); flex:none; }
-  .step.done .step-num { background:var(--ok); border-color:var(--ok); color:var(--on-accent); }
-  .step-row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .step-title { display:flex; align-items:center; gap:10px; font-weight:700; font-size:var(--t-body); }
+  .step-num { width:18px; height:18px; display:inline-flex; align-items:center; justify-content:center; font:400 11px var(--mono); border:1px solid var(--ink); flex:none; }
+  .step.done .step-num { background:var(--ink); color:var(--paper); }
+  .step-row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
   .step-row input[type=password], .step-row input[type=text], .step-row select { flex:1 1 220px; min-width:0; }
-  .profile-card { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; padding:10px 12px; border:1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); border-radius:8px; background:color-mix(in srgb, var(--accent) 8%, var(--panel)); }
-  .pills { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-  .pill { padding:5px 12px; border-radius:16px; font-size:13px; }
-  .pill.on { background:var(--accent); border-color:var(--accent); color:var(--on-accent); }
-  .custom-budget { display:inline-flex; gap:6px; align-items:center; }
-  .custom-budget input { width:84px; padding:4px 8px; }
-  .check-list { display:flex; flex-direction:column; gap:8px; }
-  .check-item { display:flex; gap:10px; align-items:flex-start; padding:6px 0; border-bottom:1px solid var(--line); }
-  .check-item:last-child { border-bottom:0; padding-bottom:0; }
-  .check-lbl { font-weight:600; min-width:110px; flex:none; }
+  .profile-card { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; padding:10px 12px; border:1px solid var(--ink); }
+  .profile-card .nm { font-weight:700; }
+  .opts { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .custom-budget { display:inline-flex; gap:8px; align-items:center; }
+  .custom-budget input { width:96px; font-family:var(--mono); font-size:var(--t-data); }
+  .check-list { display:flex; flex-direction:column; }
+  .check-item { display:grid; grid-template-columns:16px 130px minmax(0,1fr); gap:8px; align-items:baseline; padding:6px 0; border-bottom:1px solid var(--rule); }
+  .check-item:last-child { border-bottom:0; }
+  .check-item > .sq { align-self:center; } .check-item > .cap { align-self:center; }
+  .check-lbl { font-weight:700; }
   .setup-foot { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; padding-top:4px; }
   .starters { display:flex; flex-direction:column; gap:12px; max-width:680px; }
-  .starters h3 { margin:0; font-size:16px; }
-  .starter { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; display:flex; flex-direction:column; gap:8px; }
-  .starter .st-title { font-weight:600; font-size:14px; }
+  .starters h3 { margin:0; font-size:var(--t-head); font-weight:700; }
+  .starter { border:1px solid var(--ink); padding:12px 14px; display:flex; flex-direction:column; gap:8px; }
+  .starter .st-title { font-weight:700; font-size:var(--t-body); }
   .starter .st-actions { display:flex; gap:8px; flex-wrap:wrap; }
 
-  /* Coordinator chat image attachments (paste & drag-drop) */
-  .composer { display:flex; flex-direction:column; border-top:1px solid var(--line); }
-  .composer .row { border-top:0; }
-  .composer.dragover { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 14%, var(--panel)); outline:2px dashed var(--accent); outline-offset:-2px; }
-  .thumbs { display:flex; flex-wrap:wrap; gap:8px; padding:10px 14px 0; }
-  .thumb { position:relative; width:56px; height:56px; border-radius:6px; border:1px solid var(--line); overflow:hidden; background:var(--panel); flex:none; }
-  .thumb img { width:100%; height:100%; object-fit:cover; display:block; }
-  .thumb button.rm { position:absolute; top:2px; right:2px; width:18px; height:18px; padding:0; border:0; border-radius:50%; background:rgba(0,0,0,.72); color:#fff; font-size:12px; line-height:18px; text-align:center; cursor:pointer; }
-  .thumb button.rm:hover { background:var(--bad); }
-  .composer-err { padding:6px 14px 0; font-size:12px; color:var(--bad); }
-  .msg-imgs { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:4px; }
-  .msg-imgs:last-child { margin-bottom:0; }
-  .msg-imgs a { display:inline-block; line-height:0; border-radius:6px; overflow:hidden; border:1px solid var(--line); background:var(--panel); }
-  .msg-imgs img { max-width:220px; max-height:160px; object-fit:contain; display:block; }
+  /* A phone: the three panes stack, each scrolling on its own, and the page scrolls. */
+  @media (max-width: 760px) {
+    body { height:auto; min-height:100vh; display:block; }
+    main { display:flex; flex-direction:column; }
+    section { border-right:0; border-bottom:1px solid var(--ink); }
+    section > .scroll { flex:none; max-height:70vh; min-height:96px; }
+    #status { flex-basis:100%; order:10; }
+    h2 { flex-wrap:wrap; }
+    .setup-head { flex-wrap:wrap; }
+    .check-item { grid-template-columns:16px minmax(0,1fr); } .check-item > .grow { grid-column:2; }
+  }
 </style>
 </head>
 <body>
@@ -296,7 +299,7 @@
     <div class="pop" id="launchPop" role="dialog" aria-label="New boat" hidden>
       <form class="launch" id="launch">
         <div class="pop-head wide"><b>New boat</b><span class="sub">A cloud sandbox running one coding agent.</span></div>
-        <label class="fld wide"><span class="fl">First task <span class="opt">optional</span></span>
+        <label class="fld wide"><span class="fl">First task <span class="fo">optional</span></span>
           <textarea name="task" id="launchTask" rows="3" placeholder="What should this boat do? Leave empty to give it a task later." title="The first prompt, sent as soon as the boat is ready. Ctrl+Enter launches."></textarea></label>
         <label class="fld"><span class="fl">Agent</span>
           <select id="harness" title="The coding agent that runs on the boat"></select></label>
@@ -306,7 +309,7 @@
           <select id="effort" title="Reasoning effort" hidden></select></label>
         <label class="fld"><span class="fl">Account</span>
           <select id="account" title="The account the agent signs in with"></select></label>
-        <label class="fld wide"><span class="fl">Name <span class="opt">optional</span></span>
+        <label class="fld wide"><span class="fl">Name <span class="fo">optional</span></span>
           <input name="name" id="launchName" placeholder="Named after its model when left empty" pattern="[a-z0-9][a-z0-9\-]*" maxlength="40" autocomplete="off" title="Lower-case letters, digits and dashes. Left empty, the boat is named after its model."></label>
         <div class="sims-bar wide" id="simsBar" hidden>
           <span class="sims-lbl">Simulators</span>
@@ -337,9 +340,9 @@
     </div>
   </div>
   <span id="status" role="status" aria-live="polite"></span>
-  <button class="chip" id="usageChip" title="Open usage" hidden></button>
+  <button id="usageChip" title="Open usage" hidden></button>
   <button id="accountsBtn" title="Your AI model accounts: add, check, remove">Accounts</button>
-  <button class="setup-btn" id="setupBtn" title="First-run setup, Boat connection, spending limit, and setup check"><span class="mark off" id="setupDot" aria-hidden="true">●</span> Setup</button>
+  <button class="setup-btn" id="setupBtn" title="First-run setup, Boat connection, spending limit, and setup check"><span class="sq off" id="setupDot" aria-hidden="true"></span>Setup</button>
 </header>
 <div id="setupView" hidden>
   <div class="setup-wrap">
@@ -395,12 +398,12 @@
         <span class="sub" id="stepBudgetBadge"></span>
       </div>
       <div class="sub">Flotilla warns you before launching a boat if today's spend reaches this limit. You can change it anytime.</div>
-      <div class="pills" id="budgetPills">
-        <button type="button" class="pill" data-usd="5">$5 / day</button>
-        <button type="button" class="pill" data-usd="10">$10 / day</button>
-        <button type="button" class="pill" data-usd="25">$25 / day</button>
-        <button type="button" class="pill" data-usd="50">$50 / day</button>
-        <button type="button" class="pill" data-usd="none">No limit</button>
+      <div class="opts" id="budgetPills">
+        <button type="button" class="opt" data-usd="5">$5 / day</button>
+        <button type="button" class="opt" data-usd="10">$10 / day</button>
+        <button type="button" class="opt" data-usd="25">$25 / day</button>
+        <button type="button" class="opt" data-usd="50">$50 / day</button>
+        <button type="button" class="opt" data-usd="none">No limit</button>
         <span class="custom-budget">
           <input id="customBudgetInput" type="number" min="1" max="100000" step="1" placeholder="Custom $">
           <button type="button" id="customBudgetBtn">Set</button>
@@ -415,9 +418,9 @@
         <span class="sub" id="stepProxyBadge"></span>
       </div>
       <div class="sub">With Boat's AI proxy, boats get placeholder keys and Boat swaps in your real key on each request, so a boat never holds it. It needs a Boat admin key and costs $1 a day plus $1 per 1,000 requests. Without it, each boat gets the real keys of the accounts it runs on.</div>
-      <div class="pills" id="proxyPills">
-        <button type="button" class="pill" data-proxy="on">Keep keys out of boats (AI proxy)</button>
-        <button type="button" class="pill" data-proxy="off">Give boats my keys</button>
+      <div class="opts" id="proxyPills">
+        <button type="button" class="opt" data-proxy="on">Keep keys out of boats (AI proxy)</button>
+        <button type="button" class="opt" data-proxy="off">Give boats my keys</button>
       </div>
       <div class="sub" id="proxyStatus"></div>
     </div>
@@ -438,25 +441,25 @@
 </div>
 <main id="workspace">
   <section>
-    <h2><span>Boats<span class="n" id="boatCount"></span></span> <button id="refresh" title="Read the boats list again" aria-label="Refresh the boats list">↻</button></h2>
+    <h2><span>Boats<span class="n" id="boatCount"></span></span> <button class="small" id="refresh" title="Read the boats list again" aria-label="Refresh the boats list">↻</button></h2>
     <div class="alert" id="boatsErr" role="alert" hidden></div>
     <div class="scroll" id="boats"></div>
   </section>
   <section>
     <h2><span id="actTitle">Activity</span>
       <span class="right"><label class="steps-toggle" title="Show raw tool calls and JSON (saved across reloads)"><input type="checkbox" id="showStepsAct"> Show steps</label>
-      <span class="tabs"><button id="tabAct" class="on">Activity</button><button id="tabRelay">Relay</button><button id="tabUsage">Usage</button></span></span></h2>
+      <span class="tabs"><button class="tab on" id="tabAct">Activity</button><button class="tab" id="tabRelay">Relay</button><button class="tab" id="tabUsage">Usage</button></span></span></h2>
     <div class="sim-links" id="simLinks" hidden></div>
     <div class="scroll" id="activity"></div>
     <div class="scroll relay" id="relay" hidden><div class="empty">No relay messages yet.</div></div>
     <div class="scroll" id="usage" hidden>
       <div class="ubar">
         <div class="seg" id="period" role="group" aria-label="Period">
-          <button data-days="1" class="on">Today</button><button data-days="7">7 days</button><button data-days="30">30 days</button><button data-days="0">All</button>
+          <button class="tab on" data-days="1">Today</button><button class="tab" data-days="7">7 days</button><button class="tab" data-days="30">30 days</button><button class="tab" data-days="0">All</button>
         </div>
         <span class="grow"></span>
         <span class="sub" id="usageAge"></span>
-        <button id="usageRefresh" title="Read every boat and the plan limits again">Refresh</button>
+        <button class="small" id="usageRefresh" title="Read every boat and the plan limits again">Refresh</button>
       </div>
       <div id="usageBody"><div class="empty" style="margin-top:12px">Reading usage…</div></div>
     </div>
@@ -480,17 +483,17 @@
           <span class="net-tip" id="netTip" role="tooltip"><b>Network policy</b><span>Select a boat to view or toggle its outbound policy (allow-list, open, or deny).</span></span>
         </span>
         <button type="button" id="intBtn" disabled title="Stop the running turn">Interrupt</button>
-        <button type="button" id="stopBtn" disabled title="Remove the boat">Stop</button>
+        <button type="button" class="danger" id="stopBtn" disabled title="Remove the boat">Stop</button>
       </div>
     </div>
   </section>
   <section>
-    <h2><span>Coordinator <span id="coordBusy" class="busy" hidden>working</span></span>
+    <h2><span>Coordinator<span id="coordBusy" class="busy" hidden></span></span>
       <span class="right"><label class="steps-toggle" title="Show raw tool calls and JSON (saved across reloads)"><input type="checkbox" id="showStepsChat"> Show steps</label>
       <select id="coordAccount" title="The account this coordinator runs on. Changing it starts a new conversation." hidden></select>
       <span id="coordCloudTag" hidden></span>
       <span class="newcoord" id="newCoordWrap">
-        <button id="newCoord" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="newCoordPop" title="Start another coordinator: locally on this machine, or in a cloud boat">+ New ▾</button>
+        <button class="small" id="newCoord" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="newCoordPop" title="Start another coordinator: locally on this machine, or in a cloud boat">+ New ▾</button>
         <div class="pop coord-pop" id="newCoordPop" role="dialog" aria-label="New coordinator" hidden>
           <button type="button" class="coord-opt" id="newLocalCoordBtn">
             <b>Local coordinator</b>
@@ -620,6 +623,28 @@ const api = async (path, body) => {
   return data;
 };
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+// The failed box's black cap with its cross, at the left end of an alert or a failed message (src/ui/style.css).
+const cap = (kind) => { const c = el("span", "cap " + kind); c.setAttribute("aria-hidden", "true"); return c; };
+// A tree box drawn inline and sized to its label (src/ui/style.css, section 3): a boat's status, its results, a goal.
+const CHIP_MAX = 40;
+function chip(kind, label, title) {
+  const NS = "http://www.w3.org/2000/svg", H = 16, y = H / 2;
+  const mk = (tag, attrs, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.append(e); return e; };
+  const text = label.length > CHIP_MAX ? label.slice(0, CHIP_MAX - 1).trimEnd() + "…" : label;
+  const capped = kind === "fail" || kind === "goalmet", pad = kind === "wait" ? 4 : 1;
+  const w = Math.ceil(text.length * 6.4) + (capped ? 30 : 13);
+  const svg = mk("svg", { class: "chip", width: w + pad * 2, height: H + pad * 2, viewBox: `${-pad} ${-pad} ${w + pad * 2} ${H + pad * 2}`, role: "img", "aria-label": title || label });
+  if (title || text !== label) mk("title", {}, svg).textContent = title || label;
+  const g = mk("g", { class: kind }, svg);
+  if (kind === "wait") mk("rect", { class: "ring", x: -3, y: -3, width: w + 6, height: H + 6 }, g);
+  const r = mk("rect", { x: 0, y: 0, width: w, height: H }, g);
+  if (kind === "goal" || kind === "goalmet") { r.setAttribute("rx", 8); r.setAttribute("ry", 8); }
+  if (kind === "goalmet") { mk("circle", { class: "cap", cx: 8, cy: y, r: 8 }, g); mk("path", { class: "glyph", d: `M4.6 ${y + 0.2}l2.4 2.6l4.4 -5.4` }, g); }
+  if (kind === "fail") { mk("rect", { class: "cap", x: 0, y: 0, width: 16, height: H }, g); mk("path", { class: "glyph", d: `M5 ${y - 3}l6 6M11 ${y - 3}l-6 6` }, g); }
+  mk("text", { x: capped ? 22 : 6, y: y + 0.5 }, g).textContent = text;
+  return svg;
+}
+$("coordBusy").replaceChildren(chip("run", "working"));
 // The header's one line of news. A failure or a warning stays until it is read or replaced; the rest clears itself.
 let noteTimer = 0, noteShown = "";
 function note(text, tone = "info") {
@@ -628,7 +653,8 @@ function note(text, tone = "info") {
   clearTimeout(noteTimer);
   s.className = text ? tone : ""; s.replaceChildren();
   if (!text) return;
-  if (tone === "err" || tone === "warn") s.append(mark(tone === "err" ? "crit" : "warn"));
+  if (tone === "err") s.append(cap("cross"));
+  else if (tone === "warn") s.append(mark("warn"));
   else if (tone === "ok") s.append(mark("live", "●"));
   const t = el("button", "st-text", text), x = el("button", "x", "×");
   t.type = "button"; t.title = "Show all of it"; t.onclick = () => s.classList.toggle("open");
@@ -718,7 +744,7 @@ function showBoatsError() {
   box.hidden = !boatsError; box.replaceChildren();
   if (!boatsError) return;
   const retry = el("button", null, "Retry"); retry.type = "button"; retry.onclick = loadBoats;
-  box.append(mark("crit"), el("span", "grow", `The boats list could not be read, so it may be out of date and miss boats launched since ${boatsReadAt ? new Date(boatsReadAt).toLocaleTimeString() : "the page opened"}.\n${boatsError}`), retry);
+  box.append(cap("cross"), el("span", "grow", `The boats list could not be read, so it may be out of date and miss boats launched since ${boatsReadAt ? new Date(boatsReadAt).toLocaleTimeString() : "the page opened"}.\n${boatsError}`), retry);
 }
 
 // Each coordinator's boats under it, in the order of the tabs; boats of a coordinator outside the page next, then those with none.
@@ -807,23 +833,26 @@ function drawBoats() {
       d.tabIndex = 0; d.setAttribute("role", "button");
       d.onkeydown = (ev) => { if (ev.target === d && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); select(b.name); } };
       const g = b.glance;
-      const st = b.state === "launching" ? ["launching", "Starting"]
-        : g?.status === "stopped" || b.state === "stopped" || b.state === "archived" ? ["ready", "Stopped"]
-        : g?.status === "failed" || b.state === "failed" || b.state === "error" ? ["failed", "Failed"]
-        : g?.status === "needs_you" ? ["needs-you", "Needs you"]
-        : g?.status === "working" ? ["working", "Working"]
-        : g?.status === "done" ? ["done", "Done"]
-        : ["ready", "Ready"];
-      const bhead = el("div", "bhead"); bhead.append(el("div", "name", b.name), el("span", "badge " + st[0], st[1]));
+      // The status in the tree's boxes: working marches, on you is black with a ring, failed has the cross cap, done
+      // is a plain box; starting, stopped or idle is open (dashed).
+      const st = b.state === "launching" ? ["Starting", "none"]
+        : g?.status === "stopped" || b.state === "stopped" || b.state === "archived" ? ["Stopped", "none"]
+        : g?.status === "failed" || b.state === "failed" || b.state === "error" ? ["Failed", "fail"]
+        : g?.status === "needs_you" ? ["On you", "wait"]
+        : g?.status === "working" ? ["Working", "run"]
+        : g?.status === "done" ? ["Done", "agent"]
+        : ["Ready", "none"];
+      const badge = chip(st[1], st[0]); badge.classList.add("badge");
+      const bhead = el("div", "bhead"); bhead.append(el("div", "name", b.name), badge);
       d.append(bhead, el("div", "meta", `${b.harness}${b.model ? " · " + b.model : ""}${b.accounts.length ? " · " + b.accounts.join(",") : ""}`));
       if (b.sims?.length) {
         const row = el("div", "boat-sims");
         for (const id of b.sims) {
           const info = simMeta(id);
-          const chip = el("span", "sim-chip");
-          if (info?.logo) { const img = el("img", "sim-logo"); img.src = info.logo; img.alt = ""; chip.append(img); }
-          chip.append(info?.label ?? id);
-          row.append(chip);
+          const sc = el("span", "sim-chip");
+          if (info?.logo) { const img = el("img", "sim-logo"); img.src = info.logo; img.alt = ""; sc.append(img); }
+          sc.append(info?.label ?? id);
+          row.append(sc);
         }
         d.append(row);
       }
@@ -834,13 +863,14 @@ function drawBoats() {
         const chips = el("div", "rchips");
         for (const pr of g.prs ?? []) {
           if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+$/.test(pr.url)) continue;
-          const a = el("a", "rchip pr", pr.label);
+          const a = el("a", "rchip pr");
+          a.append(chip("agent", pr.label, `${pr.label}: ${pr.url}`));
           a.href = pr.url; a.target = "_blank"; a.rel = "noopener noreferrer";
           a.onclick = (ev) => ev.stopPropagation();
           chips.append(a);
         }
-        if (g.filesCreated) chips.append(el("span", "rchip", `${plural(g.filesCreated, "file")} created`));
-        if (g.testsPassed) chips.append(el("span", "rchip ok", "Tests passed"));
+        if (g.filesCreated) chips.append(chip("agent", `${plural(g.filesCreated, "file")} created`));
+        if (g.testsPassed) chips.append(chip("agent", "Tests passed"));
         if (chips.childNodes.length) d.append(chips);
       }
       if (b.state === "launching") d.title = "Being set up: its repositories and keys are put in place before it takes a task.";
@@ -940,6 +970,9 @@ function summarizeBoatTools(tools) {
 }
 
 const selectedBoat = () => boats.find((b) => b.name === selected);
+// An event's head strip: who said it, with the cross cap when it failed; then its words.
+function who(text, failed) { const w = el("div", "who"); if (failed) w.append(cap("cross")); w.append(text); return w; }
+const txt = (text) => el("div", "txt", text);
 function renderActivity() {
   const box = $("activity"); const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
   box.replaceChildren();
@@ -975,7 +1008,7 @@ function renderActivity() {
   else if (selectedBoat() && !selectedBoat().id && selectedBoat().state === "failed") {
     // A launch that failed has no boat behind it: the reason is the whole story, so it is said in full, with what to do next.
     const b = selectedBoat(), d = el("div", "ev failed"), actions = el("div", "ev-actions");
-    d.append(el("div", "who", "launch failed"), document.createTextNode(b.error || "The launch failed, and Boat gave no reason."));
+    d.append(who("launch failed", true), txt(b.error || "The launch failed, and Boat gave no reason."));
     if (/proxy|admin key|Boat key|api key/i.test(b.error ?? "")) {
       const fix = el("button", "primary", "Open Setup"); fix.type = "button"; fix.title = "Boat connection, and whether model keys go through Boat's AI proxy";
       fix.onclick = () => { showSetup(true); loadSetup(false); };
@@ -987,19 +1020,19 @@ function renderActivity() {
     actions.append(again, dismiss); d.append(actions); box.append(d);
   }
   else if (!list.length && selectedBoat()?.state === "launching") {
-    const d = el("div", "ev"); d.append(el("div", "who", "starting"), document.createTextNode(`${selected} is being set up: its machine is started, then its repositories and keys are put in place before it takes a task. This takes a minute or so; its activity shows here as soon as it starts work.`)); box.append(d);
+    const d = el("div", "ev"); d.append(who("starting"), txt(`${selected} is being set up: its machine is started, then its repositories and keys are put in place before it takes a task. This takes a minute or so; its activity shows here as soon as it starts work.`)); box.append(d);
   }
   else if (!list.length) box.append(el("div", "empty", "Nothing yet. Tell this boat's agent what to do below."));
   if (showSteps) {
     for (const e of list) {
       if (e.kind === "prompt") {
-        const d = el("div", "ev prompt" + (e.error ? " failed" : "")); d.append(el("div", "who", e.error ? "task (failed)" : "task"), document.createTextNode(e.text + (e.error ? "\n\n" + e.error : ""))); box.append(d);
+        const d = el("div", "ev prompt" + (e.error ? " failed" : "")); d.append(who(e.error ? "task (failed)" : "task", e.error), txt(e.text + (e.error ? "\n\n" + e.error : ""))); box.append(d);
       } else if (e.kind === "steer") {
-        const d = el("div", "ev steer"); d.append(el("div", "who", "told mid-turn"), document.createTextNode(e.text)); box.append(d);
+        const d = el("div", "ev steer"); d.append(who("told mid-turn"), txt(e.text)); box.append(d);
       } else if (e.kind === "response" && (e.text.trim() || e.tools.length)) {
-        const d = el("div", "ev said"); d.append(el("div", "who", "agent" + (e.model ? " · " + e.model : "")));
-        for (const t of e.tools) d.append(el("div", "tool", toolLine(t)));
-        if (e.text.trim()) d.append(document.createTextNode(e.text.trim()));
+        const d = el("div", "ev said"), body = txt(); d.append(who("agent" + (e.model ? " · " + e.model : "")), body);
+        for (const t of e.tools) body.append(el("div", "tool", toolLine(t)));
+        if (e.text.trim()) body.append(document.createTextNode(e.text.trim()));
         box.append(d);
       }
     }
@@ -1017,17 +1050,17 @@ function renderActivity() {
     };
     const flushPending = () => {
       if (!pendingTools.length) return;
-      const d = el("div", "ev said"); d.append(el("div", "who", "agent" + (pendingModel ? " · " + pendingModel : "")), makeSteps(pendingTools, pendingKey));
+      const d = el("div", "ev said"); d.append(who("agent" + (pendingModel ? " · " + pendingModel : "")), makeSteps(pendingTools, pendingKey));
       box.append(d);
       pendingTools = []; pendingModel = ""; pendingKey = "";
     };
     for (const e of list) {
       if (e.kind === "prompt") {
         flushPending();
-        const d = el("div", "ev prompt" + (e.error ? " failed" : "")); d.append(el("div", "who", e.error ? "task (failed)" : "task"), document.createTextNode(e.text + (e.error ? "\n\n" + e.error : ""))); box.append(d);
+        const d = el("div", "ev prompt" + (e.error ? " failed" : "")); d.append(who(e.error ? "task (failed)" : "task", e.error), txt(e.text + (e.error ? "\n\n" + e.error : ""))); box.append(d);
       } else if (e.kind === "steer") {
         flushPending();
-        const d = el("div", "ev steer"); d.append(el("div", "who", "told mid-turn"), document.createTextNode(e.text)); box.append(d);
+        const d = el("div", "ev steer"); d.append(who("told mid-turn"), txt(e.text)); box.append(d);
       } else if (e.kind === "response" && (e.text.trim() || e.tools.length)) {
         const text = e.text.trim();
         if (!text) {
@@ -1039,8 +1072,7 @@ function renderActivity() {
         const tools = [...pendingTools, ...e.tools];
         const key = pendingKey || e.id;
         pendingTools = []; pendingModel = ""; pendingKey = "";
-        const d = el("div", "ev said"); d.append(el("div", "who", "agent" + (e.model ? " · " + e.model : "")));
-        d.append(document.createTextNode(text));
+        const d = el("div", "ev said"); d.append(who("agent" + (e.model ? " · " + e.model : "")), txt(text));
         if (tools.length) d.append(makeSteps(tools, key));
         box.append(d);
       }
@@ -1169,7 +1201,7 @@ function selectedSims() {
 function showLaunchError(text) {
   const box = $("launchErr");
   box.hidden = !text; box.replaceChildren();
-  if (text) { box.append(mark("crit"), el("span", "grow", text)); box.scrollIntoView({ block: "nearest" }); }
+  if (text) { box.append(cap("cross"), el("span", "grow", text)); box.scrollIntoView({ block: "nearest" }); }
 }
 // `again` is a launch that failed, to try once more under the same name and coordinator.
 function openLaunch(again) {
@@ -1350,7 +1382,7 @@ const relaySeen = new Set();
 function addRelay(m) {
   if (relaySeen.has(m.id)) return; relaySeen.add(m.id);
   const box = $("relay"); if (box.querySelector(".empty")) box.replaceChildren();
-  const d = el("div", "ev"); const who = el("div", "who"); who.append(el("span", "from", m.from), el("span", "to", ` → ${m.to}`)); d.append(who, document.createTextNode(m.text)); box.append(d); box.scrollTop = box.scrollHeight;
+  const d = el("div", "ev"), head = el("div", "who"); head.append(el("span", "from", m.from), el("span", "to", ` → ${m.to}`)); d.append(head, txt(m.text)); box.append(d); box.scrollTop = box.scrollHeight;
 }
 async function startRelay() {
   try { for (const m of await api("/api/relay/messages")) addRelay(m); } catch {}
@@ -1376,15 +1408,16 @@ function since(ms) {
   const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
   return s < 5 ? "just now" : s < 60 ? `${s}s ago` : s < 3600 ? `${Math.floor(s / 60)}m ago` : `${Math.floor(s / 3600)}h ago`;
 }
-// A limit's state: the mark and its words go together, so colour never stands alone.
-const severity = (p) => (p >= 90 ? { cls: "crit", text: "Nearly out" } : p >= 75 ? { cls: "warn", text: "Running low" } : null);
-const mark = (cls, glyph = "▲") => { const m = el("span", "mark " + cls, glyph); m.setAttribute("aria-hidden", "true"); return m; };
+// A limit's state: red goes with its words, so colour never stands alone.
+const severity = (p) => (p >= 100 ? { cls: "crit", text: "Limit reached" } : p >= 90 ? { cls: "crit", text: "Nearly out" } : p >= 75 ? { cls: "warn", text: "Near the limit" } : null);
+// On or off is a filled or hollow square (live, off); a warning is a triangle, red only on a spend meter.
+const mark = (cls, glyph = "▲") => { const m = el("span", "mark " + cls, cls === "live" || cls === "off" ? "" : glyph); m.setAttribute("aria-hidden", "true"); return m; };
 
 function meter(label, percent, valueNodes, hint) {
   const sev = percent === null ? null : severity(percent);
   const box = el("div", "meter" + (sev ? " " + sev.cls : ""));
   const head = el("div", "mhead"); const left = el("span", null, label); const val = el("span", "mval");
-  if (sev) left.append(" ", mark(sev.cls), " ", el("span", "sub", sev.text));
+  if (sev) left.append(" ", el("span", "state", sev.text));
   val.append(...valueNodes); head.append(left, val);
   const track = el("div", "track"); track.setAttribute("role", "meter"); track.setAttribute("aria-label", label);
   track.setAttribute("aria-valuemin", "0"); track.setAttribute("aria-valuemax", "100"); track.setAttribute("aria-valuenow", String(Math.round(percent ?? 0)));
@@ -1418,7 +1451,8 @@ function planCard(l, coordinators) {
   return card;
 }
 
-function tile(label, value, sub) { const t = el("div", "tile"); t.append(el("div", "tl", label), el("div", "tv", value), el("div", "ts", sub ?? " ")); return t; }
+// A count as the tree's header draws one: the figure in mono, its words in soft.
+function fig(value, words, title) { const f = el("span"); f.append(el("b", null, value), words); if (title) f.title = title; return f; }
 function num(n, f = fmtTok) { const td = el("td", "n", f(n)); td.title = n.toLocaleString(); return td; }
 function usdCell(n, sub) {
   const td = el("td", "n", fmtUsd(n || 0));
@@ -1480,20 +1514,28 @@ function renderUsage() {
   const hasBoatMeters = (u.boatCost || 0) > 0 || (u.machineSeconds || 0) > 0 || u.hasProxied;
   const hasModel = u.total.requests > 0 || allTokens(u.total) > 0;
 
-  const tiles = el("div", "tiles");
+  const nums = el("div", "nums");
   if (hasBoatMeters) {
     const parts = ["machine"];
     if (u.hasProxied || (u.aiProxyCost || 0) > 0) parts.push("AI proxy");
-    tiles.append(tile("Boat bill", fmtUsd(u.boatCost || 0), `${parts.join(" + ")} · Boat meters`));
-    tiles.append(tile("Machine time", fmtUsd(u.machineCost || 0), fmtDur(u.machineSeconds || 0)));
+    nums.append(fig(fmtUsd(u.boatCost || 0), "Boat bill", `${parts.join(" + ")}, from Boat's meters`));
+    nums.append(fig(fmtDur(u.machineSeconds || 0), "machine time", `${fmtUsd(u.machineCost || 0)} of machine time`));
   }
   if (u.billedCost > 0 || u.hasEstimates || !hasBoatMeters) {
-    tiles.append(tile("Model tokens (API keys)", fmtUsd(u.billedCost), u.hasEstimates ? "estimate (includes on-boat logs)" : "list-price estimate · billed by vendor"));
+    nums.append(fig(fmtUsd(u.billedCost), u.hasEstimates ? "model tokens, estimate" : "model tokens, list price", u.hasEstimates ? "Estimate, including on-boat logs; billed by your model provider" : "List-price estimate; billed by your model provider"));
   }
-  if (hasPlan) tiles.append(tile("On plans", `${fmtTok(u.planTokens)} tokens`, `not billed · ${fmtUsd(u.planCost)} at list price`));
-  tiles.append(tile("Tokens", fmtTok(allTokens(u.total)), fresh ? `${Math.round((100 * u.total.cacheRead) / fresh)}% of input from cache` : "none yet"));
-  tiles.append(tile("Boats", `${live} live`, `${boatRows.length} ${period}${u.simBoats ? ` · ${u.simBoats} with sims` : ""}`));
-  out.push(tiles);
+  if (hasPlan) nums.append(fig(fmtTok(u.planTokens), "tokens on plans", `Not billed: ${fmtUsd(u.planCost)} at list price`));
+  nums.append(fig(fmtTok(allTokens(u.total)), "tokens", fresh ? `${Math.round((100 * u.total.cacheRead) / fresh)}% of input from cache` : "none yet"));
+  nums.append(fig(String(live), `boats live, ${boatRows.length} ${period}${u.simBoats ? `, ${u.simBoats} with sims` : ""}`));
+  out.push(nums);
+
+  // Today's spend against the daily limit, when one is set: red near or at it.
+  const limit = u.budget?.dailyUsd ?? setupData?.dailyBudgetUsd ?? catalog?.budget?.dailyUsd ?? null;
+  if (u.days === 1 && limit) {
+    const spent = (u.boatCost || 0) + (u.billedCost || 0), pct = (100 * spent) / limit;
+    const card = el("div", "card"), m = meter(pct >= 75 ? "Daily spending limit" : "Daily spending limit, under the limit", pct, [el("b", null, fmtUsd(spent)), ` of ${fmtUsd(limit)}`], "Boat bill and model tokens today, against the daily limit set in Setup");
+    card.append(m); out.push(card);
+  }
 
   if (hasBoatMeters) out.push(boatBillCard(u, period));
   for (const l of u.limits) out.push(planCard(l, u.coordinators));
@@ -1520,7 +1562,7 @@ function renderUsage() {
     const rows = u.byCoordinator.map((c) => {
       const tr = el("tr"), name = el("td");
       const label = c.coordinator ? (coordOf(c.coordinator)?.name ?? c.name) : "No coordinator";
-      const nm = el("div", "nm", label);
+      const nm = el("div", "nm coord", label);
       if (c.estimated) nm.append(" ", el("span", "tag", "estimate"));
       name.append(nm);
       if (c.simBoats) name.append(el("div", "sub", `${c.simBoats} simulator ${c.simBoats === 1 ? "boat" : "boats"}`));
@@ -1541,7 +1583,7 @@ function renderUsage() {
       if (b.sims?.length) nm.append(" ", el("span", "tag", `sims: ${b.sims.join(", ")}`));
       if (b.estimated) nm.append(" ", el("span", "tag", "estimate"));
       name.append(nm, el("div", "sub", [local ? "coordinator, on this machine" : b.harness, b.models.join(", "), b.accounts.join(", "), b.parent ? `launched by ${b.parent}` : "", !local && whose ? `for ${whose}` : "", !local && !b.proxied && b.estimated ? "proxy off · on-boat estimate" : ""].filter(Boolean).join(" · ")));
-      state.append(mark(local || b.live ? "live" : "off", "●"), " ", local ? "local" : b.live ? "live" : "stopped"); state.style.whiteSpace = "nowrap";
+      state.append(el("span", "sq" + (local || b.live ? "" : " off")), " ", local ? "local" : b.live ? "live" : "stopped"); state.style.whiteSpace = "nowrap";
       const tok = el("td", "n", fmtTok(allTokens(b)));
       tok.title = `${b.requests.toLocaleString()} requests · in ${(b.input + b.cacheWrite).toLocaleString()} · cached ${b.cacheRead.toLocaleString()} · out ${b.output.toLocaleString()}`;
       if (b.requests) tok.append(el("div", "sub", `${b.requests.toLocaleString()} req`));
@@ -1558,7 +1600,7 @@ function renderUsage() {
       const nm = el("div", "nm", b.name);
       if (b.estimated) nm.append(" ", el("span", "tag", "estimate"));
       name.append(nm, el("div", "sub", [local ? "coordinator, on this machine" : b.harness, b.models.join(", "), b.accounts.join(", "), b.parent ? `launched by ${b.parent}` : "", !local && whose ? `for ${whose}` : ""].filter(Boolean).join(" · ")));
-      state.append(mark(local || b.live ? "live" : "off", "●"), " ", local ? "local" : b.live ? "live" : "stopped"); state.style.whiteSpace = "nowrap";
+      state.append(el("span", "sq" + (local || b.live ? "" : " off")), " ", local ? "local" : b.live ? "live" : "stopped"); state.style.whiteSpace = "nowrap";
       tr.append(name, state, ...numCells(b), costCell(b, b.plan, b.estimated)); return tr;
     });
     out.push(table([["Boat"], ["Status"], ...NUMS], rows));
@@ -1662,10 +1704,12 @@ function renderTabs() {
   coords.forEach((c, i) => {
     const tab = el("div", "ctab" + (c.id === current ? " on" : "")), pick = el("button", "pick"), x = el("button", "x", "×");
     pick.setAttribute("role", "tab"); pick.setAttribute("aria-selected", String(c.id === current));
-    if (c.busy || c.starting) { const d = el("span", "dot"); d.setAttribute("aria-label", c.starting ? "starting" : "working"); pick.append(d); }
     if (c.mode === "cloud") { const cm = el("span", "cloud-mark", "☁"); cm.setAttribute("aria-label", "cloud coordinator"); pick.append(cm); }
     pick.append(el("span", "nm", c.name));
-    if (c.goal) { const g = el("span", "goal" + (c.goal.met ? " met" : ""), `${c.goal.met ? "✓" : "→"} ${c.goal.text}`); g.setAttribute("aria-label", `goal ${c.goal.text}${c.goal.met ? ", met" : ""}`); pick.append(g); }
+    // Its goal as the tree draws one: a pill, with the tick cap once met.
+    if (c.goal) pick.append(chip(c.goal.met ? "goalmet" : "goal", c.goal.text, `${c.goal.met ? "Goal met" : "Goal"}: ${c.goal.text}`));
+    // Another coordinator at work marches, as a running box does; the open one's shows in the pane's head.
+    if ((c.busy || c.starting) && c.id !== current) pick.append(chip("run", c.starting ? "starting" : "working"));
     if (counts[i]) pick.append(el("span", "n", String(counts[i])));
     const where = c.mode === "cloud"
       ? `cloud boat ${c.cloud?.boat ?? ""}${c.cloud?.model ? ` · ${c.cloud.model}` : ""}${c.starting ? " (starting…)" : ""}`
@@ -1680,7 +1724,7 @@ function renderTabs() {
 function showCloudCoordError(text) {
   const box = $("ccErr");
   box.hidden = !text; box.replaceChildren();
-  if (text) box.append(mark("crit"), el("span", "grow", text));
+  if (text) box.append(cap("cross"), el("span", "grow", text));
 }
 function fillCloudCoordModels() {
   if (!catalog) return;
@@ -1878,7 +1922,9 @@ function appendChatEvent(e) {
   };
   if (e.kind === "user") {
     bubble = null;
-    const d = el("div", "msg you");
+    // What you said: a box with a black head.
+    const d = el("div", "msg you"), body = txt();
+    d.append(who("you"), body);
     if (Array.isArray(e.images) && e.images.length) {
       const strip = el("div", "msg-imgs");
       for (const img of e.images) {
@@ -1887,13 +1933,13 @@ function appendChatEvent(e) {
         const pic = el("img"); pic.src = src; pic.alt = "Attached image";
         link.append(pic); strip.append(link);
       }
-      d.append(strip);
+      body.append(strip);
     }
-    if (e.text) d.append(document.createTextNode(e.text));
+    if (e.text) body.append(document.createTextNode(e.text));
     chat.append(d);
   }
-  else if (e.kind === "checkin") { bubble = null; const d = el("div", "msg relayin"); d.append(el("span", "tool", e.midTurn ? "check-in · mid-turn" : "check-in"), document.createTextNode(e.text.split("\n\n")[0].split("\n").slice(1).join("\n"))); chat.append(d); }
-  else if (e.kind === "relay") { bubble = null; const d = el("div", "msg relayin"); d.append(el("span", "tool", `relay message from ${e.from}`), document.createTextNode(e.text)); chat.append(d); }
+  else if (e.kind === "checkin") { bubble = null; const d = el("div", "msg relayin"); d.append(who(e.midTurn ? "check-in · mid-turn" : "check-in"), txt(e.text.split("\n\n")[0].split("\n").slice(1).join("\n"))); chat.append(d); }
+  else if (e.kind === "relay") { bubble = null; const d = el("div", "msg relayin"); d.append(who(`relay message from ${e.from}`), txt(e.text)); chat.append(d); }
   else if (e.kind === "text") {
     open();
     if (showSteps) {
@@ -1940,7 +1986,7 @@ function appendChatEvent(e) {
     cur = null;
   }
   else if (e.kind === "error") { open().append(el("span", "tool", `error: ${e.message}`)); cur = null; }
-  else if (e.kind === "note" && e.tone === "error") { bubble = null; const d = el("div", "msg note-err"); d.append(mark("crit"), " ", document.createTextNode(e.text)); chat.append(d); }
+  else if (e.kind === "note" && e.tone === "error") { bubble = null; const d = el("div", "msg note-err"); d.append(cap("cross"), el("span", "grow", e.text)); chat.append(d); }
   else if (e.kind === "note") { bubble = null; chat.append(el("div", "msg empty", e.text)); }
   else if (e.kind === "busy" && !e.busy) { bubble = null; }
 }
@@ -2253,7 +2299,7 @@ function packNote() {
         .filter(Boolean)
         .join(" · ");
   if (summary) box.append(el("span", null, summary));
-  const btn = el("button", null, "Manage");
+  const btn = el("button", "small", "Manage");
   btn.type = "button";
   btn.title = "Create, edit, or remove starter workspaces";
   btn.onclick = () => openPacksDlg();
@@ -2409,7 +2455,7 @@ function renderAccounts() {
     const runs = catalog.harnesses.filter((h) => h.models.some((m) => m.accounts.includes(a.name))).map((h) => h.label);
     text.append(el("div", "nm", a.name), el("div", "sub", [a.label, a.billing === "plan" ? "plan" : a.billing === "none" ? (a.vendor === "rystic" ? "sent only to boats launched with simulators" : packsWith(a.name)) : "billed by the token", a.hosts?.length ? "allows " + a.hosts.join(", ") : "", runs.length ? "runs " + runs.join(", ") : ""].filter(Boolean).join(" · ")));
     if (!a.ready) text.append(el("div", "sub", a.why));
-    const state = el("span", null); state.append(mark(a.ready ? "live" : "warn", a.ready ? "●" : "▲"), " ", a.ready ? "ready" : "not ready"); state.style.whiteSpace = "nowrap";
+    const state = el("span", null); state.append(a.ready ? el("span", "sq") : cap("cross"), " ", a.ready ? "ready" : "not ready"); state.style.whiteSpace = "nowrap";
     rm.onclick = async () => {
       if (!confirm(`Remove the account ${a.name}? Boats already running keep the key they were given.`)) return;
       try { await loadCatalog(await api(`/api/accounts/${a.name}/remove`, {})); await loadCoords(); } catch (e) { $("newResult").textContent = e.message; }
@@ -2526,12 +2572,17 @@ function setupKindChanged() {
 }
 $("setupKind").onchange = setupKindChanged;
 
+// A step's number, or once the step is done, a black box with a tick.
+function stepNum(id, done, n) {
+  const e = $(id);
+  e.textContent = done ? "✓" : n;
+  e.setAttribute("aria-label", done ? `step ${n}, done` : `step ${n}`);
+}
 function renderSetup() {
   const s = setupData;
   if (!s) return;
-  const dot = $("setupDot");
-  dot.className = "mark " + (s.ready ? "live" : "warn");
-  dot.textContent = s.ready ? "●" : "▲";
+  // Set up is a filled square; not yet, a hollow one.
+  $("setupDot").className = "sq" + (s.ready ? "" : " off");
   $("setupHeading").textContent = s.ready ? "Flotilla setup & status" : "Welcome to Flotilla";
   $("setupBackBtn").hidden = !(setupOpen && s.ready);
   $("boatDashLink").href = s.boatDashboardUrl;
@@ -2540,7 +2591,7 @@ function renderSetup() {
 
   // Step 1: Boat
   $("stepBoat").classList.toggle("done", s.boatConnected);
-  $("stepBoatNum").textContent = s.boatConnected ? "✓" : "1";
+  stepNum("stepBoatNum", s.boatConnected, "1");
   $("stepBoatBadge").textContent = s.boatConnected ? "Connected" : "Required";
   $("boatConnectedBox").hidden = !s.boatConnected || editingBoatKey;
   $("boatKeyForm").hidden = s.boatConnected && !editingBoatKey;
@@ -2552,7 +2603,7 @@ function renderSetup() {
   // Step 2: Model account or Boat credential profile
   const hasModel = s.readyAccounts.length > 0;
   $("stepModel").classList.toggle("done", hasModel);
-  $("stepModelNum").textContent = hasModel ? "✓" : "2";
+  stepNum("stepModelNum", hasModel, "2");
   $("stepModelBadge").textContent = hasModel ? "Ready" : "Required";
   $("modelReadyBox").hidden = !hasModel || addingAnotherModel;
   if (hasModel) {
@@ -2587,9 +2638,9 @@ function renderSetup() {
   // Step 3: Daily spending limit
   const hasBudget = s.dailyBudgetUsd !== null;
   $("stepBudget").classList.toggle("done", hasBudget);
-  $("stepBudgetNum").textContent = hasBudget ? "✓" : "3";
+  stepNum("stepBudgetNum", hasBudget, "3");
   $("stepBudgetBadge").textContent = hasBudget ? `$${s.dailyBudgetUsd} / day` : "Optional";
-  for (const btn of $("budgetPills").querySelectorAll(".pill")) {
+  for (const btn of $("budgetPills").querySelectorAll(".opt")) {
     const v = btn.dataset.usd;
     const on = v === "none" ? s.dailyBudgetUsd === null && !s.needsSetup : Number(v) === s.dailyBudgetUsd;
     btn.classList.toggle("on", on);
@@ -2597,14 +2648,15 @@ function renderSetup() {
 
   // Where boats' model keys come from
   $("stepProxyBadge").textContent = s.aiProxy ? "AI proxy on" : "Boats get your keys";
-  for (const btn of $("proxyPills").querySelectorAll(".pill")) btn.classList.toggle("on", (btn.dataset.proxy === "on") === s.aiProxy);
+  for (const btn of $("proxyPills").querySelectorAll(".opt")) btn.classList.toggle("on", (btn.dataset.proxy === "on") === s.aiProxy);
 
   // Setup check list
   const box = $("setupChecks");
   box.replaceChildren();
   for (const c of s.checks) {
     const row = el("div", "check-item");
-    const icon = c.status === "ok" ? mark("live", "●") : c.status === "fix" ? mark("crit", "▲") : mark("off", "–");
+    // Passing is a filled square, not checked a hollow one, and a check to fix has the failed box's cross cap.
+    const icon = c.status === "ok" ? el("span", "sq") : c.status === "fix" ? cap("cross") : el("span", "sq off");
     const body = el("div", "grow");
     body.append(el("div", null, c.summary));
     if (c.fix && c.status !== "ok") {
@@ -2648,7 +2700,7 @@ $("boatKeyForm").onsubmit = async (ev) => {
     $("boatKeyStatus").replaceChildren(mark("live", "●"), ` ${r.detail}. Key saved in ${r.storedIn}.`);
     renderSetup();
   } catch (e) {
-    $("boatKeyStatus").replaceChildren(mark("crit", "▲"), ` ${e.message}`);
+    $("boatKeyStatus").replaceChildren(cap("cross"), ` ${e.message}`);
   } finally { $("boatKeyBtn").disabled = false; }
 };
 
@@ -2666,7 +2718,7 @@ $("setupAcctForm").onsubmit = async (ev) => {
     await loadSetup(false);
     $("setupAcctResult").replaceChildren(mark(r.check.ok ? "live" : "warn", r.check.ok ? "●" : "▲"), ` Saved ${r.check.name}: ${r.check.detail}.`);
   } catch (e) {
-    $("setupAcctResult").replaceChildren(mark("crit", "▲"), ` ${e.message}`);
+    $("setupAcctResult").replaceChildren(cap("cross"), ` ${e.message}`);
   } finally { $("setupAcctBtn").disabled = false; }
 };
 
@@ -2681,10 +2733,10 @@ async function saveBudget(dailyUsd) {
     loadChip();
   } catch (e) { $("budgetStatus").textContent = e.message; }
 }
-for (const btn of $("budgetPills").querySelectorAll(".pill")) {
+for (const btn of $("budgetPills").querySelectorAll(".opt")) {
   btn.onclick = () => saveBudget(btn.dataset.usd === "none" ? null : Number(btn.dataset.usd));
 }
-for (const btn of $("proxyPills").querySelectorAll(".pill")) {
+for (const btn of $("proxyPills").querySelectorAll(".opt")) {
   btn.onclick = async () => {
     const enabled = btn.dataset.proxy === "on";
     $("proxyStatus").textContent = "Saving…";
