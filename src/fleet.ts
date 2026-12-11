@@ -645,11 +645,11 @@ export function boatConfig(
 export const FLOTILLA_BUNDLE_FILE = ".flotilla/bundle.gz.b64";
 
 /**
- * Packs this Flotilla installation (`package.json`, `bin/`, `src/`) into one
- * gzipped base64 file (stays within Boat's file-count limit and needs no git auth).
- * Pass `{ cliOnly: true }` for boats that only run `flotilla mcp` / CLI (omits
- * `src/ui/` and `package-lock.json` so the payload fits well under Boat's 256 KB
- * inline `files` limit).
+ * Packs this Flotilla installation (`package.json`, `bin/`, and `src/`, or
+ * `dist/` in a published package) into one gzipped base64 file (stays within
+ * Boat's file-count limit and needs no git auth). Pass `{ cliOnly: true }` for
+ * boats that only run `flotilla mcp` / CLI (omits the page and
+ * `package-lock.json` so the payload fits under Boat's 256 KB inline limit).
  */
 export function bundleLocalFlotilla(
   root = fileURLToPath(new URL("..", import.meta.url)),
@@ -664,10 +664,11 @@ export function bundleLocalFlotilla(
     const p = join(root, top);
     if (existsSync(p)) pushFile(p);
   }
+  const code = existsSync(join(root, "src")) ? join(root, "src") : join(root, "dist");
   const walk = (dir: string) => {
     if (!existsSync(dir)) return;
     for (const entry of readdirSync(dir)) {
-      if (opts.cliOnly && dir === join(root, "src") && entry === "ui") continue;
+      if (opts.cliOnly && dir === code && entry === "ui") continue;
       const abs = join(dir, entry);
       const st = statSync(abs);
       if (st.isDirectory()) walk(abs);
@@ -675,7 +676,7 @@ export function bundleLocalFlotilla(
     }
   };
   walk(join(root, "bin"));
-  walk(join(root, "src"));
+  walk(code);
   if (!entries["package.json"]) return undefined;
   return { path: FLOTILLA_BUNDLE_FILE, content: gzipSync(Buffer.from(JSON.stringify(entries), "utf8"), { level: 9 }).toString("base64") };
 }
