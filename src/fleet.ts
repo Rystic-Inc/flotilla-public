@@ -17,6 +17,7 @@ import { launchedSandboxIds, openAuditLog, quietly } from "./audit.ts";
 import { WorkStore, isItemId } from "./work.ts";
 import { OpenStore } from "./open.ts";
 import { SenderLog } from "./senders.ts";
+import { DEFAULT_MAX_LIFETIME_SECONDS, lifetimeCap } from "./work-tracker.ts";
 import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
 import {
   FLOTILLA_SIMS_LABEL,
@@ -158,6 +159,15 @@ export const HARNESS_NETWORK_ALLOW: Record<string, readonly string[]> = {
   ],
   pi: [],
 };
+
+/** What `Fleet.extend` did: the boat's new end, and whether `boat.maxLifetimeSeconds` cut it short. */
+export interface ExtendResult {
+  boat: string;
+  expiresAt: string;
+  ttlSeconds: number;
+  capped: boolean;
+  note?: string;
+}
 
 export interface BoatInfo {
   id: string;
@@ -2103,6 +2113,31 @@ export class Fleet {
     await this.boat.setNetworkPolicy(b.id, policy);
     await this.boat.setLabels(b.id, labelsOf({ ...b, network: mode }));
     return policy;
+  }
+
+  /**
+   * Sets a live boat's end to `seconds` from now (`PATCH /sandboxes/{id}` with a new `ttlSeconds`), never past
+   * `boat.maxLifetimeSeconds` after it started: the ceiling the page keeps to when it keeps a boat on for its work
+   * item (see `keepAlivePlan`). `capped` says the ceiling cut the time asked for; a boat already at it is refused.
+   */
+  async extend(name: string, seconds: number, now = Date.now()): Promise<ExtendResult> {
+    if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("extend needs a positive time");
+    const b = await this.find(name);
+    const ceilingSeconds = this.config.boat?.maxLifetimeSeconds ?? DEFAULT_MAX_LIFETIME_SECONDS;
+    const { until, capped } = lifetimeCap(b.createdAt, now, seconds * 1000, ceilingSeconds * 1000);
+    const hours = Math.round(ceilingSeconds / 360) / 10;
+    if (until - now < 60_000) {
+      throw new Error(`${b.name} is at its ceiling: boats run at most ${hours} h after they start (boat.maxLifetimeSeconds); it ends at ${b.expiresAt ?? new Date(until).toISOString()}`);
+    }
+    const ttlSeconds = Math.ceil((until - now) / 1000);
+    await this.boat.extend(b.id, ttlSeconds);
+    return {
+      boat: b.name,
+      expiresAt: new Date(until).toISOString(),
+      ttlSeconds,
+      capped,
+      ...(capped ? { note: `capped at ${hours} h after it started (boat.maxLifetimeSeconds)` } : {}),
+    };
   }
 
   /** Hosted Boat HTTPS links to each running Rystic simulator UI (`/_rystic/ui`) on the boat. */

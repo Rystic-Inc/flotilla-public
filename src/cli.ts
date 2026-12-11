@@ -7,7 +7,7 @@ import { CONFIG_PATH, defaultConfig, saveConfig } from "./config.ts";
 import { expandHome } from "./env.ts";
 import { Fleet, ownedHere } from "./fleet.ts";
 import { NPX_COMMAND } from "./setup.ts";
-import { describeEvent, fleetToolsFor, toText } from "./tools.ts";
+import { EXTEND_DEFAULT_MINUTES, describeEvent, fleetToolsFor, toText } from "./tools.ts";
 
 const HELP = `flotilla: coding agents in Boat sandboxes
 
@@ -39,6 +39,8 @@ Boats
   flotilla interrupt <name>
   flotilla exec <name> "<command>"
   flotilla network <name> <allow|open|deny> [--allow-host <host>]...  change a boat's outbound network policy
+  flotilla extend <name> [--hours <n> | --minutes <n>] [--json]  give a boat more time: it now ends that long from now
+      (default 1 hour), never past boat.maxLifetimeSeconds after it started (12 hours by default); says when that caps it
   flotilla stop <name> | --all                         remove a boat (with --remote, the home boat removes its own)
 
 Coordinators
@@ -115,7 +117,7 @@ Cloud
       Coordinator turns the restart cuts short carry on once the page is back.
   flotilla cloud use <remote|local|name>                choose whether CLI commands target cloud by default, or which home boat
       this machine points at (one \`cloud up <name>\` brought up; each home boat's tokens are kept under its own name).
-      Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, sims, options, usage, tree, work, open.
+      Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, extend, sims, options, usage, tree, work, open.
       With a home boat configured, up, ui and launch start nothing on this machine unless --local is passed;
       up --remote (or ui --remote) opens the home boat's page.
 
@@ -130,6 +132,21 @@ More
   flotilla install [dir]                                link \`flotilla\` into ~/.local/bin
   flotilla init [--prefix <p>] [--env-file <path>]... [--force]   write a fresh ${CONFIG_PATH}
 `;
+
+/** `flotilla extend`'s --hours or --minutes, in minutes; unset when neither is given (the default then applies). */
+function extendMinutes(values: { hours?: string; minutes?: string }): number | undefined {
+  if (values.hours !== undefined && values.minutes !== undefined) fail("extend takes --hours or --minutes, not both");
+  const raw = values.hours ?? values.minutes;
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) fail(`--${values.hours !== undefined ? "hours" : "minutes"} must be a positive number`);
+  return values.hours !== undefined ? n * 60 : n;
+}
+
+/** What `flotilla extend` prints: the boat and its new end, and why it is shorter than asked when it is. */
+function extendLine(r: { boat: string; expiresAt: string; note?: string }): string {
+  return `${r.boat} now ends at ${r.expiresAt}${r.note ? ` (${r.note})` : ""}\n`;
+}
 
 function fail(message: string): never {
   process.stderr.write(`flotilla: ${message}\n`);
@@ -185,6 +202,8 @@ async function main(argv: string[]): Promise<void> {
       type: { type: "string" },
       "max-boats": { type: "string" },
       ttl: { type: "string" },
+      hours: { type: "string" },
+      minutes: { type: "string" },
       task: { type: "string" },
       wait: { type: "boolean" },
       fresh: { type: "boolean" },
@@ -559,7 +578,7 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
 
-  const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "network", "sims", "options", "usage", "tree"]);
+  const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "network", "extend", "sims", "options", "usage", "tree"]);
   const { resolveRemoteTarget, RemoteClient, localStartRefusal } = await import("./remote.ts");
   const remoteTarget = REMOTE_COMMANDS.has(command)
     ? resolveRemoteTarget(config, { remote: Boolean(values.remote || leadingRemote), local: Boolean(values.local || leadingLocal) })
@@ -648,6 +667,10 @@ async function main(argv: string[]): Promise<void> {
         const mode = need("a mode (allow, open or deny)", positionals[1]);
         if (mode !== "allow" && mode !== "open" && mode !== "deny") fail("network mode must be allow, open or deny");
         return out(await remote.setNetwork(target, mode, values["allow-host"]));
+      }
+      case "extend": {
+        const r = await remote.extend(need("a boat name", name), extendMinutes(values));
+        return values.json ? out(r) : void process.stdout.write(extendLine(r));
       }
       case "sims": {
         const uis = await remote.simulatorUis(need("a name", name));
@@ -780,6 +803,10 @@ async function main(argv: string[]): Promise<void> {
       if (mode !== "allow" && mode !== "open" && mode !== "deny") fail("network mode must be allow, open or deny");
       const policy = await fleet.setNetwork(target, mode, values["allow-host"]);
       return out({ boat: target, network: policy });
+    }
+    case "extend": {
+      const r = await fleet.extend(need("a boat name", name), Math.round((extendMinutes(values) ?? EXTEND_DEFAULT_MINUTES) * 60));
+      return values.json ? out(r) : void process.stdout.write(extendLine(r));
     }
     case "ls": {
       const boats = (await fleet.list()).filter((b) => !values.coordinator || b.coordinator === values.coordinator);

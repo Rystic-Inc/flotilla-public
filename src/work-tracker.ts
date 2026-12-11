@@ -23,6 +23,18 @@ export const DEFAULT_MAX_LIFETIME_SECONDS = 12 * 3600;
 const KEEP_ALIVE_STATES = new Set(["ready", "idle", "running"]);
 
 /**
+ * The end a boat that started at `createdAt` can be given when it is asked to run until `now + wantMs`: never past
+ * `ceilingMs` after it started. With no ceiling (0 or less) or no known start, it gets what was asked.
+ */
+export function lifetimeCap(createdAt: string | undefined, now: number, wantMs: number, ceilingMs: number): { until: number; capped: boolean } {
+  const want = now + wantMs;
+  const started = createdAt ? Date.parse(createdAt) : NaN;
+  if (!(ceilingMs > 0) || !Number.isFinite(started)) return { until: want, capped: false };
+  const until = Math.min(want, started + ceilingMs);
+  return { until, capped: until < want };
+}
+
+/**
  * How much more time a boat gets for its work item, if any: only while the item is in progress (`now`), the
  * boat is live and its end is less than `KEEP_ALIVE_WHEN_LEFT_MS` away. Its end moves to `KEEP_ALIVE_BY_MS` from
  * now, but never past `ceilingMs` after it started. `ttlSeconds` is what is asked of Boat: time left from now.
@@ -38,7 +50,7 @@ export function keepAlivePlan(
   const started = boat.createdAt ? Date.parse(boat.createdAt) : NaN;
   // A boat with no end (no auto-stop) needs nothing; one that does not say when it started has no ceiling to keep to.
   if (!Number.isFinite(ends) || !Number.isFinite(started) || ends - now > KEEP_ALIVE_WHEN_LEFT_MS) return undefined;
-  const until = Math.min(now + KEEP_ALIVE_BY_MS, started + ceilingMs);
+  const { until } = lifetimeCap(boat.createdAt, now, KEEP_ALIVE_BY_MS, ceilingMs);
   // At its ceiling (or as good as): it ends when it ends.
   if (until - Math.max(ends, now) < 60_000) return undefined;
   return { ttlSeconds: Math.ceil((until - now) / 1000), until };

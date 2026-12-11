@@ -392,6 +392,10 @@ export class RemoteClient {
     return this.call("POST", `/api/boats/${encodeURIComponent(name)}/stop`, {});
   }
 
+  extend(name: string, minutes?: number): Promise<{ boat: string; expiresAt: string; ttlSeconds: number; capped: boolean; note?: string }> {
+    return this.call("POST", `/api/boats/${encodeURIComponent(name)}/extend`, minutes !== undefined ? { minutes } : {});
+  }
+
   setNetwork(name: string, mode: "allow" | "open" | "deny", allow: string[] = []): Promise<{ boat: string; network: unknown }> {
     return this.call("POST", `/api/boats/${encodeURIComponent(name)}/network`, { mode, allow });
   }

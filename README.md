@@ -79,6 +79,7 @@ flotilla launch --model neon --task "…" --wait      # Gemini 4 Neon: the Antig
 flotilla launch api --agent claude --account claude-plan --task "Clone … and make the tests pass."
 flotilla tell api "Skip the flaky suite."            # into the running turn, or a new one
 flotilla read api                                    # what the agent has done
+flotilla extend api --hours 3                        # it now ends 3 hours from now (default 1 hour)
 flotilla stop api
 flotilla models                                      # what each agent can run on your accounts
 ```
@@ -399,6 +400,12 @@ machine or a home box) keeps it on: when less than 20 minutes are left, its end
 moves to an hour from then, up to `boat.maxLifetimeSeconds` after it started
 (12 hours by default; `0` turns this off). The page's log says each time. A boat
 whose item waits on you, is finished or has not started keeps the end it has.
+
+To give a boat more time by hand, `flotilla extend <name> [--hours <n> | --minutes <n>]`
+moves its end to that long from now (an hour by default) and prints the new end.
+It keeps to the same `boat.maxLifetimeSeconds` ceiling and says when that cut the
+time asked for; a boat already at its ceiling is refused. With `--remote` (or
+`flotilla cloud use remote`) the home boat extends it.
 
 The config holds no secrets, only where each one is, so a team can pass one
 around. What stays local is the prefix, anything kept in a machine's secret

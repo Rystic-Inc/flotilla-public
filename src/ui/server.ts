@@ -2231,7 +2231,7 @@ export async function serveUi(
         return send(res, 200, { simulators });
       }
 
-      const m = /^\/api\/boats\/([a-z0-9-]+)\/(tell|prompt|interrupt|stop|stream|read|exec|wait)$/.exec(path);
+      const m = /^\/api\/boats\/([a-z0-9-]+)\/(tell|prompt|interrupt|stop|stream|read|exec|wait|extend)$/.exec(path);
       if (m) {
         if (!fleet) return send(res, 400, { error: "Connect your Boat API key first (open Setup)." });
         const [, name, action] = m;

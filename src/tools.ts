@@ -405,6 +405,15 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
         return { exit_code: r.exitCode, stdout: clip(r.stdout, 6000), stderr: clip(r.stderr, 2000) };
       },
     },
+    {
+      name: "fleet_extend",
+      description: `Give a boat more time: its end moves to \`minutes\` from now (default ${EXTEND_DEFAULT_MINUTES}), never past boat.maxLifetimeSeconds after it started. Returns its new end, and capped: true when the ceiling cut it short.`,
+      shape: { name: z.string(), minutes: z.number().positive().optional() },
+      run: async (fleet, a, ctx) => {
+        await fleet.guard(a.name, ctx?.coordinator);
+        return fleet.extend(a.name, Math.round((a.minutes ?? EXTEND_DEFAULT_MINUTES) * 60));
+      },
+    },
     ...workTools,
     ...openTools,
     {
@@ -421,6 +430,9 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
   launchTool = tools.find((t) => t.name === "fleet_launch")!;
   return tools;
 }
+
+/** How long `flotilla extend` and fleet_extend give a boat when not told: its end moves to this many minutes from now. */
+export const EXTEND_DEFAULT_MINUTES = 60;
 
 /** The most boats one fleet_launch_many call launches. */
 export const LAUNCH_MANY_MAX = 8;

@@ -99,6 +99,7 @@ function stubFleet(configOverride?: Partial<Config>) {
       boats.delete(name);
     },
     setNetwork: async (_name: string, mode: string) => ({ mode }),
+    extend: async (name: string, seconds: number) => ({ boat: name, expiresAt: new Date(Date.now() + seconds * 1000).toISOString(), ttlSeconds: seconds, capped: false }),
     simulatorUis: async () => [],
     release: async () => [],
   } as unknown as Fleet;
@@ -390,6 +391,11 @@ test("RemoteClient and remote CLI resolution drive a protected cloud instance en
 
     const waited = await client.wait("api", "p_1");
     assert.equal(waited.status, "finished");
+
+    const extended = await client.extend("api", 90);
+    assert.equal(extended.boat, "api");
+    assert.equal(extended.ttlSeconds, 5400);
+    assert.equal((await client.extend("api")).ttlSeconds, 3600, "an hour when not told");
 
     const stopped = await client.stop("api");
     assert.equal(stopped.stopped, "api");
