@@ -377,7 +377,7 @@ export function buildTree(raw: TreeInput): Tree {
         branchOf(o, item.group).items.push({
           l: clip(b.name, MAX.item),
           r: "running",
-          t: lines(`Boat ${b.name} is working on after ${item.title} (${item.id}) was done`, `Started by ${byOf(b)}`, b.glance?.reason),
+          t: lines(`Boat ${b.name} is working on after ${item.title} (${item.id}) was done`, `Started by ${byOf(b)}`, b.glance?.reason && `Latest: ${b.glance.reason}`),
           lc: "agent",
           rc: "run",
           s: "now",

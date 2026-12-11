@@ -615,3 +615,13 @@ test("a work item's hover shows what each live boat said last", () => {
   const none = buildTree({ coordinators: [coord], boats: [], items: [item({ id: "w1", title: "Checkout page", state: "left" })] });
   assert.ok(!items(none)[0].t.includes("Latest:"));
 });
+
+test("a boat working on after its item is done shows what it said last", () => {
+  const tree = buildTree({
+    coordinators: [coord],
+    boats: [{ name: "b1", state: "running", coordinator: "c1", item: "w1", glance: { working: true, reason: "Watching the release run" } }],
+    items: [item({ id: "w1", title: "Checkout page", state: "done", boats: ["b1"] })],
+  });
+  const row = items(tree).find((i) => i.r === "running")!;
+  assert.match(row.t, /\nLatest: Watching the release run$/);
+});
