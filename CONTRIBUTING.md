@@ -39,7 +39,7 @@ node bin/flotilla.mjs help
   - `relay/` — Agent Relay client, bridge, and CLI helpers
   - `ui/` — local web UI (`server.ts`, `index.html`, and the work tree's `tree.html`)
   - `ui/style.css`, `style.ts` — the style sheet every page is served with, and the helper that puts it, the favicons and the logo in a page; `ui/style.html` is the sheet drawn in itself, served at `/style`
-  - `title.ts` — what each page's browser tab is called: its own title run locally ("Flotilla", "Work tree"), the cloud home box's name first on one ("zach-home", "zach-home — Work tree"); the server learns the name from `homeBoxName` in `cloud.ts`
+  - `title.ts` — what each page's browser tab is called: its own title run locally ("Flotilla", "Work tree"), the cloud home box's name first on one ("zach-home" on the board and the tree); the server learns the name from `homeBoxName` in `cloud.ts`
   - `ui/logo/` — the logo (the F1 formation mark and the `flotilla` lockup), its reversed copies and the favicons, in one folder; its `README.md` says which file is for what
   - `usage/` — token/cost ledger, pricing table, plan limits, and readers
 - `test/` — `node:test` suites using in-memory fakes

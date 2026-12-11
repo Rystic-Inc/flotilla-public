@@ -1,5 +1,5 @@
 // The browser tab is the home box's name (RYS-10321): on a cloud home box every page's title starts with the
-// box's name ("zach-home", "zach-home — Sign in", "zach-home — Work tree", "zach-home — Style sheet"), HTML-escaped;
+// box's name ("zach-home", "zach-home — Sign in", "zach-home" on the tree, "zach-home — Style sheet"), HTML-escaped;
 // run locally with no box name, the pages keep their own ("Flotilla", "Work tree"). The logo lockup stays as it is.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -47,7 +47,7 @@ test("on a cloud home box every page's tab starts with the box's name; the locku
   assert.equal(titleOf(p.board), "zach-home");
   assert.equal(titleOf(p.signIn), "zach-home — Sign in");
   assert.equal(titleOf(p.treeSignIn), "zach-home — Sign in");
-  assert.equal(titleOf(p.tree), "zach-home — Work tree");
+  assert.equal(titleOf(p.tree), "zach-home");
   assert.equal(titleOf(p.style), "zach-home — Style sheet");
   // The tree's data names the box, so the page's script titles the tab with it as the tree changes.
   assert.equal(p.api.meta.box, "zach-home");
@@ -104,7 +104,7 @@ test("the box's name is HTML-escaped in every title", async () => {
   const p = await pages({ box: evil });
   assert.equal(titleOf(p.board), escaped);
   assert.equal(titleOf(p.signIn), `${escaped} — Sign in`);
-  assert.equal(titleOf(p.tree), `${escaped} — Work tree`);
+  assert.equal(titleOf(p.tree), escaped);
   assert.equal(titleOf(p.style), `${escaped} — Style sheet`);
   for (const page of [p.board, p.signIn, p.tree, p.style]) assert.ok(!page.includes("<script>alert"), "the name never becomes markup");
   // withTitle puts the title in place of the page's own, and only there.
@@ -114,14 +114,14 @@ test("the box's name is HTML-escaped in every title", async () => {
 test("a saved tree (`flotilla tree --html`) is titled as its page titles it: after the box it is from, with its goal", () => {
   const tree = buildTree({ coordinators: [{ id: "c1", name: "Ada", goal: { text: "Ship <the> README" }, createdAt: 1 }], boats: [], items: [], box: "zach-home" });
   assert.equal(tree.meta.box, "zach-home");
-  assert.equal(titleOf(treeHtml(tree)), "zach-home — Work tree: Ship &lt;the&gt; README");
+  assert.equal(titleOf(treeHtml(tree)), "zach-home");
   // From a page run locally: no box.
   const local = buildTree({ coordinators: [], boats: [], items: [] });
   assert.equal(local.meta.box, undefined);
   assert.equal(titleOf(treeHtml(local)), "Work tree");
   assert.equal(titleOf(treeHtml()), "Work tree");
-  assert.equal(titleOf(treeHtml(undefined, "zach-home")), "zach-home — Work tree");
-  assert.equal(treeTitle("Work tree", "zach-home"), "zach-home — Work tree");
+  assert.equal(titleOf(treeHtml(undefined, "zach-home")), "zach-home");
+  assert.equal(treeTitle("Work tree", "zach-home"), "zach-home");
   assert.equal(treeTitle("Ship it"), "Work tree: Ship it");
   // A secret in a goal is redacted before it is put in the title.
   const secret = "ghp_" + "a".repeat(36);
@@ -129,7 +129,7 @@ test("a saved tree (`flotilla tree --html`) is titled as its page titles it: aft
   assert.ok(!titleOf(treeHtml(leaky)).includes(secret));
   // The page's script titles the tab the same way as the tree changes.
   const page = treeHtml();
-  assert.match(page, /var box = str\(meta\.box\)\.trim\(\);\n\s*document\.title = \(box \? box \+ " — " : ""\) \+ \(D\.h1 === DATA\.h1 \? "Work tree" : "Work tree: " \+ D\.h1\);/);
+  assert.match(page, /var box = str\(meta\.box\)\.trim\(\);\n\s*document\.title = box \|\| \(D\.h1 === DATA\.h1 \? "Work tree" : "Work tree: " \+ D\.h1\);/);
 });
 
 test("the server knows it runs on a home box, and the box's name, from the box's cloud.env, else from its Boat label", async () => {
