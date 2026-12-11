@@ -33,7 +33,7 @@ export interface TreeBoat {
   /** Who started it (its `flotilla.by` label); unset on a boat from before the label. */
   by?: string;
   createdAt?: string;
-  glance?: { working?: boolean; failed?: boolean; status?: string; reason?: string; prs?: { url: string; label?: string }[] };
+  glance?: { working?: boolean; failed?: boolean; status?: string; reason?: string; latest?: string; prs?: { url: string; label?: string }[] };
 }
 
 export type BoxStyle = "person" | "agent" | "none" | "run" | "wait" | "future";
@@ -229,16 +229,30 @@ const PR_STATE: Record<NonNullable<WorkItem["pr"]>["state"], string> = { open: "
 const prLine = (pr: NonNullable<WorkItem["pr"]>): string =>
   `#${pr.number} ${PR_STATE[pr.state]}: ${pr.url}${pr.mergedAt ? `, merged ${utc(pr.mergedAt)}` : ""}${pr.closedAt && !pr.mergedAt ? `, closed ${utc(pr.closedAt)}` : ""}`;
 
+/** What a boat said last: its last message or error, up to 300 characters. */
+const latestOf = (b: TreeBoat): string | undefined => b.glance?.latest || b.glance?.reason || undefined;
+
+/**
+ * A row whose boats have said something hovers as its name and what they said last, and nothing else:
+ * one boat's words alone, several boats' each after the boat's name.
+ */
+function saidLast(title: string, live: TreeBoat[]): string | undefined {
+  const said = live.filter(latestOf);
+  if (!said.length) return undefined;
+  return lines(title, ...said.map((b) => (said.length === 1 ? latestOf(b) : `${b.name}: ${latestOf(b)}`)));
+}
+
 function hover(item: WorkItem, live: TreeBoat[], goal: string | undefined, holder?: WorkItem, after: WorkItem[] = []): string {
+  // Done work keeps its full hover (what merged, and when); work under way shows only what its boats said last.
+  const short = item.state === "done" ? undefined : saidLast(item.title, live);
+  if (short) return short;
   const last = item.history[item.history.length - 1];
   const boats = item.boats.map((n) => {
     const b = live.find((x) => x.name === n);
     return b ? `${n} (${b.glance?.working ? "working" : b.state}, started by ${byOf(b)})` : `${n} (gone)`;
   });
   for (const b of live) if (!item.boats.includes(b.name)) boats.push(`${b.name} (${b.glance?.working ? "working" : b.state}, started by ${byOf(b)})`);
-  // What each live boat said last (its glance's one-line reason), so a hover shows what the work is doing now.
-  const said = live.filter((b) => b.glance?.reason);
-  const latest = said.map((b) => (said.length === 1 ? `Latest: ${b.glance!.reason}` : `Latest: ${b.name}: ${b.glance!.reason}`));
+
   // A pull request another item shows is named there only, so it is never read as on two items.
   const pr = holder && holder !== item ? undefined : item.pr;
   return lines(
@@ -249,7 +263,6 @@ function hover(item: WorkItem, live: TreeBoat[], goal: string | undefined, holde
     after.length > 0 && `After: ${after.map((a) => `${a.title} (${a.id}, ${a.state === "done" ? "done" : "not done"})`).join("; ")}`,
     last && `${last.to} since ${utc(last.at)}${last.by ? `, by ${last.by}` : ""}${last.why ? `: ${last.why}` : ""}`,
     boats.length > 0 && `Boats: ${boats.join(", ")}`,
-    ...latest,
     item.branch && `Branch: ${item.repo ? `${item.repo} ` : ""}${item.branch}`,
     pr && `Pull request ${prLine(pr)}`,
     // The item's other pull requests, oldest first (DISPLAY-RULES.md, Items 8: the box shows the one that decides its state).
@@ -268,7 +281,9 @@ function hover(item: WorkItem, live: TreeBoat[], goal: string | undefined, holde
 function boatItem(b: TreeBoat): TreeItem {
   const pr = b.glance?.prs?.[0];
   const by = byOf(b);
-  const t = lines(`Boat ${b.name}, on no work item`, `Boat state: ${b.glance?.working ? "working" : b.state}`, `Started by ${by}`, b.glance?.reason && `Latest: ${b.glance.reason}`, pr && `Pull request: ${pr.url}`, b.createdAt && `Launched ${utc(b.createdAt)}`);
+  const t =
+    saidLast(`Boat ${b.name}`, [b]) ??
+    lines(`Boat ${b.name}, on no work item`, `Boat state: ${b.glance?.working ? "working" : b.state}`, `Started by ${by}`, pr && `Pull request: ${pr.url}`, b.createdAt && `Launched ${utc(b.createdAt)}`);
   const l = clip(b.name, MAX.item);
   if (b.glance?.working) return { l, r: "running", t, lc: "agent", rc: "run", s: "now", by };
   if (FAILED.has(b.state) || b.glance?.failed) return { l, r: "blocked: boat failed", t, lc: "agent", rc: "none", s: "now", by };
@@ -377,7 +392,7 @@ export function buildTree(raw: TreeInput): Tree {
         branchOf(o, item.group).items.push({
           l: clip(b.name, MAX.item),
           r: "running",
-          t: lines(`Boat ${b.name} is working on after ${item.title} (${item.id}) was done`, `Started by ${byOf(b)}`, b.glance?.reason && `Latest: ${b.glance.reason}`),
+          t: saidLast(`${b.name}, after ${item.title}`, [b]) ?? lines(`Boat ${b.name} is working on after ${item.title} (${item.id}) was done`, `Started by ${byOf(b)}`),
           lc: "agent",
           rc: "run",
           s: "now",
