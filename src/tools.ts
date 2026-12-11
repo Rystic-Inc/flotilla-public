@@ -534,7 +534,7 @@ async function launchOnItem<T>(fleet: Fleet, a: { name?: unknown; item?: unknown
 
 const itemShape = {
   title: z.string().describe("What will exist when it is done, in a few words"),
-  group: z.string().optional().describe("The branch of the plan it sits on, e.g. \"Checkout\" (defaults to its title)"),
+  group: z.string().optional().describe("The branch of the plan it sits on, named by what the work is: for a ticket, the parent ticket's name, e.g. \"Flotilla UI update\", not its id (defaults to its title)"),
   goal: z.string().optional().describe("The goal it serves"),
   notes: z.string().optional(),
   after: z.array(z.string()).optional().describe("Ids of the work items it waits for; while one is not done and no boat works on it, it shows as waiting for them, not as waiting on the person"),

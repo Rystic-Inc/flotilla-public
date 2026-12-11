@@ -84,7 +84,10 @@ details.keybox .legend { margin-top: 10px; }
 .outline summary { cursor: pointer; color: var(--soft); }
 .outline pre { font-family: var(--mono); font-size: 12px; overflow-x: auto; margin: 8px 0 0; }
 .tree .fold { cursor: pointer; }
-#tip { position: fixed; z-index: 10; max-width: 420px; padding: 6px 8px; background: var(--paper); color: var(--ink); border: 1px solid var(--ink); font-family: var(--mono); font-size: 12px; line-height: 1.4; white-space: pre-wrap; pointer-events: none; }
+#tip { position: fixed; z-index: 10; max-width: 460px; padding: 8px 10px; background: var(--paper); color: var(--ink); border: 1px solid var(--ink); font-family: var(--mono); font-size: 12px; line-height: 1.45; pointer-events: none; }
+#tip .head { font-weight: 700; margin-bottom: 4px; padding-bottom: 4px; border-bottom: 1px solid var(--ink); white-space: normal; }
+#tip .row { white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 1.5em; text-indent: -1.5em; }
+#tip .tk { color: var(--soft); }
 #tip[hidden] { display: none; }
 .tree text.by { font-size: 8.5px; fill: var(--soft); }
 .tree .bycell text { font-size: 9.5px; fill: var(--soft); }
@@ -452,10 +455,23 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
     var tip = document.getElementById("tip"), holder = document.getElementById("tree"), shownFor = null;
     if (!tip || !holder || !holder.addEventListener || typeof window === "undefined") return;
     function at(g, x, y) {
-      tip.textContent = g.getAttribute("data-tip"); tip.hidden = false; shownFor = g;
+      fill(g.getAttribute("data-tip")); tip.hidden = false; shownFor = g;
       var w = tip.offsetWidth, h = tip.offsetHeight;
       tip.style.left = Math.max(4, Math.min(x + 12, window.innerWidth - w - 4)) + "px";
       tip.style.top = (y + 16 + h > window.innerHeight ? y - h - 8 : y + 16) + "px";
+    }
+    // First line is the name, as a heading; each later line a row, its "Label:" in the soft ink.
+    function fill(text) {
+      tip.textContent = "";
+      str(text).split("\n").forEach(function (line, i) {
+        var d = document.createElement("div");
+        if (i === 0) { d.className = "head"; d.textContent = line; tip.appendChild(d); return; }
+        d.className = "row";
+        var m = /^([A-Z][A-Za-z ]{0,24}?):\s(.*)$/.exec(line);
+        if (m) { var k = document.createElement("span"); k.className = "tk"; k.textContent = m[1] + ": "; d.appendChild(k); d.appendChild(document.createTextNode(m[2])); }
+        else d.textContent = line;
+        tip.appendChild(d);
+      });
     }
     function hide() { tip.hidden = true; shownFor = null; }
     function find(e) { var n = e.target; return n && n.closest ? n.closest("g[data-tip]") : null; }

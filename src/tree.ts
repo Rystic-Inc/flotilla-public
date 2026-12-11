@@ -112,8 +112,8 @@ export interface TreeInput {
   person?: string;
 }
 
-// Column widths of the page, in characters (DISPLAY-RULES.md).
-const MAX = { agent: 28, goal: 34, branch: 32, item: 26 };
+// Longest names sent, in characters (DISPLAY-RULES.md); the page cuts each to the width its box is drawn at.
+const MAX = { agent: 28, goal: 34, branch: 80, item: 80 };
 const GONE = new Set(["stopped", "archived", "deleted"]);
 const FAILED = new Set(["failed", "error"]);
 const BY_HAND = "by-hand";

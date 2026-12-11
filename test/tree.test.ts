@@ -148,13 +148,13 @@ test("names are cut to the page's columns, and the whole name stays in the hover
   const tree = buildTree({
     coordinators: [{ ...coord, goal: { text: "A goal far longer than thirty-four characters" } }],
     boats: [],
-    items: [item({ title: "A very long work item title, longer than its column", group: "A branch name that is long enough to cut", state: "now" })],
+    items: [item({ title: "A very long work item title, longer than its column and longer than eighty characters", group: "A branch name that is long enough to cut, being longer than eighty characters in all", state: "now" })],
   });
   const it = items(tree)[0];
-  assert.ok(it.l.length <= 26 && it.l.endsWith("…"), it.l);
-  assert.ok(tree.owners[0].branches[0].label.length <= 32);
+  assert.ok(it.l.length <= 80 && it.l.endsWith("…"), it.l);
+  assert.ok(tree.owners[0].branches[0].label.length <= 80);
   assert.ok(tree.owners[0].goals[0].label.length <= 34);
-  assert.match(it.t, /^A very long work item title, longer than its column\n/);
+  assert.match(it.t, /^A very long work item title, longer than its column and longer than eighty characters\n/);
 });
 
 test("secrets are redacted from the tree and from the saved page", () => {
