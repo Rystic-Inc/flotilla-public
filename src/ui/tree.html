@@ -4,94 +4,47 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Work tree</title>
 <!-- The work-tree skill's page (docs/work-tree/template.html), reading flotilla's /api/tree instead of a Claude Artifact database. Rules: docs/work-tree/DISPLAY-RULES.md. -->
+<!-- style.css -->
 <style>
-/* Layout: one column. Count line, legend, then one left-to-right tree: person, goal, agent on its Boat box, state (Done, Now, Waiting, On you, Left), branch, ticket or run, pull request or result, and who started the row's boats. Agents that serve one goal sit under one goal box; an agent with no goal hangs straight off the person. Each agent names who started it under its box. */
-:root {
-  --paper: #ffffff;
-  --ink: #000000;
-  --soft: #555555;
-  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
-}
-:root, :root[data-theme="dark"] { color-scheme: light; }
-
+/* Layout: one column. Count line, legend, then one left-to-right tree: person, goal, agent on its Boat box, state (Done, Now, Waiting, On you, Left), branch, ticket or run, pull request or result, and who started the row's boats. Agents that serve one goal sit under one goal box; an agent with no goal hangs straight off the person. Each agent names who started it under its box. Colours, fonts, the boxes and their motion are the style sheet's (src/ui/style.css); this is the page's layout. */
 body {
-  background: var(--paper);
-  color: var(--ink);
-  font-family: var(--sans);
-  font-size: 15px;
-  line-height: 1.45;
+  font-size: var(--t-body);
   padding-block: 32px 48px;
   padding-left: max(16px, env(safe-area-inset-left, 0px));
   padding-right: max(16px, env(safe-area-inset-right, 0px));
 }
 main { max-width: 1540px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
-h1 { font-size: 44px; font-weight: 800; line-height: 1.05; letter-spacing: -0.01em; margin: 0; text-wrap: balance; overflow-wrap: anywhere; }
+h1 { font-size: var(--t-title); font-weight: 800; line-height: 1.05; letter-spacing: -0.01em; margin: 0; text-wrap: balance; overflow-wrap: anywhere; }
 p { margin: 0; max-width: 65ch; }
-h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--ink); }
+h2 { font-size: var(--t-body); font-weight: 600; margin: 0 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--ink); }
 section[hidden] { display: none; }
-.nums { display: flex; flex-wrap: wrap; gap: 8px 28px; margin-top: 14px; font-size: 14px; color: var(--soft); }
-.nums span { display: flex; align-items: baseline; gap: 8px; }
-.nums b { font-family: var(--mono); font-size: 20px; font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
+.nums { gap: 8px 28px; margin-top: 14px; font-size: 14px; }
 .updated { color: var(--soft); font-size: 14px; margin-top: 10px; }
 .needs[hidden] { display: none; }
-.needs b { display: block; font-size: 12px; letter-spacing: 0.08em; margin-bottom: 6px; }
+.needs b { display: block; font-size: 12px; letter-spacing: var(--caps-track); margin-bottom: 6px; }
 .needs ol { margin: 0; padding-left: 22px; font-size: 16px; }
 .needs li { margin: 3px 0; overflow-wrap: anywhere; }
 .bar { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: center; }
 details.keybox { font-size: 13px; }
 details.keybox summary { cursor: pointer; color: var(--soft); }
 details.keybox .legend { margin-top: 10px; }
+/* The key draws each box with the tree's own classes, so a swatch is the box it names. */
 .legend { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 13px; }
-.legend span { display: inline-flex; align-items: center; gap: 8px; }
-.key { display: inline-block; width: 28px; height: 14px; border: 1px solid var(--ink); }
-.key.person { background: var(--ink); }
-.key.none { border-style: dashed; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend svg { display: block; flex: none; }
 .tree { overflow-x: auto; }
 .tree svg { display: block; width: 100%; min-width: 1480px; height: auto; }
-.tree text { font-family: var(--mono); font-size: 10.5px; dominant-baseline: central; }
-.tree .col { font-family: var(--sans); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; fill: var(--soft); }
-.tree .edge { stroke: var(--ink); stroke-width: 1; fill: none; }
-.tree .agent rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; }
-.tree .agent text { fill: var(--ink); }
-.tree .person rect { fill: var(--ink); stroke: var(--ink); stroke-width: 1; }
-.tree .person text { fill: var(--paper); }
-.tree .none rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; stroke-dasharray: 3 3; }
-.tree .none text { fill: var(--soft); }
-.tree .wait rect { fill: var(--ink); stroke: var(--ink); stroke-width: 1; }
-.tree .wait .ring { fill: none; stroke: var(--ink); stroke-width: 1.5; }
-.tree .wait text { fill: var(--paper); font-weight: 700; }
-.tree .future { opacity: 0.35; }
-.tree .future rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; }
-.tree .future text { fill: var(--ink); }
-.key.wait { background: var(--ink); outline: 1.5px solid var(--ink); outline-offset: 2px; }
-.key.future { opacity: 0.35; }
-.tree .goal rect { fill: var(--paper); stroke: var(--ink); stroke-width: 2.5; }
-.tree .goal text { fill: var(--ink); font-weight: 700; }
-.tree .goalmet rect { fill: var(--ink); stroke: var(--ink); stroke-width: 2.5; }
-.tree .goalmet text { fill: var(--paper); font-weight: 700; }
-.key.goal { border-width: 2.5px; border-radius: 7px; }
-.key.goal.met { background: var(--ink); }
-.run rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; stroke-dasharray: 3 3; animation: march 0.9s linear infinite; }
-.tree .run text { fill: var(--ink); }
-.tree .flash rect { animation: flash 2.5s ease-out 1; }
-@keyframes march { to { stroke-dashoffset: -6; } }
-@keyframes flash { from { stroke-width: 4; } to { stroke-width: 1; } }
-@media (prefers-reduced-motion: reduce) { .run rect, .tree .flash rect { animation: none; } }
 .toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; user-select: none; }
-.toggle input { width: 16px; height: 16px; margin: 0; accent-color: var(--ink); }
+.toggle input { width: 16px; height: 16px; }
 .outline { font-size: 12px; }
 .outline summary { cursor: pointer; color: var(--soft); }
 .outline pre { font-family: var(--mono); font-size: 12px; overflow-x: auto; margin: 8px 0 0; }
-.tree .fold { cursor: pointer; }
-#tip { position: fixed; z-index: 10; max-width: 460px; padding: 8px 10px; background: var(--paper); color: var(--ink); border: 1px solid var(--ink); font-family: var(--mono); font-size: 12px; line-height: 1.45; pointer-events: none; }
+#tip { position: fixed; z-index: 10; max-width: 460px; padding: 8px 10px; background: var(--paper); color: var(--ink); border: 1px solid var(--ink); font-family: var(--mono); font-size: var(--t-data); line-height: 1.45; pointer-events: none; }
 #tip .head { font-weight: 700; margin-bottom: 4px; padding-bottom: 4px; border-bottom: 1px solid var(--ink); white-space: normal; }
 #tip .row { white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 1.5em; text-indent: -1.5em; }
 #tip .tk { color: var(--soft); }
 #tip[hidden] { display: none; }
-.tree text.by { font-size: 8.5px; fill: var(--soft); }
-.tree .bycell text { font-size: 9.5px; fill: var(--soft); }
-.tree .fold:hover rect { stroke-width: 2; }
+@media (max-width: 600px) { h1 { font-size: 32px; } }
 </style>
 
 <main>
@@ -106,14 +59,15 @@ details.keybox .legend { margin-top: 10px; }
   <label class="toggle"><input type="checkbox" id="hidemet">Hide met goals</label>
   <details class="keybox"><summary>Key</summary>
   <div class="legend">
-    <span><i class="key person"></i>Asked for or ruled by you</span>
-    <span><i class="key"></i>Done by an agent</span>
-    <span><i class="key wait"></i>Waiting on you</span>
-    <span><i class="key none"></i>Failed, open, or waiting but not on you</span>
-    <span><i class="key future"></i>Not started yet</span>
-    <span><i class="key goal"></i>Goal, not met yet</span>
-    <span><i class="key goal met"></i>Goal met</span>
-    <span><svg width="30" height="16" aria-hidden="true"><g class="run"><rect x="1" y="1" width="28" height="14"/></g></svg>Running now</span>
+    <span><svg width="44" height="24" viewBox="0 0 44 24" aria-hidden="true"><g class="person"><rect x="4" y="4" width="36" height="16"/></g></svg>Asked for or ruled by you</span>
+    <span><svg width="44" height="24" viewBox="0 0 44 24" aria-hidden="true"><g class="agent"><rect x="4" y="4" width="36" height="16"/></g></svg>Done by an agent</span>
+    <span><svg width="44" height="24" viewBox="0 0 44 24" aria-hidden="true"><g class="wait"><rect class="ring" x="1" y="1" width="42" height="22"/><rect x="4" y="4" width="36" height="16"/></g></svg>Waiting on you</span>
+    <span><svg width="44" height="24" viewBox="0 0 44 24" aria-hidden="true"><g class="fail"><rect x="4" y="4" width="36" height="16"/><rect class="cap" x="4" y="4" width="16" height="16"/><path class="glyph" d="M9 9l6 6M15 9l-6 6"/></g></svg>Failed</span>
+    <span><svg width="44" height="24" viewBox="0 0 44 24" aria-hidden="true"><g class="none"><rect x="4" y="4" width="36" height="16"/></g></svg>Open, or waiting but not on you</span>
+    <span><svg width="44" height="24" viewBox="0 0 44 24" aria-hidden="true"><g class="future"><rect x="4" y="4" width="36" height="16"/></g></svg>Not started yet</span>
+    <span><svg width="44" height="24" viewBox="0 0 44 24" aria-hidden="true"><g class="goal"><rect x="4" y="4" width="36" height="16" rx="8" ry="8"/></g></svg>Goal, not met yet</span>
+    <span><svg width="44" height="24" viewBox="0 0 44 24" aria-hidden="true"><g class="goalmet"><rect x="4" y="4" width="36" height="16" rx="8" ry="8"/><circle class="cap" cx="12" cy="12" r="8"/><path class="glyph" d="M8.6 12.2l2.4 2.6l4.4 -5.4"/></g></svg>Goal met</span>
+    <span><svg width="44" height="24" viewBox="0 0 44 24" aria-hidden="true"><g class="run"><rect x="4" y="4" width="36" height="16"/></g></svg>Running now</span>
   </div>
   </details>
   </div>
@@ -134,7 +88,7 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
   var COLS = ["Person", "Goal", "Agent", "State", "Branch", "Ticket or run", "Pull request"], BY_COL = "Started by";
   var STATES = [["done", "Done", "agent"], ["now", "Now", "run"], ["waiting", "Waiting", "none"], ["you", "On you", "wait"], ["left", "Left", "future"]];
   var rowH = 22, boxH = 16, gap = 14, ownerGap = 18, top = 30;
-  var STYLES = { person: 1, agent: 1, none: 1, run: 1, wait: 1, future: 1, goal: 1, goalmet: 1 };
+  var STYLES = { person: 1, agent: 1, none: 1, run: 1, wait: 1, future: 1, goal: 1, goalmet: 1, fail: 1 };
   var prev = null, lastRaw = null, opened = {};
   var DONE = { person: 1, agent: 1, goalmet: 1 };
   var box = document.getElementById("showdone");
@@ -318,11 +272,13 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
       var r = document.createElementNS(NS, "rect");
       r.setAttribute("x", X[col]); r.setAttribute("y", y - boxH / 2);
       r.setAttribute("width", W[col]); r.setAttribute("height", boxH);
-      if (k === "goal" || k === "goalmet") { r.setAttribute("rx", 8); r.setAttribute("ry", 8); }
+      if (k === "goal" || k === "goalmet") { r.setAttribute("rx", boxH / 2); r.setAttribute("ry", boxH / 2); }
+      // A failed box and a met goal carry a black cap at their left end, with a cross or a tick; the label starts after it.
+      var capped = k === "fail" || k === "goalmet", inset = capped ? boxH : 0;
       var t = document.createElementNS(NS, "text");
-      t.setAttribute("x", X[col] + 6); t.setAttribute("y", y + 0.5);
+      t.setAttribute("x", X[col] + inset + 6); t.setAttribute("y", y + 0.5);
       t.textContent = label;
-      t.setAttribute("data-max", W[col] - 10);
+      t.setAttribute("data-max", W[col] - 10 - inset);
       if (k === "wait") {
         var ring = document.createElementNS(NS, "rect");
         ring.setAttribute("class", "ring");
@@ -330,7 +286,23 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
         ring.setAttribute("width", W[col] + 6); ring.setAttribute("height", boxH + 6);
         g.appendChild(ring);
       }
-      g.appendChild(r); g.appendChild(t);
+      g.appendChild(r);
+      if (capped) {
+        // As drawn in the corrections of 2026-12-10: Failed has a square cap and a cross, Goal met a round cap and a tick.
+        var x0 = X[col], cap, glyph = document.createElementNS(NS, "path");
+        if (k === "fail") {
+          cap = document.createElementNS(NS, "rect");
+          cap.setAttribute("x", x0); cap.setAttribute("y", y - boxH / 2); cap.setAttribute("width", boxH); cap.setAttribute("height", boxH);
+          glyph.setAttribute("d", "M" + (x0 + 5) + " " + (y - 3) + "l6 6M" + (x0 + 11) + " " + (y - 3) + "l-6 6");
+        } else {
+          cap = document.createElementNS(NS, "circle");
+          cap.setAttribute("cx", x0 + boxH / 2); cap.setAttribute("cy", y); cap.setAttribute("r", boxH / 2);
+          glyph.setAttribute("d", "M" + (x0 + 4.6) + " " + (y + 0.2) + "l2.4 2.6l4.4 -5.4");
+        }
+        cap.setAttribute("class", "cap"); glyph.setAttribute("class", "glyph");
+        g.appendChild(cap); g.appendChild(glyph);
+      }
+      g.appendChild(t);
       // A line under the box, e.g. who started an agent.
       if (sub) {
         var s = document.createElementNS(NS, "text");

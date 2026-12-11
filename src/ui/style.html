@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flotilla style sheet</title>
+<!-- The style sheet, drawn in itself: served at /style with src/ui/style.css put in its head, the same CSS every Flotilla page is served with. Its specimens use the real classes; its "Full CSS" is that CSS as served. -->
+<!-- style.css -->
+<style>
+/* This page's layout: one column at 1540 max, sections under ruled h2s, as on the tree page. */
+body { padding: 32px 16px 48px; }
+main { max-width: 1540px; margin: 0 auto; display: flex; flex-direction: column; gap: 32px; }
+header, section { display: flex; flex-direction: column; gap: 14px; }
+h1 { font-size: var(--t-title); font-weight: 800; line-height: 1.05; letter-spacing: -0.01em; margin: 0; text-wrap: balance; }
+h2 { font-size: var(--t-body); font-weight: 600; margin: 0; padding-bottom: 6px; border-bottom: 1px solid var(--ink); }
+p { margin: 0; max-width: 75ch; }
+.lede, .updated { color: var(--soft); }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); gap: 16px; }
+.sw { border: 1px solid var(--ink); }
+.sw i { display: block; height: 64px; border-bottom: 1px solid var(--ink); }
+.sw div { padding: 8px 10px; font-size: var(--t-ui); }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 7px 10px 7px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { font-size: var(--t-caps); letter-spacing: var(--caps-track); text-transform: uppercase; color: var(--soft); font-weight: 600; border-bottom: 1px solid var(--ink); }
+td.n { font-family: var(--mono); text-align: right; white-space: nowrap; }
+.scroll { overflow-x: auto; }
+.spec { border: 1px solid var(--ink); padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.spec .rank { font-family: var(--mono); font-size: var(--t-data); color: var(--soft); }
+.spec svg { display: block; width: 100%; height: auto; }
+.spec p { font-size: var(--t-ui); color: var(--soft); }
+.spec p b { color: var(--ink); }
+.mini { overflow-x: auto; border: 1px solid var(--ink); padding: 12px 8px; }
+.mini svg { display: block; min-width: 1100px; width: 100%; height: auto; }
+.typo > div { display: flex; flex-wrap: wrap; gap: 4px 20px; align-items: baseline; padding: 8px 0; border-bottom: 1px solid var(--rule); }
+.typo span.m { font-family: var(--mono); font-size: var(--t-data); color: var(--soft); width: 260px; flex: none; }
+.parts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: 16px; }
+.part { border: 1px solid var(--ink); padding: 14px 12px; display: flex; flex-direction: column; gap: 12px; }
+.part .row { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: center; }
+.part > p { font-size: var(--t-ui); color: var(--soft); }
+.part .boat { border: 1px solid var(--ink); padding: 9px 10px; outline: 1px solid var(--ink); outline-offset: var(--sel-gap); margin: var(--sel-gap); }
+.part .boat b { font-family: var(--mono); font-size: var(--t-ui); }
+pre.css { font-family: var(--mono); font-size: var(--t-data); line-height: 1.5; border: 1px solid var(--ink); padding: 14px; overflow-x: auto; margin: 0; max-height: 640px; }
+button.copy { align-self: flex-start; min-height: 44px; padding: 10px 16px; }
+@media (max-width: 600px) { h1 { font-size: 34px; } .typo span.m { width: 100%; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Flotilla style sheet</h1>
+    <div class="nums" id="nums"><span><b>5</b>colours</span><span><b>2</b>font stacks</span><span><b>9</b>box states</span><span><b id="lines">–</b>lines of CSS</span></div>
+    <p class="updated">The style of every Flotilla screen: the work tree's, as extracted from <code>src/ui/tree.html</code> at 8a5b893, with Zach's corrections of 2026-12-10 and the rules for the board, dialogs, setup and sign-in. Every page is served with one CSS file, <code>src/ui/style.css</code>; this sheet is set in it.</p>
+  </header>
+
+  <section>
+    <h2>The rules</h2>
+    <ol>
+      <li>Light only. No dark palette.</li>
+      <li>Three tokens do the work: paper, ink and soft. A hairline grey separates rows.</li>
+      <li>Black fill means you: what you said, what waits on you, and the one button that acts for you.</li>
+      <li>Red is the only hue, and it only warns: a spend meter near or at its limit, and Stop.</li>
+      <li>Status uses the tree's boxes: marching dashes for working, black with a ring for on you, a cross cap for failed, a plain box for done.</li>
+      <li>Only goals are rounded. Everything else has square corners, a 1px ink border and no shadow.</li>
+      <li>Selection is a double rule, never a fill.</li>
+      <li>Data is mono (names, ids, dollars, models). Prose is sans.</li>
+      <li>On or off is a filled or hollow square, not a green or grey dot.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>The style at a glance</h2>
+    <div class="mini" id="mini"></div>
+    <p class="lede">Sample rows, drawn with the tree's real classes and geometry: person → goal → agent → state → branch → ticket → pull request.</p>
+  </section>
+
+  <section>
+    <h2>Colour tokens</h2>
+    <div class="grid">
+      <div class="sw"><i style="background:var(--paper)"></i><div><b>--paper</b> <code>#ffffff</code><br>Ground, inverse text, unfilled boxes</div></div>
+      <div class="sw"><i style="background:var(--ink)"></i><div><b>--ink</b> <code>#000000</code><br>Text, strokes, edges, filled boxes, the black button</div></div>
+      <div class="sw"><i style="background:var(--soft)"></i><div><b>--soft</b> <code>#555555</code><br>Labels, counts, "by" lines, empty boxes</div></div>
+      <div class="sw"><i style="background:var(--rule)"></i><div><b>--rule</b> <code>#d9d9d9</code><br>The hairline between rows, nothing else</div></div>
+      <div class="sw"><i style="background:var(--warn)"></i><div><b>--warn</b> <code>#c0392b</code><br>The only hue: a spend meter near or at its limit, and Stop</div></div>
+    </div>
+    <p class="lede">Light only: <code>color-scheme: light</code> is forced even under <code>data-theme="dark"</code>. Emphasis comes from fill, stroke weight, dashes, caps and opacity; red only warns.</p>
+  </section>
+
+  <section>
+    <h2>Type</h2>
+    <div class="typo">
+      <div><span class="m">h1 · sans 44/1.05 · 800 · −0.01em</span><span style="font-size:var(--t-title);font-weight:800;line-height:1.05;letter-spacing:-0.01em">Goal · Goal</span></div>
+      <div><span class="m">count · mono 20 · 500 · tabular</span><span class="nums"><span><b>117/122</b>done</span></span></div>
+      <div><span class="m">heading · sans 20 · 700</span><b style="font-size:var(--t-head)">Flotilla setup &amp; status</b></div>
+      <div><span class="m">body · sans 15/1.45</span><span>Show finished work</span></div>
+      <div><span class="m">h2 · sans 15 · 600 · ink rule</span><span style="font-weight:600">Section heading</span></div>
+      <div><span class="m">board · sans 13 · buttons 600</span><span style="font-size:var(--t-ui)">Tell rys-9976-seeder's agent…</span></div>
+      <div><span class="m">data · mono 12</span><span class="mono" style="font-size:var(--t-data)">claude · opus-5-5 · anthropic</span></div>
+      <div><span class="m">tooltip · mono 12/1.45</span><span class="mono" style="font-size:var(--t-data)">Goal: Seeded-mail ticket filed</span></div>
+      <div><span class="m">box label · mono 10.5</span><span class="mono" style="font-size:var(--t-box)">rys-9976-seeder</span></div>
+      <div><span class="m">column head · sans 10 · 600 · caps · 0.08em</span><span class="caps">Ticket or run</span></div>
+      <div><span class="m">by line · mono 8.5 · soft</span><span class="mono soft" style="font-size:8.5px">by zach</span></div>
+    </div>
+    <table><tr><th>Token</th><th>Stack</th></tr>
+      <tr><td><code>--sans</code></td><td><code>-apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif</code></td></tr>
+      <tr><td><code>--mono</code></td><td><code>ui-monospace, "SF Mono", Menlo, Consolas, monospace</code></td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2>Box states, loudest first</h2>
+    <p class="lede">What needs you outranks what broke, which outranks what is moving, which outranks everything that is fine.</p>
+    <div class="grid" id="states"></div>
+  </section>
+
+  <section>
+    <h2>On the other screens</h2>
+    <div class="parts">
+      <div class="part"><b>Buttons</b><div class="row"><button class="primary" type="button">+ New boat</button><button type="button">Accounts</button><button type="button" class="small">Refresh</button><button class="danger" type="button">Stop</button><button type="button" disabled>Interrupt</button></div><p>The one that acts for you is black; Stop is red; off is at 0.35.</p></div>
+      <div class="part"><b>Status</b><div class="row" id="chips"></div><p>A boat's status is a tree box, sized to its word.</p></div>
+      <div class="part"><b>Selection</b><div class="boat"><b>rys-9976-seeder</b></div><div class="row"><button type="button" class="opt">$5 / day</button><button type="button" class="opt on">No limit</button></div><p>A selected boat and a chosen option have the double rule, never a fill.</p></div>
+      <div class="part"><b>Tabs</b><div class="row"><button type="button" class="tab on">Activity</button><button type="button" class="tab">Relay</button><button type="button" class="tab">Usage</button></div><p>Soft words; the chosen one ink and bold, on a 2px rule.</p></div>
+      <div class="part"><b>On or off</b><div class="row"><span><i class="sq"></i> live</span><span><i class="sq off"></i> stopped</span><label><input type="checkbox" checked> Show finished work</label><label><input type="checkbox"> Hide met goals</label></div><p>A filled or a hollow square.</p></div>
+      <div class="part"><b>Spend meters</b><div class="meter"><div class="mhead"><span>Under the limit</span><span class="mval"><b>$6.00</b> of $25</span></div><div class="track"><div class="fill some" style="width:24%"></div></div></div><div class="meter warn"><div class="mhead"><span class="state">Near the limit</span><span class="mval"><b>$21.00</b> of $25</span></div><div class="track"><div class="fill some" style="width:84%"></div></div></div><div class="meter crit"><div class="mhead"><span class="state">Limit reached</span><span class="mval"><b>$25.00</b> of $25</span></div><div class="track"><div class="fill some" style="width:100%"></div></div></div></div>
+      <div class="part"><b>Something went wrong</b><div class="alert"><span class="cap cross" aria-hidden="true"></span><span class="grow">The boats list could not be read.</span><button type="button" class="small">Retry</button></div><p>The failed box: a heavy line and the cross cap.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Geometry</h2>
+    <div class="scroll"><table>
+      <tr><th>Measure</th><th style="text-align:right">Value</th><th>Use</th></tr>
+      <tr><td>Row height</td><td class="n">22</td><td>One item per row</td></tr>
+      <tr><td>Box height</td><td class="n">16</td><td>Every node box, and every status chip</td></tr>
+      <tr><td>Group gap</td><td class="n">14</td><td>Space after each agent's rows</td></tr>
+      <tr><td>Owner gap</td><td class="n">18</td><td>Space between agents</td></tr>
+      <tr><td>Label inset</td><td class="n">6 · 22</td><td>Text x from box left; 22 on a capped box (Failed, Goal met)</td></tr>
+      <tr><td>Cap</td><td class="n">16</td><td>Failed: a square, stroke 2, with a cross. Goal met: a circle r 8 with a tick. Glyphs 1.6</td></tr>
+      <tr><td>Elbow</td><td class="n">+9</td><td>Edge turns 9px after the parent's right side, then runs H-V-H</td></tr>
+      <tr><td>Goal corner</td><td class="n">rx 8</td><td>Only goals are rounded</td></tr>
+      <tr><td>Wait ring</td><td class="n">3 out · 1.5</td><td>Second rect 3px outside the box</td></tr>
+      <tr><td>Strokes</td><td class="n">1 · 1.5 · 2</td><td>1 for everything (and a met goal), 1.5 for a goal not met, 2 for failed, 2 on fold hover, 4 at a flash's start</td></tr>
+      <tr><td>Double rule</td><td class="n">1 · 2 out · 3 out</td><td>A chosen option 2px out, a selected boat 3px out</td></tr>
+      <tr><td>Canvas</td><td class="n">1480 · 1690</td><td>viewBox width; min-width 1480, scrolls sideways below</td></tr>
+      <tr><td>Page</td><td class="n">1540 · 24</td><td>main max-width, vertical gap between blocks</td></tr>
+    </table></div>
+    <div class="scroll"><table id="cols"><tr><th>Column</th><th style="text-align:right">x</th><th style="text-align:right">width</th></tr></table></div>
+  </section>
+
+  <section>
+    <h2>Motion</h2>
+    <p class="lede"><b style="color:var(--ink)">march</b>: a running box's 3-3 dashes move 6px every 0.9s, for as long as it runs. <b style="color:var(--ink)">flash</b>: a box whose content changed since the last redraw starts at stroke 4 and settles to its own stroke (1, 1.5 or 2) over 2.5s; a running box keeps marching while it flashes. Click the last two boxes under Box states to see it. Both stop under <code>prefers-reduced-motion</code>.</p>
+  </section>
+
+  <section>
+    <h2>Full CSS</h2>
+    <p class="lede"><code>src/ui/style.css</code>, as this page was served with it.</p>
+    <button class="copy primary" id="copy" type="button">Copy CSS</button>
+    <pre class="css" id="css">Open this page from a running flotilla (/style) to see its CSS here, or read src/ui/style.css.</pre>
+  </section>
+</main>
+<script>
+{
+  const NS = "http://www.w3.org/2000/svg";
+  // The tree's geometry (src/ui/tree.html).
+  const X = [8, 146, 412, 614, 748, 990, 1264, 1490], W = [120, 248, 184, 116, 224, 256, 208, 192];
+  const HEADS = ["Person", "Goal", "Agent", "State", "Branch", "Ticket or run", "Pull request", "Started by"];
+  const H = 16;
+  const mk = (tag, attrs, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; };
+  // One box, as the tree draws it.
+  function box(parent, k, x, y, w, label, sub) {
+    const kind = k.split(" ")[0];
+    const g = mk("g", { class: k }, parent);
+    if (kind === "wait") mk("rect", { class: "ring", x: x - 3, y: y - H / 2 - 3, width: w + 6, height: H + 6 }, g);
+    const r = mk("rect", { x, y: y - H / 2, width: w, height: H }, g);
+    if (kind === "goal" || kind === "goalmet") { r.setAttribute("rx", 8); r.setAttribute("ry", 8); }
+    let inset = 6;
+    if (kind === "fail") { mk("rect", { class: "cap", x, y: y - H / 2, width: H, height: H }, g); mk("path", { class: "glyph", d: `M${x + 5} ${y - 3}l6 6M${x + 11} ${y - 3}l-6 6` }, g); inset = 22; }
+    if (kind === "goalmet") { mk("circle", { class: "cap", cx: x + 8, cy: y, r: 8 }, g); mk("path", { class: "glyph", d: `M${x + 4.6} ${y + 0.2}l2.4 2.6l4.4 -5.4` }, g); inset = 22; }
+    mk("text", { x: x + inset, y: y + 0.5 }, g).textContent = label;
+    if (sub) mk("text", { class: "by", x: x + 2, y: y + H / 2 + 6 }, g).textContent = sub;
+    return g;
+  }
+  const edge = (p, c1, y1, c2, y2) => { const x1 = X[c1] + W[c1], m = x1 + 9; mk("path", { class: "edge", d: `M${x1} ${y1}H${m}V${y2}H${X[c2]}` }, p); };
+
+  // The style at a glance: a met goal folded, and an open goal with work in every state.
+  const svg = mk("svg", { viewBox: "0 0 1690 176", role: "img", "aria-label": "Sample work tree" });
+  const wrap = document.createElement("div"); wrap.className = "tree"; wrap.appendChild(svg);
+  document.getElementById("mini").appendChild(wrap);
+  HEADS.forEach((h, i) => { mk("text", { class: "col", x: X[i], y: 10 }, svg).textContent = h; });
+  const E = mk("g", {}, svg), N = mk("g", {}, svg);
+  box(N, "person", X[0], 92, W[0], "You");
+  edge(E, 0, 92, 1, 46); box(N, "goalmet", X[1], 46, W[1], "Seeded-mail ticket filed");
+  edge(E, 1, 46, 2, 46); box(N, "agent", X[2], 46, W[2], "Jetty", "by zach");
+  edge(E, 2, 46, 3, 46); box(N, "agent", X[3], 46, W[3], "Done");
+  edge(E, 3, 46, 4, 46); box(N, "agent", X[4], 46, W[4], "✓ 5 branches");
+  edge(E, 4, 46, 5, 46); box(N, "agent", X[5], 46, W[5], "✓ 11 done");
+  edge(E, 0, 92, 1, 92); box(N, "goal", X[1], 92, W[1], "Setup gaps fixed");
+  edge(E, 1, 92, 2, 92); box(N, "agent", X[2], 92, W[2], "Inlet", "by zach");
+  const ROWS = [
+    [92, "run", "Now", "run", "rys-9976-seeder", "agent", "RYS-9976 Seeder", "run", "running"],
+    [114, "none", "Waiting", "none", "rys-9895-gaps", "agent", "RYS-9895 Shipyard gaps", "fail", "#10361 failing"],
+    [136, "wait", "On you", "wait", "rys-9942-verify", "person", "RYS-9942 Verify mode", "wait", "your yes"],
+    [158, "future", "Left", "future", "Goal", "future", "Setup gaps fixed", "future", "not started"],
+  ];
+  for (const [y, sk, sl, bk, bl, tk, tl, pk, pl] of ROWS) {
+    edge(E, 2, 92, 3, y); box(N, sk, X[3], y, W[3], sl);
+    edge(E, 3, y, 4, y); box(N, bk, X[4], y, W[4], bl);
+    edge(E, 4, y, 5, y); box(N, tk, X[5], y, W[5], tl);
+    edge(E, 5, y, 6, y); box(N, pk, X[6], y, W[6], pl);
+    if (pk === "run") { const t = mk("g", { class: "bycell" }, N); mk("text", { x: X[7] + 2, y: y + 0.5 }, t).textContent = "zach"; }
+  }
+
+  // Box states, loudest first, then the flash.
+  const ST = [
+    ["wait", "On you", "Waiting on you", ".wait: ink fill, bold paper label, a ring 3 outside at 1.5"],
+    ["fail", "#10361 failing", "Failed", ".fail: stroke 2, a black cap with a cross, bold label. A boat that failed, or a check that fails with no chat on it"],
+    ["run", "running", "Running now", ".run: dashed 3 3, marching"],
+    ["goal", "Setup gaps fixed", "Goal, not met yet", ".goal: rx 8, stroke 1.5, label 600. Still the only rounded box"],
+    ["person", "You", "Asked for or ruled by you", ".person: ink fill, paper label"],
+    ["agent", "Done", "Done by an agent", ".agent: paper, 1px ink"],
+    ["goalmet", "Seeded-mail ticket filed", "Goal met", ".goalmet: a thin pill (stroke 1) with a black round cap and a tick"],
+    ["none", "#10369 open", "Open, or waiting but not on you", ".none: dashed 3 3, soft label"],
+    ["future", "Left", "Not started yet", ".future: at 0.35"],
+    ["goal flash", "Changed", "Content changed since the last redraw", ".flash: stroke 4, settling to the box's own (here 1.5) over 2.5s. Click to replay"],
+    ["run flash", "running", "A running box that changed", ".run.flash: flashes and keeps marching. Click to replay"],
+  ];
+  const host = document.getElementById("states");
+  ST.forEach(([k, label, meaning, rule], i) => {
+    const d = document.createElement("div"); d.className = "spec";
+    const rank = document.createElement("span"); rank.className = "rank"; rank.textContent = i < 9 ? String(i + 1).padStart(2, "0") : "motion";
+    const t = document.createElement("div"); t.className = "tree";
+    const s = mk("svg", { viewBox: "0 0 216 30", role: "img", "aria-label": meaning });
+    const g = box(s, k, 12, 15, 192, label);
+    t.appendChild(s);
+    const p = document.createElement("p"), b = document.createElement("b"), c = document.createElement("code");
+    b.textContent = meaning; c.textContent = rule;
+    p.append(b, document.createElement("br"), c);
+    d.append(rank, t, p); host.appendChild(d);
+    if (/flash/.test(k)) d.addEventListener("click", () => { g.classList.remove("flash"); void g.getBoundingClientRect(); g.classList.add("flash"); });
+  });
+
+  // Status chips, as the board draws them.
+  const chips = document.getElementById("chips");
+  for (const [k, label] of [["run", "Working"], ["wait", "On you"], ["fail", "Failed"], ["agent", "Done"], ["none", "Stopped"]]) {
+    const cap = k === "fail" || k === "goalmet", pad = k === "wait" ? 4 : 1, w = Math.ceil(label.length * 6.4) + (cap ? 30 : 13);
+    const s = mk("svg", { class: "chip", width: w + pad * 2, height: H + pad * 2, viewBox: `${-pad} ${-pad} ${w + pad * 2} ${H + pad * 2}`, role: "img", "aria-label": label });
+    box(s, k, 0, H / 2, w, label);
+    chips.appendChild(s);
+  }
+
+  // Columns.
+  const ct = document.getElementById("cols");
+  HEADS.forEach((h, i) => { const tr = ct.insertRow(); tr.insertCell().textContent = h; const a = tr.insertCell(); a.className = "n"; a.textContent = X[i]; const b = tr.insertCell(); b.className = "n"; b.textContent = i === 7 ? "text, no box" : W[i]; });
+
+  // The CSS this page was served with.
+  const sheet = document.getElementById("style-sheet"), pre = document.getElementById("css");
+  const css = sheet ? sheet.textContent.trim() : "";
+  if (css) { pre.textContent = css; document.getElementById("lines").textContent = String(css.split("\n").length); }
+  document.getElementById("copy").addEventListener("click", async (e) => {
+    try { await navigator.clipboard.writeText(css); e.target.textContent = "Copied"; } catch { e.target.textContent = "Copy failed: select the text below"; }
+    setTimeout(() => { e.target.textContent = "Copy CSS"; }, 2000);
+  });
+}
+</script>
+</body>
+</html>

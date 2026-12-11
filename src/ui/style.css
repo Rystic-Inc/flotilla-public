@@ -1,0 +1,211 @@
+/*
+  Flotilla style sheet
+  ====================
+
+  One style for every Flotilla screen: the black-and-white style of the work tree (/tree), as
+  extracted from src/ui/tree.html at 8a5b893, with Zach's corrections of 2026-12-10 applied and
+  the rules for the other screens that came with them. Open /style on a running flotilla (or read
+  src/ui/style.html) for the sheet drawn in itself: tokens, type, every box state, geometry, motion
+  and this CSS.
+
+  This file is the style's one home. Every page (src/ui/index.html, src/ui/tree.html, the sign-in
+  page in src/ui/server.ts, a saved `flotilla tree --html`, and the specimen sheet src/ui/style.html)
+  has it put in its head where the page marks the place with a "style.css" comment (src/style.ts).
+  A page's own <style> is its layout, written in these tokens: no page holds a colour, a font or a
+  box state of its own.
+
+  The rules:
+    1. Light only. No dark palette.
+    2. Three tokens do the work: paper, ink and soft. A hairline grey (rule) separates rows.
+    3. Black fill means you: what you said, what waits on you, and the one button that acts for you.
+    4. Red is the only hue, and it only warns: a spend meter near or at its limit, and Stop.
+    5. Status uses the tree's boxes: marching dashes for working, black with a ring for on you,
+       a cross cap for failed, a plain box for done.
+    6. Only goals are rounded. Everything else has square corners, a 1px ink border and no shadow.
+    7. Selection is a double rule, never a fill: a second 1px line just outside the box.
+    8. Data is mono (names, ids, dollars, models). Prose is sans.
+    9. On or off is a filled or hollow square, not a green or grey dot.
+
+  Sections: 1 Tokens · 2 Base and controls · 3 Box states · 4 Screen parts · 5 Motion.
+*/
+
+
+/* 1. Tokens -----------------------------------------------------------------------------------
+   Colour: ink draws, paper is the ground, soft is secondary words and empty boxes, rule is the
+   hairline between rows and nothing else, warn is the one hue (a spend meter near or at its
+   limit, and Stop). Type: the sizes the screens use, in px. Geometry and motion: see sections 3
+   and 5. */
+:root {
+  --paper: #ffffff;
+  --ink: #000000;
+  --soft: #555555;
+  --rule: #d9d9d9;
+  --warn: #c0392b;
+
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+
+  --t-title: 44px;   /* the tree's h1: sans 44/1.05, 800, -0.01em */
+  --t-figure: 20px;  /* a count: mono 20, 500, tabular */
+  --t-head: 20px;    /* a screen's heading (setup) */
+  --t-body: 15px;    /* prose, and the tree's h2: sans 15/1.45 */
+  --t-ui: 13px;      /* the board: buttons, tabs, fields, messages */
+  --t-data: 12px;    /* mono data beside prose; tooltips */
+  --t-box: 10.5px;   /* a box label: mono 10.5 */
+  --t-caps: 10px;    /* a column or pane head: sans 10, 600, caps, 0.08em */
+  --caps-track: 0.08em;
+
+  --box-h: 16px;     /* every box */
+  --cap-w: 16px;     /* a cap: the box's height, square */
+  --ring-gap: 3px;   /* "on you": a second rect 3 outside the box, stroke 1.5 */
+  --rule-gap: 2px;   /* a chosen option's double rule: 2 outside */
+  --sel-gap: 3px;    /* a selected boat's double rule: 3 outside */
+
+  --march: 0.9s;
+  --flash: 2.5s;
+
+  color-scheme: light;
+}
+:root[data-theme="dark"] { color-scheme: light; }
+
+
+/* 2. Base and controls ------------------------------------------------------------------------ */
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { background: var(--paper); }
+body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--sans); font-size: var(--t-body); line-height: 1.45; }
+a { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
+a:hover { text-decoration-thickness: 2px; }
+code, pre, kbd { font-family: var(--mono); font-size: var(--t-data); }
+.mono { font-family: var(--mono); }
+.soft { color: var(--soft); }
+.caps { font-size: var(--t-caps); font-weight: 600; letter-spacing: var(--caps-track); text-transform: uppercase; color: var(--soft); }
+::selection { background: var(--ink); color: var(--paper); }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+
+/* Buttons: square, 1px ink, sans 600. The one that acts for you is black (.primary). Stop is the
+   one red button (.danger). Off is drawn at the strength of a box not started yet. */
+button, input, select, textarea { font: inherit; color: var(--ink); background: var(--paper); border: 1px solid var(--ink); border-radius: 0; }
+button { font: 600 var(--t-ui) var(--sans); padding: 7px 12px; cursor: pointer; white-space: nowrap; }
+button.small { padding: 4px 8px; }
+button:not(:disabled):hover { text-decoration: underline; text-underline-offset: 2px; }
+button.primary { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+button.danger:not(:disabled) { color: var(--warn); border-color: var(--warn); }
+button:disabled { opacity: 0.35; cursor: default; }
+input, select, textarea { padding: 7px 10px; }
+input::placeholder, textarea::placeholder { color: var(--soft); font-family: var(--sans); opacity: 1; }
+/* A checkbox is on or off: a filled or a hollow square. */
+input[type="checkbox"] { appearance: none; -webkit-appearance: none; width: 13px; height: 13px; margin: 0; padding: 0; flex: none; border: 1px solid var(--ink); background: var(--paper); cursor: pointer; vertical-align: -2px; }
+input[type="checkbox"]:checked { background: var(--ink); }
+input[type="checkbox"]:disabled { opacity: 0.35; cursor: default; }
+
+
+/* 3. Box states ---------------------------------------------------------------------------------
+   The tree's boxes, by class, as src/tree.ts writes them on each row (DISPLAY-RULES.md). Loudest
+   first: what needs you outranks what broke, which outranks what is moving, which outranks
+   everything that is fine.
+
+     wait     On you       ink fill, bold paper label, a ring 3 outside at 1.5
+     fail     Failed       paper, stroke 2, a black cap with a cross; bold label
+     run      Running now  dashed 3 3, the dashes marching
+     goal     Goal         rx 8, stroke 1.5, label 600: still the only rounded box
+     person   You          ink fill, paper label
+     agent    Done         paper, 1px ink
+     goalmet  Goal met     thin pill (rx 8, stroke 1) with a black round cap and a tick
+     none     Open         dashed 3 3, soft label: open, or waiting but not on you
+     future   Not started  at 0.35
+
+   Geometry: a box is 16 high; a label starts 6 in, or 22 in on a capped box (fail, goalmet),
+   whose cap is the 16 at its left end. Rows are 22 apart. An edge turns 9 after its parent's
+   right side and runs H-V-H. Strokes: 1 for everything, 1.5 for a goal, 2 for failed, 2 on a
+   fold's hover, 4 at the start of a flash.
+
+   Drawn as SVG everywhere: the tree, its key, the status chips on the board (.chip, the same
+   boxes inline, sized to their label) and this sheet's specimens. */
+.tree text, .chip text { font-family: var(--mono); font-size: var(--t-box); dominant-baseline: central; }
+.chip { display: inline-block; vertical-align: middle; overflow: visible; flex: none; }
+.chip text { font-weight: 400; text-transform: none; letter-spacing: 0; }
+.tree .col { font-family: var(--sans); font-size: var(--t-caps); letter-spacing: var(--caps-track); text-transform: uppercase; fill: var(--soft); }
+.tree .edge { stroke: var(--ink); stroke-width: 1; fill: none; }
+.tree text.by { font-size: 8.5px; fill: var(--soft); }
+.tree .bycell text { font-size: 9.5px; fill: var(--soft); }
+
+svg .wait > rect { fill: var(--ink); stroke: var(--ink); stroke-width: 1; }
+svg .wait > .ring { fill: none; stroke: var(--ink); stroke-width: 1.5; }
+svg .wait > text { fill: var(--paper); font-weight: 700; }
+svg .fail > rect { fill: var(--paper); stroke: var(--ink); stroke-width: 2; }
+svg .fail > .cap { fill: var(--ink); stroke: var(--ink); stroke-width: 2; }
+svg .fail > text { fill: var(--ink); font-weight: 700; }
+svg .run > rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; stroke-dasharray: 3 3; animation: march var(--march) linear infinite; }
+svg .run > text { fill: var(--ink); }
+svg .goal > rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1.5; }
+svg .goal > text { fill: var(--ink); font-weight: 600; }
+svg .person > rect { fill: var(--ink); stroke: var(--ink); stroke-width: 1; }
+svg .person > text { fill: var(--paper); }
+svg .agent > rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; }
+svg .agent > text { fill: var(--ink); }
+svg .goalmet > rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; }
+svg .goalmet > .cap { fill: var(--ink); stroke: none; }
+svg .goalmet > text { fill: var(--ink); }
+svg .none > rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; stroke-dasharray: 3 3; }
+svg .none > text { fill: var(--soft); }
+svg .future { opacity: 0.35; }
+svg .future > rect { fill: var(--paper); stroke: var(--ink); stroke-width: 1; }
+svg .future > text { fill: var(--ink); }
+svg .glyph { fill: none; stroke: var(--paper); stroke-width: 1.6; }
+.tree .fold { cursor: pointer; }
+.tree .fold:hover > rect { stroke-width: 2; }
+
+
+/* 4. Screen parts ------------------------------------------------------------------------------ */
+/* A cap in a page (an alert, a failed message): the failed box's black square with a cross. */
+.cap.cross { position: relative; display: inline-block; flex: none; width: var(--cap-w); height: var(--cap-w); background: var(--ink); vertical-align: middle; }
+.cap.cross::before, .cap.cross::after { content: ""; position: absolute; left: 50%; top: 50%; width: 9px; height: 1.6px; background: var(--paper); transform: translate(-50%, -50%) rotate(45deg); }
+.cap.cross::after { transform: translate(-50%, -50%) rotate(-45deg); }
+/* On or off: a filled or a hollow 8px square. */
+.sq, .mark.live, .mark.off { display: inline-block; flex: none; width: 8px; height: 8px; border: 1px solid var(--ink); background: var(--ink); font-size: 0; vertical-align: 0; }
+.sq.off, .mark.off { background: var(--paper); }
+/* Tabs: soft words; the chosen one is ink, bold, on a 2px rule. */
+.tab { border: 0; background: none; padding: 2px 0; font: 400 var(--t-ui) var(--sans); color: var(--soft); }
+.tab.on { color: var(--ink); font-weight: 700; border-bottom: 2px solid var(--ink); }
+.tab:not(:disabled):hover { color: var(--ink); text-decoration: none; }
+/* A chosen option: bold, with the double rule. */
+.opt { font: 400 var(--t-data) var(--mono); padding: 5px 10px; }
+.opt.on, .opt.sel { font-weight: 700; outline: 1px solid var(--ink); outline-offset: var(--rule-gap); }
+/* Counts, as in the tree's header: a mono figure, then its words in soft. */
+.nums { display: flex; flex-wrap: wrap; gap: 8px 32px; color: var(--soft); }
+.nums span { display: flex; align-items: baseline; gap: 8px; }
+.nums b { font-family: var(--mono); font-size: var(--t-figure); font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
+/* A spend meter: an ink bar in a 1px ink track; near or at its limit, red, with its state in words. */
+.meter { display: flex; flex-direction: column; gap: 5px; }
+.meter .mhead { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: var(--t-ui); }
+.meter .mval { font-family: var(--mono); font-size: var(--t-data); color: var(--soft); text-align: right; }
+.meter .mval b { color: var(--ink); font-weight: 600; }
+.meter .track { height: 10px; border: 1px solid var(--ink); background: var(--paper); }
+.meter .fill { height: 100%; background: var(--ink); }
+.meter .fill.some { min-width: 3px; }
+.meter.warn .track, .meter.crit .track { border-color: var(--warn); }
+.meter.warn .fill, .meter.crit .fill { background: var(--warn); }
+.meter.warn .state, .meter.crit .state, .meter .mark { color: var(--warn); font-weight: 700; }
+/* A floating panel (popover, dialog, hover label): paper, 1px ink, no shadow. */
+dialog { background: var(--paper); color: var(--ink); border: 1px solid var(--ink); border-radius: 0; }
+dialog::backdrop { background: color-mix(in srgb, var(--paper) 80%, transparent); }
+/* Something went wrong: the failed box, with its cross cap. */
+.alert { display: flex; gap: 8px; align-items: flex-start; padding: 0 8px 0 0; border: 2px solid var(--ink); background: var(--paper); color: var(--ink); overflow-wrap: anywhere; }
+.alert > .cap { align-self: stretch; height: auto; min-height: var(--cap-w); }
+.alert > .grow { padding: 6px 0; }
+.alert > button { margin: 4px 0; }
+
+
+/* 5. Motion -----------------------------------------------------------------------------------
+   march: a running box's 3-3 dashes move 6px every 0.9s, for as long as it runs.
+   flash: a box whose content changed since the last redraw starts at stroke 4 and settles to its
+   own stroke over 2.5s (the animation names no end, so it ends at the box's own rule), and a
+   running box keeps marching while it flashes. Both stop under prefers-reduced-motion. */
+@keyframes march { to { stroke-dashoffset: -6; } }
+@keyframes flash { from { stroke-width: 4; } }
+.tree .flash rect { animation: flash var(--flash) ease-out 1; }
+.tree .run.flash rect { animation: flash var(--flash) ease-out 1, march var(--march) linear infinite; }
+@media (prefers-reduced-motion: reduce) {
+  svg .run > rect, .tree .flash rect, .tree .run.flash rect { animation: none; }
+}

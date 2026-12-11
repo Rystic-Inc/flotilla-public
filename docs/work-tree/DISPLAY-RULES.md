@@ -34,15 +34,18 @@ An item is `{l, r, t, lc, rc, s}`.
 |---|---|---|
 | done | `✓ #N merged` | `agent` |
 | done | `✓ done` (no pull request) | `agent` |
-| now | `#N checks`, `#N green`, `#N failing`, `#N draft` | `run` if a chat is on it, else `none` |
+| now | `#N checks`, `#N green`, `#N draft` | `run` if a chat is on it, else `none` |
+| now | `#N failing` | `run` if a chat is on it, else `fail` |
 | now | `running` (chat working, no pull request yet) | `run` |
-| now | `blocked: <two words>` | `none` |
-| waiting | `#N failing` (a check fails and no chat is on it) | `none` |
+| now | `blocked: boat failed` (a boat on it failed) | `fail` |
+| now | `blocked: <two words>` (anything else) | `none` |
+| waiting | `#N failing` (a check fails and no chat is on it) | `fail` |
 | waiting | `after #N`, `after 1 item`, `after N items` (the items it waits for are not done) | `none` |
 | waiting | `waiting: <two words>` | `none` |
 | you | `your yes` or `your hands` | `wait` |
 | left | `not started` | `future` |
 
+   `fail` is the Failed box (`src/ui/style.css`): a heavy outline with a black cap and a cross. It is for what broke with no one on it, so it is never drawn while a chat works on the item.
 6. **`t`** (hover) carries everything else: ticket number and full title, what happened, wave, who merged, and times in UTC. For `you` it says exactly what the person must do. No times, counts or sentences in `l` or `r`.
 7. **The goal is the last item under Left**, in a branch named "Goal": `l` is the end step ("Released", "Site merges"), `r` is `not started`. When the goal is met, the item becomes `done` and the goal's `cls` becomes `goalmet`. In flotilla it is the coordinator's own work item in the group "Goal", drawn once. It is drawn once per goal, not once per agent, on the goal's last agent, so it ends the goal's box: when several agents of the goal each keep one, it is one row, the one furthest from done (one waiting on the person first), so it reads done only when every one is, and its hover names each agent's; when no agent of the goal made one, flotilla draws a stand-in.
 8. Several pull requests for one ticket: `r` shows the one that decides its state; the rest go in the hover.
