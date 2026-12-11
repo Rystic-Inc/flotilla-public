@@ -13,7 +13,7 @@ import { parseCatalog } from "../src/catalog.ts";
 import { defaultConfig } from "../src/config.ts";
 import { Fleet, type BoatInfo } from "../src/fleet.ts";
 import { serveUi } from "../src/ui/server.ts";
-import { withStyle } from "../src/style.ts";
+import { faviconLinks, withStyle } from "../src/style.ts";
 import { WorkStore } from "../src/work.ts";
 
 const CATALOG = parseCatalog(JSON.parse(readFileSync(new URL("./fixtures/provider-models.json", import.meta.url), "utf8")));
@@ -297,7 +297,11 @@ test("the page loads nothing from outside itself, as its content security policy
   const served = withStyle(PAGE);
   assert.ok(served.includes("--paper:"), "the style sheet is in the page");
   const head = served.slice(0, served.indexOf("<script>"));
-  assert.equal(/<link\b|<script[^>]+src=/i.test(served), false);
+  assert.equal(/<script[^>]+src=/i.test(served), false);
+  // The only links are the favicons (src/style.ts), from this server or from the page itself: no style sheet or script.
+  const links = [...served.matchAll(/<link\b[^>]*>/gi)].map((m) => m[0]);
+  assert.deepEqual(links, faviconLinks().split("\n"));
+  for (const l of links) assert.match(l, /^<link rel="(?:icon|apple-touch-icon)" href="(?:\/[a-z-]+\.(?:ico|png)"|data:image\/svg\+xml;base64,[A-Za-z0-9+/=]+")/);
   // Up to the script: the styles and the markup.
   assert.equal(/@import|url\(|\ssrc="(?!data:)/i.test(head), false);
   assert.equal(/\son[a-z]+="/i.test(head), false, "an inline event handler attribute");

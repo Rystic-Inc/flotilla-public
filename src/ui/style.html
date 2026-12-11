@@ -41,12 +41,24 @@ td.n { font-family: var(--mono); text-align: right; white-space: nowrap; }
 .part .boat b { font-family: var(--mono); font-size: var(--t-ui); }
 pre.css { font-family: var(--mono); font-size: var(--t-data); line-height: 1.5; border: 1px solid var(--ink); padding: 14px; overflow-x: auto; margin: 0; max-height: 640px; }
 button.copy { align-self: flex-start; min-height: 44px; padding: 10px 16px; }
+header > .lockup { align-self: flex-start; margin-bottom: 8px; }
+.logos { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 16px; align-items: start; }
+.logo { border: 1px solid var(--ink); padding: 14px 12px; display: flex; flex-direction: column; gap: 14px; }
+.logo .rank { font-family: var(--mono); font-size: var(--t-data); color: var(--soft); }
+.logo .at20 .lockup { font-size: var(--t-head); }
+.logo .at44 .lockup { font-size: var(--t-title); }
+.logo .row { display: flex; gap: 16px; align-items: center; }
+.logo .row img { display: block; }
+.logo p { font-size: var(--t-ui); color: var(--soft); }
+.logo.rev { background: var(--ink); color: var(--paper); }
+.logo.rev .rank, .logo.rev .lockup { color: var(--paper); }
 @media (max-width: 600px) { h1 { font-size: 34px; } .typo span.m { width: 100%; } }
 </style>
 </head>
 <body>
 <main>
   <header>
+    <!-- lockup -->
     <h1>Flotilla style sheet</h1>
     <div class="nums" id="nums"><span><b>5</b>colours</span><span><b>2</b>font stacks</span><span><b>9</b>box states</span><span><b id="lines">–</b>lines of CSS</span></div>
     <p class="updated">The style of every Flotilla screen: the work tree's, as extracted from <code>src/ui/tree.html</code> at 8a5b893, with Zach's corrections of 2026-12-10 and the rules for the board, dialogs, setup and sign-in. Every page is served with one CSS file, <code>src/ui/style.css</code>; this sheet is set in it.</p>
@@ -104,6 +116,18 @@ button.copy { align-self: flex-start; min-height: 44px; padding: 10px 16px; }
       <tr><td><code>--sans</code></td><td><code>-apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif</code></td></tr>
       <tr><td><code>--mono</code></td><td><code>ui-monospace, "SF Mono", Menlo, Consolas, monospace</code></td></tr>
     </table>
+  </section>
+
+  <section>
+    <h2>Logo</h2>
+    <p class="lede">The F1 formation mark: five square boxes in a V pointing right, the lead one filled and the other four outlined, in black and white only. The lockup is the mark, then <code>flotilla</code> in mono 700 at -0.03em, the mark 1.4 times the word's size. It sits top left on the board, the tree, setup and sign-in, and every page has the mark as its favicon. The files are in <code>src/ui/logo/</code>.</p>
+    <div class="logos">
+      <div class="logo"><span class="rank">top of a screen · mono 16</span><div><!-- lockup --></div></div>
+      <div class="logo"><span class="rank">sign-in · mono 20</span><div class="at20"><!-- lockup --></div></div>
+      <div class="logo rev"><span class="rank">reversed, on ink</span><div class="at20"><!-- lockup --></div></div>
+      <div class="logo"><span class="rank">favicon · 64, 32 and 16</span><div class="row"><img src="/favicon.svg" width="64" height="64" alt=""><img src="/favicon.svg" width="32" height="32" alt=""><img src="/favicon.svg" width="16" height="16" alt=""></div><p>The outlined boxes blur at 16 px, so the 16 px favicon fills all five boxes. At any larger size it is the mark as drawn.</p></div>
+      <div class="logo"><span class="rank">large · mono 44</span><div class="at44"><!-- lockup --></div></div>
+    </div>
   </section>
 
   <section>
