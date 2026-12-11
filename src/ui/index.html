@@ -10,7 +10,8 @@
      fonts, buttons, the status boxes, tabs, options, meters and motion are the style sheet's (src/ui/style.css). */
   body { height:100vh; display:grid; grid-template-rows:auto 1fr; grid-template-columns:minmax(0,1fr); font-size:var(--t-ui); }
   header { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--ink); }
-  header h1 { font-size:16px; font-weight:800; margin:0 4px 0 0; }
+  /* The lockup, top left (the style sheet's .lockup). */
+  header h1 { display:flex; margin:0 6px 0 0; }
   main { display:grid; grid-template-columns:clamp(220px,18vw,280px) minmax(0,1fr) clamp(320px,26vw,400px); min-height:0; }
   section { display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--ink); }
   section:last-child { border-right:0; }
@@ -127,7 +128,7 @@
   .thumb button.rm { position:absolute; top:0; right:0; width:18px; height:18px; padding:0; border:0; background:var(--ink); color:var(--paper); font-size:var(--t-data); line-height:18px; text-align:center; }
   .composer-err { padding:6px 14px 0; font-size:var(--t-data); font-weight:700; }
 
-  /* The header: New boat, the one line of news, today's spend, Accounts and Setup (its square on once set up). */
+  /* The header: the lockup, New boat, the one line of news, today's spend, Accounts and Setup (its square on once set up). */
   .newboat { position:relative; flex:none; }
   #status { flex:1 1 0; min-width:0; display:flex; align-items:center; gap:6px; color:var(--soft); }
   #status .st-text { border:0; background:none; padding:0; font:inherit; color:inherit; text-align:left; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -289,11 +290,15 @@
     .setup-head { flex-wrap:wrap; }
     .check-item { grid-template-columns:16px minmax(0,1fr); } .check-item > .grow { grid-column:2; }
   }
+  /* A narrow phone: the lockup has the top row to itself, and the buttons keep the next one together. */
+  @media (max-width: 480px) {
+    header h1 { flex-basis:100%; }
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>Flotilla</h1>
+  <h1><!-- lockup --></h1>
   <div class="newboat" id="newBoat">
     <button class="primary" type="button" id="newBoatBtn" aria-haspopup="dialog" aria-expanded="false" aria-controls="launchPop" title="Launch a boat: a cloud sandbox running one coding agent">+ New boat</button>
     <div class="pop" id="launchPop" role="dialog" aria-label="New boat" hidden>

@@ -10,7 +10,8 @@
 
   This file is the style's one home. Every page (src/ui/index.html, src/ui/tree.html, the sign-in
   page in src/ui/server.ts, a saved `flotilla tree --html`, and the specimen sheet src/ui/style.html)
-  has it put in its head where the page marks the place with a "style.css" comment (src/style.ts).
+  has it put in its head where the page marks the place with a "style.css" comment (src/style.ts),
+  with the favicons from src/ui/logo/ just before it.
   A page's own <style> is its layout, written in these tokens: no page holds a colour, a font or a
   box state of its own.
 
@@ -26,7 +27,7 @@
     8. Data is mono (names, ids, dollars, models). Prose is sans.
     9. On or off is a filled or hollow square, not a green or grey dot.
 
-  Sections: 1 Tokens · 2 Base and controls · 3 Box states · 4 Screen parts · 5 Motion.
+  Sections: 1 Tokens · 2 Base and controls · 3 Box states · 4 Screen parts (and the logo) · 5 Motion.
 */
 
 
@@ -53,6 +54,7 @@
   --t-data: 12px;    /* mono data beside prose; tooltips */
   --t-box: 10.5px;   /* a box label: mono 10.5 */
   --t-caps: 10px;    /* a column or pane head: sans 10, 600, caps, 0.08em */
+  --t-brand: 16px;   /* the lockup's word at the top of a screen: mono 16, 700, -0.03em */
   --caps-track: 0.08em;
 
   --box-h: 16px;     /* every box */
@@ -187,6 +189,13 @@ svg .glyph { fill: none; stroke: var(--paper); stroke-width: 1.6; }
 .meter.warn .track, .meter.crit .track { border-color: var(--warn); }
 .meter.warn .fill, .meter.crit .fill { background: var(--warn); }
 .meter.warn .state, .meter.crit .state, .meter .mark { color: var(--warn); font-weight: 700; }
+/* The logo (src/ui/logo/): the F1 formation mark, five square boxes in a V pointing right, the lead one filled
+   and the other four outlined. The lockup is the mark, then the word "flotilla" in mono 700 at -0.03em, the mark
+   1.4 times the word's size. It draws in the colour of its text: ink on paper, and paper on ink (reversed). A page
+   asks for it with a "lockup" comment (src/style.ts) and sets its size with font-size; it sits top left. */
+.lockup { display: inline-flex; align-items: center; gap: 0.35em; font: 700 var(--t-brand)/1 var(--mono); color: var(--ink); white-space: nowrap; }
+.lockup .logo-mark { display: block; flex: none; width: 1.4em; height: 1.4em; }
+.lockup .word { letter-spacing: -0.03em; }
 /* A floating panel (popover, dialog, hover label): paper, 1px ink, no shadow. */
 dialog { background: var(--paper); color: var(--ink); border: 1px solid var(--ink); border-radius: 0; }
 dialog::backdrop { background: color-mix(in srgb, var(--paper) 80%, transparent); }

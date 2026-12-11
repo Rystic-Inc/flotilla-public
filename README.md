@@ -1,4 +1,9 @@
-# Flotilla
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="src/ui/logo/lockup-reversed.svg">
+    <img src="src/ui/logo/lockup.svg" alt="Flotilla" height="48">
+  </picture>
+</h1>
 
 Run a fleet of coding agents in cloud sandboxes from your laptop. A coordinator
 launches [Boat](https://boat.dev) sandboxes ("boats"), each running one coding

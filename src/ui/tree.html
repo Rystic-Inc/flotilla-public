@@ -6,7 +6,7 @@
 <!-- The work-tree skill's page (docs/work-tree/template.html), reading flotilla's /api/tree instead of a Claude Artifact database. Rules: docs/work-tree/DISPLAY-RULES.md. -->
 <!-- style.css -->
 <style>
-/* Layout: one column. Count line, legend, then one left-to-right tree: person, goal, agent on its Boat box, state (Done, Now, Waiting, On you, Left), branch, ticket or run, pull request or result, and who started the row's boats. Agents that serve one goal sit under one goal box; an agent with no goal hangs straight off the person. Each agent names who started it under its box. Colours, fonts, the boxes and their motion are the style sheet's (src/ui/style.css); this is the page's layout. */
+/* Layout: one column. The lockup, count line, legend, then one left-to-right tree: person, goal, agent on its Boat box, state (Done, Now, Waiting, On you, Left), branch, ticket or run, pull request or result, and who started the row's boats. Agents that serve one goal sit under one goal box; an agent with no goal hangs straight off the person. Each agent names who started it under its box. Colours, fonts, the boxes and their motion are the style sheet's (src/ui/style.css); this is the page's layout. */
 body {
   font-size: var(--t-body);
   padding-block: 32px 48px;
@@ -14,6 +14,8 @@ body {
   padding-right: max(16px, env(safe-area-inset-right, 0px));
 }
 main { max-width: 1540px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
+/* The lockup, top left above the heading (the style sheet's .lockup). */
+header > .lockup { display: flex; width: fit-content; margin-bottom: 22px; }
 h1 { font-size: var(--t-title); font-weight: 800; line-height: 1.05; letter-spacing: -0.01em; margin: 0; text-wrap: balance; overflow-wrap: anywhere; }
 p { margin: 0; max-width: 65ch; }
 h2 { font-size: var(--t-body); font-weight: 600; margin: 0 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--ink); }
@@ -49,6 +51,7 @@ details.keybox .legend { margin-top: 10px; }
 
 <main>
   <header>
+    <!-- lockup -->
     <h1 id="h1"></h1>
     <div class="nums" id="nums"></div>
     <p class="updated" id="updated">Connecting to live data</p>

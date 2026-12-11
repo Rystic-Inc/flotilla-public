@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" stroke="#000" stroke-width="3">
+  <style>
+    .lead { fill: #000; }
+    @media (max-width: 16px) { rect { fill: #000; } }
+    @media (prefers-color-scheme: dark) { svg { stroke: #fff; } .lead { fill: #fff; } }
+    @media (prefers-color-scheme: dark) and (max-width: 16px) { rect { fill: #fff; } }
+  </style>
+  <rect class="lead" x="47" y="26" width="12" height="12"/>
+  <rect x="29" y="14" width="12" height="12"/>
+  <rect x="29" y="38" width="12" height="12"/>
+  <rect x="11" y="2" width="12" height="12"/>
+  <rect x="11" y="50" width="12" height="12"/>
+</svg>

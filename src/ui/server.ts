@@ -65,7 +65,7 @@ import { WORK_SYNC_SECONDS, WorkTracker, type PrNews, type WorkTrackerOptions } 
 import { flotillaRevision } from "../version.ts";
 import { buildTree, treeHtml, type Tree, type TreeBoat } from "../tree.ts";
 import { treeViewToken } from "../remote.ts";
-import { withStyle } from "../style.ts";
+import { LOGO_DIR, withStyle } from "../style.ts";
 import { GOAL_GROUP, endGoalCommand, goalNotMet, openForGoal } from "../goal.ts";
 
 const PAGE = new URL("./index.html", import.meta.url);
@@ -615,6 +615,16 @@ const PAGE_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'uns
 const SESSION_COOKIE = "flotilla_session";
 /** The cookie of a browser signed in with a read-only tree link: it may view the work tree and nothing else. */
 const VIEW_COOKIE = "flotilla_view";
+/**
+ * The icons a browser asks for by name, from the logo's folder (src/ui/logo/). Anyone the host check lets in gets
+ * them, signed in or not, as the sign-in page shows them too; they hold nothing but the mark.
+ */
+const ICONS: Record<string, { file: string; type: string; csp: string }> = {
+  "/favicon.ico": { file: "favicon.ico", type: "image/x-icon", csp: "default-src 'none'" },
+  "/favicon.svg": { file: "favicon.svg", type: "image/svg+xml", csp: "default-src 'none'; style-src 'unsafe-inline'" },
+  "/apple-touch-icon.png": { file: "apple-touch-icon.png", type: "image/png", csp: "default-src 'none'" },
+};
+
 /** What a read-only tree link may read: the tree page, the tree, and its stream. */
 const TREE_VIEW_PATHS = new Set(["/tree", "/api/tree", "/api/tree/stream"]);
 
@@ -679,11 +689,12 @@ const LOGIN_PAGE = `<!doctype html>
 <title>Flotilla — Sign in</title>
 <!-- style.css -->
 <style>
-  /* The sign-in page's layout. Colours, fonts, controls and the failed box are the style sheet's (src/ui/style.css). */
+  /* The sign-in page's layout: the lockup at the top of the card, then the form. Colours, fonts, controls, the logo and the failed box are the style sheet's (src/ui/style.css). */
   body { display: flex; justify-content: center; align-items: flex-start; padding: 90px 16px; font-size: var(--t-ui); }
   main { width: 100%; max-width: 400px; padding: 22px; border: 1px solid var(--ink); }
   main, form { display: flex; flex-direction: column; gap: 12px; }
-  h1 { margin: 0; font-size: 18px; font-weight: 700; line-height: 1.2; }
+  h1 { display: flex; margin: 0 0 4px; }
+  h1 .lockup { font-size: var(--t-head); }
   p { margin: 0; color: var(--soft); }
   p code { color: var(--ink); }
   input { width: 100%; }
@@ -692,7 +703,7 @@ const LOGIN_PAGE = `<!doctype html>
 </head>
 <body>
 <main>
-  <h1>Flotilla</h1>
+  <h1><!-- lockup --></h1>
   <p>Enter the access token from <code>flotilla cloud open</code> to continue.</p>
   <form id="f">
     <input id="tok" type="password" placeholder="Access token" autocomplete="off" required>
@@ -1763,7 +1774,12 @@ export async function serveUi(
       if (req.method === "OPTIONS") return send(res, 403, { error: "cross-origin requests are not allowed" });
       if (req.method === "POST" && req.headers["x-flotilla"] !== "1") return send(res, 403, { error: "missing x-flotilla header" });
 
-      if (req.method === "GET" && path === "/favicon.ico") return void res.writeHead(204, SECURITY_HEADERS).end();
+      if ((req.method === "GET" || req.method === "HEAD") && Object.hasOwn(ICONS, path)) {
+        const icon = ICONS[path];
+        const bytes = readFileSync(new URL(icon.file, LOGO_DIR));
+        res.writeHead(200, { "content-type": icon.type, "content-length": String(bytes.length), "cache-control": "max-age=86400", "content-security-policy": icon.csp, ...SECURITY_HEADERS });
+        return void res.end(req.method === "HEAD" ? undefined : bytes);
+      }
 
       if (authToken) {
         const isHttps = publicUrl?.protocol === "https:" || req.headers["x-forwarded-proto"] === "https";
