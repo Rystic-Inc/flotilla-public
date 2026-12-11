@@ -1,8 +1,8 @@
 // What a page's browser tab is called. Run locally, each page keeps its own title ("Flotilla", "Work tree",
 // "Flotilla — Sign in", "Flotilla style sheet"). On a cloud home box, every tab is the box's name first, so
 // the box's tabs tell themselves apart from another box's and from a page run locally: the board is the
-// box's name alone ("zach-home"), and every other page is the name, a dash, and the page ("zach-home — Sign in",
-// "zach-home — Work tree", "zach-home — Style sheet"). The logo lockup at the top of a page stays as it is.
+// box's name alone ("zach-home"), as is the work tree, and every other page is the name, a dash, and the page
+// ("zach-home — Sign in", "zach-home — Style sheet"). The logo lockup at the top of a page stays as it is.
 
 /** The pages the server sends, as each is titled with no home box. */
 export const LOCAL_TITLES = {
@@ -15,7 +15,7 @@ export const LOCAL_TITLES = {
 export type PageName = keyof typeof LOCAL_TITLES;
 
 /** Each page on a home box, after the box's name and a dash; the board is the box's name alone. */
-const ON_BOX: Record<PageName, string> = { board: "", signIn: "Sign in", tree: "Work tree", style: "Style sheet" };
+const ON_BOX: Record<PageName, string> = { board: "", signIn: "Sign in", tree: "", style: "Style sheet" };
 
 /** A page's title: on a home box (`box`), the box's name and the page; else the page's own. */
 export function pageTitle(page: PageName, box?: string): string {
@@ -25,13 +25,13 @@ export function pageTitle(page: PageName, box?: string): string {
 }
 
 /**
- * The work tree's title, as its page sets it once it has the tree (src/ui/tree.html says it the same way): "Work
- * tree", or "Work tree: <heading>" when the heading is a goal, after the box's name on a home box.
+ * The work tree's title, as its page sets it once it has the tree (src/ui/tree.html says it the same way): on a
+ * home box, the box's name alone; run locally, "Work tree", or "Work tree: <heading>" when the heading is a goal.
  */
 export function treeTitle(h1?: string, box?: string): string {
-  const tree = h1 && h1 !== LOCAL_TITLES.tree ? `${LOCAL_TITLES.tree}: ${h1}` : LOCAL_TITLES.tree;
   const name = box?.trim();
-  return name ? `${name} — ${tree}` : tree;
+  if (name) return name;
+  return h1 && h1 !== LOCAL_TITLES.tree ? `${LOCAL_TITLES.tree}: ${h1}` : LOCAL_TITLES.tree;
 }
 
 /** Text as HTML puts it in an element or an attribute. */

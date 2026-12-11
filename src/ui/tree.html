@@ -480,9 +480,9 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
     var meta = (tree && tree.meta) || {};
     var D = { h1: meta.h1 || DATA.h1, counts: meta.counts, needs: meta.needs, person: meta.person, owners: (tree && tree.owners) || [] };
     if (at) updated = at;
-    // The tab: "Work tree", or "Work tree: <goal>"; on a cloud home box, after the box's name ("zach-home — Work tree"), as src/title.ts has it.
+    // The tab: on a cloud home box, the box's name alone ("zach-home"); locally "Work tree", or "Work tree: <goal>", as src/title.ts has it.
     var box = str(meta.box).trim();
-    document.title = (box ? box + " — " : "") + (D.h1 === DATA.h1 ? "Work tree" : "Work tree: " + D.h1);
+    document.title = box || (D.h1 === DATA.h1 ? "Work tree" : "Work tree: " + D.h1);
     try { render(D); status(); }
     catch (e) { updatedEl.textContent = "The page could not draw the tree: " + (e && e.message); }
   }

@@ -813,7 +813,7 @@ export interface UiOptions {
   authToken?: string;
   /**
    * The cloud home box this page runs on (`zach-home`; `homeBoxName` in src/cloud.ts), which every page's title
-   * starts with: "zach-home" on the board, "zach-home — Sign in", "zach-home — Work tree" (src/title.ts). Unset run
+   * starts with: "zach-home" on the board, "zach-home — Sign in", "zach-home" on the tree (src/title.ts). Unset run
    * locally, where the pages keep their own ("Flotilla"). Until a promise of it settles, pages are titled as unset.
    */
   box?: string | Promise<string | undefined>;
