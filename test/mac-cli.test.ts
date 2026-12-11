@@ -14,7 +14,8 @@ import { BoatClient } from "../src/boat.ts";
 import { CATALOG_URL, parseCatalog } from "../src/catalog.ts";
 import { defaultConfig, saveConfig, type CloudConfig } from "../src/config.ts";
 import { BoatPermissionError, Fleet } from "../src/fleet.ts";
-import { treeViewToken } from "../src/remote.ts";
+import { coordinatorRequest, newCoordinator } from "../src/home-cli.ts";
+import { RemoteClient, treeViewToken } from "../src/remote.ts";
 import { serveUi } from "../src/ui/server.ts";
 import { WorkStore } from "../src/work.ts";
 
@@ -265,6 +266,84 @@ test("ask writes to a coordinator, prints its reply and ends when the turn ends;
     m.cleanup();
     await home.close();
   }
+});
+
+test("coordinator new makes a coordinator on the home box, prints its id, name and the ask to run; ls lists it; ask reaches it", async () => {
+  const home = await homeBox();
+  const m = mac(home.ui.url);
+  try {
+    const made = await m.run(["coordinator", "new", "--name", "checkout"]);
+    assert.equal(made.code, 0, made.stderr);
+    const [line, follow] = made.stdout.split("\n");
+    const id = /^([a-z0-9-]+)  checkout · local$/.exec(line)?.[1];
+    assert.ok(id, made.stdout);
+    assert.equal(follow, '  Give it its goal and work: flotilla ask checkout "…"');
+    const listed = ((await (await home.get("/api/coordinators")).json()) as any).coordinators as { id: string; name: string }[];
+    assert.deepEqual(listed.map((c) => c.name).sort(), [home.coordinator.name, "checkout"].sort());
+    assert.ok(listed.some((c) => c.id === id && c.name === "checkout"));
+
+    const json = await m.run(["coordinator", "new", "--json"]);
+    assert.equal(json.code, 0, json.stderr);
+    const created = JSON.parse(json.stdout);
+    assert.ok(created.id && created.name && created.id !== id);
+
+    const ls = await m.run(["coordinator", "ls"]);
+    assert.equal(ls.code, 0, ls.stderr);
+    assert.match(ls.stdout, new RegExp(`^${id}  checkout  idle$`, "m"));
+    assert.equal(ls.stdout.trim().split("\n").length, 3);
+    const lsJson = await m.run(["coordinator", "ls", "--json"]);
+    assert.equal(JSON.parse(lsJson.stdout).length, 3);
+
+    const ask = await m.run(["ask", "checkout", "Plan", "the", "checkout"]);
+    assert.equal(ask.code, 0, ask.stderr);
+    assert.equal(ask.stdout, "The checkout is planned as two items.\n");
+
+    const wrong = await m.run(["coordinator", "new", "--model", "opus"]);
+    assert.equal(wrong.code, 1);
+    assert.match(wrong.stderr, /--model is for a cloud coordinator: add --mode cloud/);
+    const bad = await m.run(["coordinator", "new", "--mode", "moon"]);
+    assert.equal(bad.code, 1);
+    assert.match(bad.stderr, /--mode must be local or cloud/);
+    const refused = await m.run(["coordinator", "new", "--account", "nobody"]);
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /a coordinator cannot run on nobody/);
+    const noSub = await m.run(["coordinator"]);
+    assert.equal(noSub.code, 1);
+    assert.match(noSub.stderr, /coordinator needs new or ls/);
+  } finally {
+    m.cleanup();
+    await home.close();
+  }
+});
+
+test("coordinator new --mode cloud sends the agent, model, effort, size, TTL and accounts, and prints the boat it starts on", async () => {
+  assert.deepEqual(coordinatorRequest({}), { mode: "local" });
+  assert.deepEqual(coordinatorRequest({ name: " a ", account: ["work"] }), { mode: "local", name: "a", account: "work" });
+  assert.throws(() => coordinatorRequest({ account: ["a", "b"] }), /one --account/);
+  assert.throws(() => coordinatorRequest({ mode: "cloud", ttl: "0" }), /--ttl must be minutes/);
+  const req = coordinatorRequest({ mode: "cloud", harness: "claude", model: "opus", effort: "high", type: "large", ttl: "90", account: ["a", "b"] });
+  assert.deepEqual(req, { mode: "cloud", accounts: ["a", "b"], harness: "claude", model: "opus", effort: "high", type: "large", ttl_minutes: 90 });
+
+  const sent: { method?: string; url: string; headers: Headers; body: unknown }[] = [];
+  const fetchImpl = (async (url: string | URL, init: RequestInit = {}) => {
+    sent.push({ method: init.method, url: String(url), headers: new Headers(init.headers), body: init.body ? JSON.parse(String(init.body)) : undefined });
+    const created = { id: "c7", name: "Coordinator 7", goal: null, busy: false, account: "a", mode: "cloud", starting: true, cloud: { boat: "coord-c7", harness: "claude", model: "opus", effort: "high", type: "large", ttlMinutes: 90 } };
+    return new Response(JSON.stringify({ created, coordinators: [created], choices: [] }), { status: 200 });
+  }) as typeof fetch;
+  const client = new RemoteClient({ url: "http://home.invalid/", authToken: "t0k", hostToken: "h0st" }, fetchImpl);
+  let out = "";
+  let err = "";
+  const c = await newCoordinator(client, req, { o: { out: (s) => void (out += s), err: (s) => void (err += s) } });
+  assert.equal(c.id, "c7");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].method, "POST");
+  assert.equal(sent[0].url, "http://home.invalid/api/coordinators");
+  assert.equal(sent[0].headers.get("authorization"), "Bearer t0k");
+  assert.equal(sent[0].headers.get("cookie"), "_port_auth=h0st");
+  assert.equal(sent[0].headers.get("x-flotilla"), "1");
+  assert.deepEqual(sent[0].body, req);
+  assert.equal(out, "c7  Coordinator 7 · cloud on coord-c7 (claude opus high · large · 90m TTL), starting\n  Give it its goal and work: flotilla ask 'Coordinator 7' \"…\"\n");
+  assert.equal(err, "");
 });
 
 test("ask with no page to reach says how to start one", async () => {

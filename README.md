@@ -500,7 +500,12 @@ Rystic UI, network hosts, or boat setup are added.
 A coordinator is a Claude agent whose only tools are the fleet's and the
 relay's. Besides the page, `flotilla ask <coordinator> "…"` writes to one from a terminal
 and prints its reply until the turn ends, and `flotilla chat <coordinator>` reads its
-chat; both use the home boat's page when one is configured, else this machine's. The page runs as many as you like side by side, one tab each, and each
+chat. `flotilla coordinator new` makes one from a terminal and prints its id,
+its name and the `flotilla ask` to give it its goal: local by default (it runs in
+the page's own process), or `--mode cloud` with `--model`, `--effort`, `--type`,
+`--ttl` and `--account` for one on its own boat; `flotilla coordinator ls` lists
+them, and `--json` prints either as the page has it. All of these use the home
+boat's page when one is configured, else this machine's. The page runs as many as you like side by side, one tab each, and each
 has its own conversation, its own account and its own boats. **+ New ▾** opens
 the menu to start either a **Local coordinator** (runs in this process on your
 machine) or a **Cloud coordinator** (runs in its own Boat sandbox); it takes its

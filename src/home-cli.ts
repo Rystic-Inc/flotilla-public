@@ -1,7 +1,7 @@
 // What the CLI says and does against a page that runs elsewhere: a coordinator's chat (`flotilla ask`,
 // `flotilla chat`) on the home box or on this machine's page, and the home box's status (bare `flotilla`).
 import type { Config } from "./config.ts";
-import { configuredHomeBoat, isRemoteSelected, RemoteClient, resolveRemoteTarget, type RemoteChatEvent, type RemoteTarget } from "./remote.ts";
+import { configuredHomeBoat, isRemoteSelected, RemoteClient, resolveRemoteTarget, type RemoteChatEvent, type RemoteCoordinator, type RemoteCoordinatorRequest, type RemoteTarget } from "./remote.ts";
 
 /** Where to write: stdout for what the coordinator says, stderr for the rest. */
 export interface ChatOut {
@@ -149,6 +149,92 @@ export async function showChat(client: RemoteClient, ref: string, opts: { last?:
     opts.signal,
   );
   return { id: c.id, followed: true };
+}
+
+/** The flags `flotilla coordinator new` takes, as the CLI parsed them. */
+export interface CoordinatorNewFlags {
+  mode?: string;
+  name?: string;
+  account?: string[];
+  agent?: string;
+  harness?: string;
+  model?: string;
+  effort?: string;
+  type?: string;
+  ttl?: string;
+}
+
+const CLOUD_ONLY = ["agent", "harness", "model", "effort", "type", "ttl"] as const;
+
+/**
+ * The body of `POST /api/coordinators` for `flotilla coordinator new`: local unless `--mode cloud`. A local
+ * coordinator takes a name and one account; the agent, model, effort, size and TTL are a cloud one's.
+ */
+export function coordinatorRequest(flags: CoordinatorNewFlags): RemoteCoordinatorRequest {
+  const mode = flags.mode ?? "local";
+  if (mode !== "local" && mode !== "cloud") throw new Error("--mode must be local or cloud");
+  const name = flags.name?.trim() || undefined;
+  const accounts = (flags.account ?? []).map((a) => a.trim()).filter(Boolean);
+  if (mode === "local") {
+    const cloudOnly = CLOUD_ONLY.filter((k) => flags[k] !== undefined);
+    if (cloudOnly.length) throw new Error(`${cloudOnly.map((k) => `--${k}`).join(", ")} ${cloudOnly.length === 1 ? "is" : "are"} for a cloud coordinator: add --mode cloud`);
+    if (accounts.length > 1) throw new Error("a local coordinator runs on one --account");
+    return { mode, ...(name ? { name } : {}), ...(accounts[0] ? { account: accounts[0] } : {}) };
+  }
+  let ttl: number | undefined;
+  if (flags.ttl !== undefined) {
+    ttl = Number(flags.ttl);
+    if (!Number.isFinite(ttl) || ttl < 1 || ttl > 1440) throw new Error("--ttl must be minutes, between 1 and 1440");
+  }
+  return {
+    mode,
+    ...(name ? { name } : {}),
+    ...(accounts.length ? { accounts } : {}),
+    ...(flags.agent ? { agent: flags.agent } : {}),
+    ...(flags.harness ? { harness: flags.harness } : {}),
+    ...(flags.model ? { model: flags.model } : {}),
+    ...(flags.effort ? { effort: flags.effort } : {}),
+    ...(flags.type ? { type: flags.type } : {}),
+    ...(ttl !== undefined ? { ttl_minutes: ttl } : {}),
+  };
+}
+
+/**
+ * `flotilla coordinator new`: makes a coordinator on the page `client` reaches and prints its id and name
+ * (with `json`, the coordinator as the page lists it), then how to write to it.
+ */
+export async function newCoordinator(client: RemoteClient, req: RemoteCoordinatorRequest, opts: { json?: boolean; o?: ChatOut } = {}): Promise<RemoteCoordinator> {
+  const o = opts.o ?? stdio;
+  const { created, warnings } = await client.createCoordinator(req);
+  for (const w of warnings ?? []) o.err(`warning: ${w}\n`);
+  if (opts.json) {
+    o.out(JSON.stringify(created, null, 2) + "\n");
+    return created;
+  }
+  const cloud = created.cloud;
+  const how = cloud
+    ? ` · cloud on ${cloud.boat} (${cloud.harness}${cloud.model ? ` ${cloud.model}` : ""}${cloud.effort ? ` ${cloud.effort}` : ""} · ${cloud.type} · ${cloud.ttlMinutes}m TTL)${created.starting ? ", starting" : ""}`
+    : " · local";
+  o.out(`${created.id}  ${created.name}${how}\n`);
+  // Its name as a shell takes it; its id when the name cannot be quoted simply.
+  const ref = /^[\w.-]+$/.test(created.name) ? created.name : created.name.includes("'") ? created.id : `'${created.name}'`;
+  o.out(`  Give it its goal and work: flotilla ask ${ref} "…"\n`);
+  return created;
+}
+
+/** `flotilla coordinator ls`: the page's coordinators, one a line (with `json`, as the page lists them). */
+export async function listCoordinators(client: RemoteClient, opts: { json?: boolean; o?: ChatOut } = {}): Promise<RemoteCoordinator[]> {
+  const o = opts.o ?? stdio;
+  const { coordinators } = await client.coordinators();
+  if (opts.json) {
+    o.out(JSON.stringify(coordinators, null, 2) + "\n");
+    return coordinators;
+  }
+  if (!coordinators.length) o.err('no coordinators. Make one: flotilla coordinator new\n');
+  for (const c of coordinators) {
+    o.out(`${c.id}  ${c.name}  ${c.busy ? "working" : "idle"}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""}\n`);
+  }
+  return coordinators;
 }
 
 /**
