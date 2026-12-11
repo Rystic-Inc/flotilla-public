@@ -2,6 +2,7 @@
 // box's name ("zach-home", "zach-home — Sign in", "zach-home" on the tree, "zach-home — Style sheet"), HTML-escaped;
 // run locally with no box name, the pages keep their own ("Flotilla", "Work tree"). The logo lockup stays as it is.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { Sandbox } from "../src/boat.ts";
 import { CLOUD_LABEL, CLOUD_NAME_ENV, CLOUD_NAME_LABEL, cloudEnvContent, cloudNameLine, homeBoxName } from "../src/cloud.ts";
@@ -166,4 +167,18 @@ test("the server knows it runs on a home box, and the box's name, from the box's
   assert.equal(cloudNameLine("zach-home"), "export FLOTILLA_CLOUD_NAME=zach-home");
   assert.equal(cloudNameLine("x'; rm -rf ~"), undefined, "only a name `cloud up` takes goes in a shell file");
   assert.doesNotMatch(cloudEnvContent({ port: 4517, publicOrigin: "https://x" }), /FLOTILLA_CLOUD_NAME/);
+});
+
+test("on a home box the tree's heading is the box's name; locally it stays the goals", () => {
+  const page = readFileSync(new URL("../src/ui/tree.html", import.meta.url), "utf8");
+  assert.match(page, /box: str\(D\.box\)\.trim\(\),/);
+  assert.match(page, /document\.getElementById\("h1"\)\.textContent = D\.box \|\| D\.h1;/);
+  assert.match(page, /var D = \{ h1: meta\.h1 \|\| DATA\.h1, box: meta\.box,/);
+});
+
+test("the tree says so when it has nothing to draw, and how to show hidden work", () => {
+  const page = readFileSync(new URL("../src/ui/tree.html", import.meta.url), "utf8");
+  assert.match(page, /if \(!tops\.length\) \{ holder\.appendChild\(emptyState\(D\.tops\.length > 0\)\); return; \}/);
+  assert.match(page, /Untick Hide met goals to see met goals\./);
+  assert.match(page, /Tick Show finished work to see finished work\./);
 });
