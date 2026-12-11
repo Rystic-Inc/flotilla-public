@@ -1,6 +1,7 @@
 import type { Fleet } from "../fleet.ts";
 import { attachRelay } from "./bridge.ts";
 import { HOSTED_URL, Relaycast, clearRelayState, coordinatorDelivery, loadRelayState, saveRelayState, type RelayMembership, type RelayState } from "./relaycast.ts";
+import { localSender } from "../senders.ts";
 
 export async function relayCommand(fleet: Fleet, args: string[], state: RelayState | RelayMembership | null = loadRelayState() ?? null): Promise<void> {
   const [verb, ...rest] = args;
@@ -34,7 +35,7 @@ export async function relayCommand(fleet: Fleet, args: string[], state: RelaySta
       if (relay.cast && relay.state) {
         await relay.cast.send(relay.state.coordinatorToken, to, text);
       } else {
-        await fleet.tell(to, coordinatorDelivery(text, true));
+        await fleet.tell(to, coordinatorDelivery(text, true), { sender: localSender() });
       }
       return out(`sent to ${to}`);
     }

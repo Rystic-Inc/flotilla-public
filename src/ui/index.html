@@ -978,6 +978,17 @@ const selectedBoat = () => boats.find((b) => b.name === selected);
 // An event's head strip: who said it, with the cross cap when it failed; then its words.
 function who(text, failed) { const w = el("div", "who"); if (failed) w.append(cap("cross")); w.append(text); return w; }
 const txt = (text) => el("div", "txt", text);
+// A message to the agent, in a black strip: who sent it (You, Coordinator <name>, a boat, Flotilla), and that it
+// came mid-turn or failed. One from before senders were noted, or sent from another machine, names no one.
+function sentLabel(e) {
+  if (!e.sender) return e.kind === "steer" ? "told mid-turn" : e.error ? "task (failed)" : "task";
+  return [e.sender, e.kind === "steer" && "told mid-turn", e.error && "failed"].filter(Boolean).join(" · ");
+}
+function sentEv(e) {
+  const d = el("div", "ev " + (e.kind === "steer" ? "steer" : "prompt") + (e.error ? " failed" : ""));
+  d.append(who(sentLabel(e), e.error), txt(e.text + (e.error ? "\n\n" + e.error : "")));
+  return d;
+}
 function renderActivity() {
   const box = $("activity"); const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
   box.replaceChildren();
@@ -1030,10 +1041,8 @@ function renderActivity() {
   else if (!list.length) box.append(el("div", "empty", "Nothing yet. Tell this boat's agent what to do below."));
   if (showSteps) {
     for (const e of list) {
-      if (e.kind === "prompt") {
-        const d = el("div", "ev prompt" + (e.error ? " failed" : "")); d.append(who(e.error ? "task (failed)" : "task", e.error), txt(e.text + (e.error ? "\n\n" + e.error : ""))); box.append(d);
-      } else if (e.kind === "steer") {
-        const d = el("div", "ev steer"); d.append(who("told mid-turn"), txt(e.text)); box.append(d);
+      if (e.kind === "prompt" || e.kind === "steer") {
+        box.append(sentEv(e));
       } else if (e.kind === "response" && (e.text.trim() || e.tools.length)) {
         const d = el("div", "ev said"), body = txt(); d.append(who("agent" + (e.model ? " · " + e.model : "")), body);
         for (const t of e.tools) body.append(el("div", "tool", toolLine(t)));
@@ -1060,12 +1069,9 @@ function renderActivity() {
       pendingTools = []; pendingModel = ""; pendingKey = "";
     };
     for (const e of list) {
-      if (e.kind === "prompt") {
+      if (e.kind === "prompt" || e.kind === "steer") {
         flushPending();
-        const d = el("div", "ev prompt" + (e.error ? " failed" : "")); d.append(who(e.error ? "task (failed)" : "task", e.error), txt(e.text + (e.error ? "\n\n" + e.error : ""))); box.append(d);
-      } else if (e.kind === "steer") {
-        flushPending();
-        const d = el("div", "ev steer"); d.append(who("told mid-turn"), txt(e.text)); box.append(d);
+        box.append(sentEv(e));
       } else if (e.kind === "response" && (e.text.trim() || e.tools.length)) {
         const text = e.text.trim();
         if (!text) {

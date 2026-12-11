@@ -568,6 +568,16 @@ A coordinator steers only its own boats and those with no coordinator:
 `fleet_list` shows it its own boats and those with none, or every boat with
 `all: true`. You, from the page or a terminal, can act on any boat.
 
+A boat's feed on the page names who sent each message to its agent, in the
+message's black strip: **You** (from the page or a terminal), a coordinator
+by its name (**Coordinator Helm**), the boat whose relay message it carries, or
+**Flotilla** for its own notes; a steer adds "· told mid-turn". Boat does not record a sender, so
+Flotilla notes it where it sends the message, in
+`~/.config/flotilla/senders/` (a prompt by its id, a steer by a hash of its
+text, never the text; `FLOTILLA_SENDERS` moves it). A message with no note,
+from before this or sent from another machine, shows "task" or "told
+mid-turn" as before.
+
 Each coordinator sets its own **goal** from its first task, with no one asked:
 what will exist when the work is done, named as its end state in 60 characters
 or fewer ("Checkout shipped"). It calls `goal_set` before its first launch (its
