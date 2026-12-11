@@ -100,6 +100,7 @@ details.keybox .legend { margin-top: 10px; }
   <div class="needs" id="needs" hidden><b>NEEDS YOU</b><ol id="needlist"></ol></div>
   <div class="bar">
   <label class="toggle"><input type="checkbox" id="showdone">Show finished work</label>
+  <label class="toggle"><input type="checkbox" id="hidemet">Hide met goals</label>
   <details class="keybox"><summary>Key</summary>
   <div class="legend">
     <span><i class="key person"></i>Asked for or ruled by you</span>
@@ -140,6 +141,13 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
   box.addEventListener("change", function () {
     try { localStorage.setItem("showdone", box.checked ? "1" : "0"); } catch (e) {}
     opened = {}; if (lastRaw) render(lastRaw);
+  });
+  // Hide met goals: drop every goal box that reads met, with the agents and work under it. Off by default.
+  var hideMet = document.getElementById("hidemet");
+  try { hideMet.checked = localStorage.getItem("hidemet") === "1"; } catch (e) {}
+  hideMet.addEventListener("change", function () {
+    try { localStorage.setItem("hidemet", hideMet.checked ? "1" : "0"); } catch (e) {}
+    if (lastRaw) render(lastRaw);
   });
   function done1(it) { return DONE[it.lc] && (!it.r || DONE[it.rc]); }
   // A branch is finished when every ticket and pull request box under it is done (black or white).
@@ -275,6 +283,7 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
   function render(raw) {
     lastRaw = raw;
     var D = normalize(raw), seen = {}, tops = D.tops;
+    if (hideMet.checked) tops = tops.filter(function (tp) { return !tp.goal || tp.goal.cls !== "goalmet"; });
     tops.forEach(function (tp) {
       tp.agents.forEach(function (a) {
         a.states.forEach(function (st) { st.key = a.key + "/" + st.id; st.branches = foldList(st.branches, st.key); });
