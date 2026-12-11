@@ -22,6 +22,8 @@ h2 { font-size: var(--t-body); font-weight: 600; margin: 0 0 10px; padding-botto
 section[hidden] { display: none; }
 .nums { gap: 8px 28px; margin-top: 14px; font-size: 14px; }
 .updated { color: var(--soft); font-size: 14px; margin-top: 10px; }
+.empty { border: 1px dashed var(--soft); padding: 24px; margin: 8px 0 0; color: var(--soft); font-size: 15px; }
+.empty b { color: inherit; font-weight: 700; }
 .needs[hidden] { display: none; }
 .needs b { display: block; font-size: 12px; letter-spacing: var(--caps-track); margin-bottom: 6px; }
 .needs ol { margin: 0; padding-left: 22px; font-size: 16px; }
@@ -192,6 +194,7 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
     var owners = (D.owners || []).map(owner).filter(function (o) { return o.groups.length; });
     return {
       h1: str(D.h1),
+      box: str(D.box).trim(),
       needs: (Array.isArray(D.needs) ? D.needs : []).map(str),
       person: { label: str((D.person || {}).label || "You"), title: str((D.person || {}).title) },
       counts: (D.counts || []).map(count),
@@ -240,6 +243,18 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
     return out;
   }
 
+  // What the tree area says when it has nothing to draw: nothing at all, or everything hidden by the toggles.
+  function emptyState(hiddenByToggles) {
+    var p = document.createElement("p"); p.className = "empty";
+    var b = document.createElement("b"); b.textContent = hiddenByToggles || !box.checked ? "Nothing open." : "No work yet.";
+    p.appendChild(b);
+    var hints = [];
+    if (hiddenByToggles) hints.push("Untick Hide met goals to see met goals.");
+    if (!box.checked) hints.push("Tick Show finished work to see finished work.");
+    if (!hints.length) hints.push("Work items show here once a coordinator starts on a goal.");
+    p.appendChild(document.createTextNode(" " + hints.join(" ")));
+    return p;
+  }
   function render(raw) {
     lastRaw = raw;
     var D = normalize(raw), seen = {}, tops = D.tops;
@@ -249,7 +264,8 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
         a.states.forEach(function (st) { st.key = a.key + "/" + st.id; st.branches = foldList(st.branches, st.key); });
       });
     });
-    document.getElementById("h1").textContent = D.h1;
+    // On a cloud home box the heading is the box's name ("zach-home"); locally, the goals or "Work tree".
+    document.getElementById("h1").textContent = D.box || D.h1;
     // The header's three figures, by the labels the counts carry.
     var c = document.getElementById("nums"); c.textContent = "";
     var SHOWN = { "items done": "done", "pull requests open": "pull requests open", "waiting on you": "need you" };
@@ -262,7 +278,7 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
     needs.forEach(function (n) { var li = document.createElement("li"); li.textContent = n; list.appendChild(li); });
     document.getElementById("needs").hidden = !needs.length;
     var holder = document.getElementById("tree"); holder.textContent = "";
-    if (!tops.length) return;
+    if (!tops.length) { holder.appendChild(emptyState(D.tops.length > 0)); return; }
     var svg = document.createElementNS(NS, "svg");
     var edges = document.createElementNS(NS, "g"), nodes = document.createElementNS(NS, "g");
 
@@ -478,7 +494,7 @@ var DATA = { "h1": "Work tree", "counts": [], "needs": [], "owners": [] };
   // The tree arrives whole: meta (heading, counts, what needs you) and the owner rows, already in order.
   function draw(tree, at) {
     var meta = (tree && tree.meta) || {};
-    var D = { h1: meta.h1 || DATA.h1, counts: meta.counts, needs: meta.needs, person: meta.person, owners: (tree && tree.owners) || [] };
+    var D = { h1: meta.h1 || DATA.h1, box: meta.box, counts: meta.counts, needs: meta.needs, person: meta.person, owners: (tree && tree.owners) || [] };
     if (at) updated = at;
     // The tab: on a cloud home box, the box's name alone ("zach-home"); locally "Work tree", or "Work tree: <goal>", as src/title.ts has it.
     var box = str(meta.box).trim();
