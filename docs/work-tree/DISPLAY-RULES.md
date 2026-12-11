@@ -14,7 +14,7 @@ Seven, always in this order: Person, Goal, Agent, State, Branch, Ticket or run, 
    - **No goal, no box.** An agent with no goal (a chat the person adds things to by hand) hangs straight off the person: no goal box, and never an empty one. A branch with `goal: ""` hangs off its agent the same way.
 2. **Agent:** one row per chat or Boat box (`owners/<id>`), under each goal it serves, or straight off the person when it has none. An agent that serves a goal stays under it even before it has items there. Its style is `run` while a chat there works, `wait` when it is stopped on the person, `agent` otherwise.
 3. **State:** Done, Now, Waiting, On you, Left, in that order under every agent, under each goal it serves. The page builds this column from the items; nobody writes a state box, and an empty state is not drawn. "Show finished work" opens and closes Done.
-4. **Branch:** what the work is, in 16 characters or fewer (Wave 1, Found on the way, Main red). Never a state word, and no status in the name ("Wave 1", not "Wave 1: done"). A branch with items in several states shows once under each. The page styles the branch from its state.
+4. **Branch:** what the work is (Wave 1, Found on the way, Main red; for tickets, the parent ticket's name, not its id); the box shows as much as fits and its hover the whole name. Never a state word, and no status in the name ("Wave 1", not "Wave 1: done"). A branch with items in several states shows once under each. The page styles the branch from its state.
 5. **Ticket or run:** the left box of an item.
 6. **Pull request:** the right box of an item.
 
@@ -26,7 +26,7 @@ An item is `{l, r, t, lc, rc, s}`.
 
 1. **One item, one place.** An item sits on the agent whose chat does the work, in one branch. It never appears twice on the page; it changes state in place.
 2. **`s` is always set:** `done`, `now`, `waiting`, `you` or `left`.
-3. **`l`** is the work's short name, 26 characters or fewer, not a ticket number.
+3. **`l`** is the work's short name, 80 characters or fewer; the box shows as much as fits and its hover the whole name.
 4. **`lc`** is who it belongs to: `person` if the person asked for it or ruled on it, `agent` otherwise; `future` while `s` is `left`; `wait` while `s` is `you`.
 5. **`r` and `rc` come from this table and nowhere else:**
 
