@@ -68,6 +68,7 @@ import { flotillaRevision } from "../version.ts";
 import { buildTree, treeHtml, type Tree, type TreeBoat } from "../tree.ts";
 import { treeViewToken } from "../remote.ts";
 import { LOGO_DIR, withStyle } from "../style.ts";
+import { pageTitle, withTitle } from "../title.ts";
 import { GOAL_GROUP, endGoalCommand, goalNotMet, openForGoal } from "../goal.ts";
 
 const PAGE = new URL("./index.html", import.meta.url);
@@ -810,6 +811,12 @@ export interface UiOptions {
   publicOrigin?: string;
   /** When set, every page and API request must present this bearer token or a session cookie signed with it. */
   authToken?: string;
+  /**
+   * The cloud home box this page runs on (`zach-home`; `homeBoxName` in src/cloud.ts), which every page's title
+   * starts with: "zach-home" on the board, "zach-home — Sign in", "zach-home — Work tree" (src/title.ts). Unset run
+   * locally, where the pages keep their own ("Flotilla"). Until a promise of it settles, pages are titled as unset.
+   */
+  box?: string | Promise<string | undefined>;
   /** Config to use when the page starts in setup mode before a Boat key is connected. */
   config?: Config;
   relay?: RelayHub;
@@ -885,6 +892,14 @@ export async function serveUi(
   const config = fleet?.config ?? opts.config;
   if (!config) throw new Error("serveUi needs either a Fleet or opts.config");
   const host = opts.host ?? "127.0.0.1";
+  /** The home box's name, which the pages' titles start with; unset run locally. */
+  let box = typeof opts.box === "string" ? opts.box.trim() || undefined : undefined;
+  if (opts.box && typeof opts.box !== "string") {
+    opts.box.then(
+      (name) => void (box = name?.trim() || undefined),
+      (e) => logLine(`the home box's name could not be read, so the pages keep their own titles: ${(e as Error).message}`),
+    );
+  }
   let toolsSource: FleetTool[] | (() => FleetTool[]) = opts.tools ?? (() => fleetToolsFor(config));
   const currentTools = () => (typeof toolsSource === "function" ? toolsSource() : toolsSource);
   let usage = opts.usage;
@@ -1748,6 +1763,7 @@ export async function serveUi(
       items: workStore().list(),
       open: openNow(),
       now: openStore().now(),
+      ...(box ? { box } : {}),
     });
   };
   // One loop serves every open /tree page: it rebuilds the tree every few seconds while a page listens and
@@ -1860,7 +1876,7 @@ export async function serveUi(
         } else if (!isAuthenticated(req, authToken)) {
           if (req.method === "GET" && (path === "/" || path === "/tree")) {
             res.writeHead(401, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
-            return void res.end(withStyle(LOGIN_PAGE));
+            return void res.end(withTitle(withStyle(LOGIN_PAGE), pageTitle("signIn", box)));
           }
           return send(res, 401, { error: "unauthorized" });
         }
@@ -1868,15 +1884,15 @@ export async function serveUi(
 
       if (req.method === "GET" && path === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
-        return void res.end(withStyle(readFileSync(PAGE, "utf8")));
+        return void res.end(withTitle(withStyle(readFileSync(PAGE, "utf8")), pageTitle("board", box)));
       }
       if (req.method === "GET" && path === "/style") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
-        return void res.end(withStyle(readFileSync(STYLE_PAGE, "utf8")));
+        return void res.end(withTitle(withStyle(readFileSync(STYLE_PAGE, "utf8")), pageTitle("style", box)));
       }
       if (req.method === "GET" && path === "/tree") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
-        return void res.end(treeHtml());
+        return void res.end(treeHtml(undefined, box));
       }
       if (req.method === "GET" && path === "/api/version") {
         return send(res, 200, { ...(revision ? { commit: revision } : {}), startedAt: new Date(startedAt).toISOString(), busy: [...seats.values()].filter((x) => x.channel.busy).map((x) => x.info.id) });

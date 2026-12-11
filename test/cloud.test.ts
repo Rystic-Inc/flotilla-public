@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -481,6 +481,7 @@ test("cloudUp creates, reuses, resumes across cloudDown (snapshot), and cleans u
   const profiles: any[] = [];
   let createdReq: any;
   let seq = 0;
+  const commands: string[] = [];
 
   const boatFetch: typeof fetch = async (input, init) => {
     const u = new URL(String(input));
@@ -540,6 +541,7 @@ test("cloudUp creates, reuses, resumes across cloudDown (snapshot), and cleans u
       return json({ port: body.port, url: `https://${id}-${body.port}.on.boat.dev?_token=edge-secret`, isProtected: true, localhost: body.localhost });
     }
     if (/\/sandboxes\/[^/]+\/commands$/.test(u.pathname) && method === "POST") {
+      commands.push(String(body.command));
       if (String(body.command).includes("step.exit")) return json({ exitCode: 0, stdout: "0\nok\n", stderr: "" });
       return json({ exitCode: 0, stdout: "ok\n", stderr: "" });
     }
@@ -627,10 +629,35 @@ test("cloudUp creates, reuses, resumes across cloudDown (snapshot), and cleans u
     assert.equal(status.coordinators, 1);
     assert.equal(status.relayMode, "mailbox");
 
+    // Its cloud.env names it, so its pages' titles start with its name.
+    const install = commands.find((c) => c.includes("cat > ~/.config/flotilla/cloud.env <<'FLOTILLA_CLOUD_ENV_EOF'"));
+    assert.ok(install, "the install writes cloud.env");
+    assert.match(install, /export FLOTILLA_CLOUD_HOME=1\nexport FLOTILLA_CLOUD_NAME=flotilla-home\nFLOTILLA_CLOUD_ENV_EOF/);
+
     // 3. Second cloudUp reuses running home boat without recreating it.
+    commands.length = 0;
     const up2 = await cloudUp(fleet, { secrets: store, saveConfig: () => {}, fetch: remoteFetch, healthPollMs: 5 });
     assert.equal(up2.action, "reused");
     assert.equal(up2.sandboxId, up1.sandboxId);
+    // ...and names it in a cloud.env from before boxes were named, leaving one that names it as it is.
+    const sync = commands.find((c) => c.includes("grep -qsx 'export FLOTILLA_CLOUD_NAME=flotilla-home'"));
+    assert.ok(sync, "the reuse checks that cloud.env names the box");
+    const writeEnv = sync.split("\nchmod 600 ~/.config/flotilla/cloud.env")[0];
+    const boxHome = join(dir, "box");
+    const envFile = join(boxHome, ".config", "flotilla", "cloud.env");
+    mkdirSync(join(boxHome, ".config", "flotilla"), { recursive: true });
+    const origin = up1.url;
+    writeFileSync(envFile, `export FLOTILLA_PORT=4517\nexport FLOTILLA_PUBLIC_URL='${origin}'\nexport FLOTILLA_CLOUD_HOME=1\n`);
+    const runSync = () => execFileSync("bash", ["-c", writeEnv], { env: { ...process.env, HOME: boxHome } });
+    runSync();
+    const named = readFileSync(envFile, "utf8");
+    assert.match(named, new RegExp(`^export FLOTILLA_PUBLIC_URL='${origin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'$`, "m"));
+    assert.match(named, /\nexport FLOTILLA_CLOUD_HOME=1\nexport FLOTILLA_CLOUD_NAME=flotilla-home\n$/);
+    const at = statSync(envFile).mtimeMs;
+    await new Promise((r) => setTimeout(r, 20));
+    runSync();
+    assert.equal(readFileSync(envFile, "utf8"), named);
+    assert.equal(statSync(envFile).mtimeMs, at, "a cloud.env that names the box is not written again");
 
     // 4. cloudDown stops (not deletes) and optionally saves a permanent snapshot.
     const down1 = await cloudDown(fleet, { snapshot: "my-cloud-backup", secrets: store, saveConfig: () => {} });

@@ -484,6 +484,49 @@ export const CLOUD_SUPERVISOR_LOOP =
 export const CLOUD_BUNDLE_FILE = FLOTILLA_BUNDLE_FILE;
 export { bundleLocalFlotilla };
 
+/** The variable in a home box's cloud.env that names the box: the name `cloud up` gave it, as its `flotilla.name` label has it. */
+export const CLOUD_NAME_ENV = "FLOTILLA_CLOUD_NAME";
+
+/** The line of a home box's cloud.env that names it (`export FLOTILLA_CLOUD_NAME=zach-home`), for a name `cloud up` takes; else undefined. */
+export function cloudNameLine(name: string | undefined): string | undefined {
+  return name && HOME_NAME_RE.test(name) ? `export ${CLOUD_NAME_ENV}=${name}` : undefined;
+}
+
+/** What a home box's cloud.env holds: its port, public URL, access token file, that it is a home box, and its name. */
+export function cloudEnvContent(opts: { port: number; publicOrigin: string; name?: string }): string {
+  const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+  const named = cloudNameLine(opts.name);
+  return [
+    `export FLOTILLA_PORT=${opts.port}`,
+    `export FLOTILLA_PUBLIC_URL=${quote(opts.publicOrigin)}`,
+    'export FLOTILLA_AUTH_TOKEN_FILE="$HOME/.config/flotilla/secrets/cloud.auth"',
+    "export FLOTILLA_CLOUD_HOME=1",
+    ...(named ? [named] : []),
+  ].join("\n");
+}
+
+/**
+ * The name of the cloud home box this runs on (`zach-home`), which its pages are titled with; undefined anywhere
+ * else, so a page run locally keeps its own titles. A home box runs with FLOTILLA_CLOUD_HOME=1, and its name is
+ * FLOTILLA_CLOUD_NAME, which `cloud up` and `cloud update` put in its cloud.env. A box whose cloud.env does not
+ * name it yet (one set up, or updated, by an older flotilla) asks Boat for the `flotilla.name` label of the
+ * sandbox it is (BOAT_ID, which Boat sets on every boat); one Boat does not answer about stays unnamed.
+ */
+export async function homeBoxName(env: NodeJS.ProcessEnv, boat?: { get(id: string): Promise<Sandbox> }): Promise<string | undefined> {
+  if (env.FLOTILLA_CLOUD_HOME !== "1") return undefined;
+  const named = env[CLOUD_NAME_ENV]?.trim();
+  if (named && HOME_NAME_RE.test(named)) return named;
+  const id = (env.BOAT_ID || env.BOX_ID || "").trim();
+  if (!boat || !/^[A-Za-z0-9_-]{1,80}$/.test(id)) return undefined;
+  try {
+    const labels = (await boat.get(id)).labels ?? {};
+    const name = labels[CLOUD_NAME_LABEL];
+    return labels[CLOUD_LABEL] === "1" && name && HOME_NAME_RE.test(name) ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Shell script that hardens permissions, writes `cloud.env`, installs flotilla, and enables the supervisor.
  * With `bundleBytes` (the size of the bundle uploaded to the boat) it waits for the bundle to be there
@@ -492,17 +535,13 @@ export { bundleLocalFlotilla };
 export function cloudInstallSupervisorScript(opts: {
   port: number;
   publicOrigin: string;
+  /** The home box's name, which its pages are titled with. */
+  name?: string;
   source?: string;
   commit?: string;
   bundleBytes?: number;
 }): string {
-  const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
-  const envContent = [
-    `export FLOTILLA_PORT=${opts.port}`,
-    `export FLOTILLA_PUBLIC_URL=${quote(opts.publicOrigin)}`,
-    'export FLOTILLA_AUTH_TOKEN_FILE="$HOME/.config/flotilla/secrets/cloud.auth"',
-    "export FLOTILLA_CLOUD_HOME=1",
-  ].join("\n");
+  const envContent = cloudEnvContent(opts);
   const bytes = opts.bundleBytes !== undefined ? Math.floor(opts.bundleBytes) : undefined;
   const awaitBundle =
     bytes === undefined
@@ -891,9 +930,10 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     // Whether its key sets boats' networks is known only for a key this machine minted and recorded.
     await syncCloudAccounts(fleet, sandbox.id, warnings, keyActions ? { networkWrite: keyActions.includes(NETWORK_WRITE) } : {});
 
-    // Keep public URL synced and make sure the supervisor service is active.
+    // Keep public URL and the box's name synced and make sure the supervisor service is active.
+    const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
     const syncCmd = [
-      `grep -qs ${JSON.stringify(origin)} ~/.config/flotilla/cloud.env 2>/dev/null || printf 'export FLOTILLA_PORT=%s\\nexport FLOTILLA_PUBLIC_URL=%s\\nexport FLOTILLA_AUTH_TOKEN_FILE="$HOME/.config/flotilla/secrets/cloud.auth"\\nexport FLOTILLA_CLOUD_HOME=1\\n' ${port} '${origin.replaceAll("'", "'\\''")}' > ~/.config/flotilla/cloud.env`,
+      `{ grep -qsF ${quote(origin)} ~/.config/flotilla/cloud.env && grep -qsx ${quote(cloudNameLine(name)!)} ~/.config/flotilla/cloud.env; } || cat > ~/.config/flotilla/cloud.env <<'FLOTILLA_CLOUD_ENV_EOF'\n${cloudEnvContent({ port, publicOrigin: origin, name })}\nFLOTILLA_CLOUD_ENV_EOF`,
       "chmod 600 ~/.config/flotilla/cloud.env",
       `if command -v systemctl >/dev/null && systemctl list-units >/dev/null 2>&1; then sudo systemctl restart ${CLOUD_SERVICE_NAME}; fi`,
     ].join("\n");
@@ -1126,7 +1166,7 @@ export async function cloudUp(fleet: Fleet, opts: CloudUpOptions = {}): Promise<
     log("Installing Flotilla and enabling systemd supervisor on the home boat...");
     const install = await fleet.runScript(
       created.id,
-      cloudInstallSupervisorScript({ port, publicOrigin: origin, source, commit, ...(bundle ? { bundleBytes: bundle.content.length } : {}) }),
+      cloudInstallSupervisorScript({ port, publicOrigin: origin, name, source, commit, ...(bundle ? { bundleBytes: bundle.content.length } : {}) }),
       600,
     );
     if (install.exitCode !== 0) {

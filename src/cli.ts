@@ -407,12 +407,15 @@ async function main(argv: string[]): Promise<void> {
     let relay = fleet ? attachRelay(fleet) : undefined;
     const extraTools = () => (relay ? relayTools(relay) : []);
     const usage = fleet ? new UsageTracker(fleet) : undefined;
+    // On a cloud home box, its name, which the pages' titles start with; run here, none, and they say "Flotilla".
+    const box = (await import("./cloud.ts")).homeBoxName(process.env, fleet?.boat);
     try {
       const ui = await (await import("./ui/server.ts")).serveUi(fleet, {
         config,
         port,
         ...(publicOrigin ? { publicOrigin } : {}),
         ...(authToken ? { authToken } : {}),
+        box,
         relay: relay?.hub,
         tools: () => [...fleetToolsFor(config), ...extraTools()],
         usage,

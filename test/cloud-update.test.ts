@@ -196,6 +196,44 @@ test("cloud update's steps say which they are, quote what they are given, and a 
   }
 });
 
+test("cloud update names the box in its cloud.env, so the page it restarts titles its tabs with the box's name", async () => {
+  const src = sourceRepo();
+  src.commit("one");
+  const box = await homeBox();
+  const envFile = join(box.home, ".config", "flotilla", "cloud.env");
+  try {
+    // A box set up before its pages were titled by its name: its cloud.env does not name it. The update names it
+    // by its flotilla.name label, keeping every line it had.
+    const before = readFileSync(envFile, "utf8");
+    assert.doesNotMatch(before, /FLOTILLA_CLOUD_NAME/);
+    const r = await cloudUpdate(box.fleet, undefined, { source: src.dir, acceptSource: () => true, healthSeconds: 5 });
+    assert.equal(r.action, "updated");
+    const named = `${before}export FLOTILLA_CLOUD_NAME=trial\n`;
+    assert.equal(readFileSync(envFile, "utf8"), named);
+    // The line is a shell line: sourced, as the service's run script does, it names the box.
+    assert.equal((await box.run(". ~/.config/flotilla/cloud.env && printf %s \"$FLOTILLA_CLOUD_NAME\"")).stdout, "trial");
+
+    // Each later switch: a named file is left as it is, another name is replaced, and a last line with no newline is kept whole.
+    for (const [start, want] of [
+      [named, named],
+      [`export FLOTILLA_CLOUD_NAME=old-name\n${before}`, named],
+      [before.trimEnd(), named],
+    ]) {
+      writeFileSync(envFile, start);
+      mkdirSync(join(box.home, ".flotilla", "next", "bin"), { recursive: true });
+      writeFileSync(join(box.home, ".flotilla", "next", "bin", "flotilla.mjs"), "// staged\n");
+      const s = await box.run(cloudUpdateSwitchScript("trial"));
+      assert.equal(s.exitCode, 0, s.stderr);
+      assert.equal(readFileSync(envFile, "utf8"), want);
+    }
+    // With no name it can write, the switch leaves cloud.env alone.
+    assert.doesNotMatch(cloudUpdateSwitchScript(), /FLOTILLA_CLOUD_NAME/);
+    assert.doesNotMatch(cloudUpdateSwitchScript("x'; rm -rf ~"), /FLOTILLA_CLOUD_NAME/);
+  } finally {
+    await box.close();
+  }
+});
+
 test("flotilla says which commit it runs: the REVISION an update wrote, else its git checkout's", () => {
   const dir = mkdtempSync(join(tmpdir(), "flotilla-rev-"));
   assert.equal(flotillaRevision(dir), undefined);
