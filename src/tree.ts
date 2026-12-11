@@ -679,13 +679,16 @@ export function treeText(tree: Tree): string {
 const escapeHtml = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 const PAGE = new URL("./ui/tree.html", import.meta.url);
+/** The live page's link back to the board; a baked file and a read-only tree link have no board to go to. */
+export const BOARD_LINK = `<a class="pagelink" id="boardLink" href="/" title="The board: launch boats, talk to coordinators, setup">← Board</a>`;
 
 /**
- * The page's HTML; with a tree, that tree is baked in, so the file opens with no server. Its title is the one the
+ * The page's HTML; with a tree, that tree is baked in, so the file opens with no server. `boardLink` adds the link
+ * back to the board, for the live page served to a signed-in person. Its title is the one the
  * page sets once it has the tree: after the name of the home box the tree is from (the tree's, else `box`).
  */
-export function treeHtml(tree?: Tree, box?: string): string {
-  const styled = withStyle(readFileSync(PAGE, "utf8"));
+export function treeHtml(tree?: Tree, box?: string, opts: { boardLink?: boolean } = {}): string {
+  const styled = withStyle(readFileSync(PAGE, "utf8")).replace("<!-- boardlink -->", () => (opts.boardLink && !tree ? BOARD_LINK : ""));
   if (!tree) return withTitle(styled, treeTitle(undefined, box));
   tree = redactDeep(tree);
   const page = withTitle(styled, treeTitle(tree.meta.h1, tree.meta.box ?? box));

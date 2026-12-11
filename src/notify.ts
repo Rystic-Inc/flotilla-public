@@ -42,6 +42,12 @@ export function slackSender(slack: SlackConfig, env: () => Record<string, string
   };
 }
 
+/** The line under each message: the work tree first, as the page that shows what needs the person, then the board. */
+export function notifyFooter(origin: string): string {
+  const base = origin.replace(/\/+$/, "");
+  return `Work tree: ${base}/tree · Board: ${base}`;
+}
+
 /** Sends to the person through one sender, dropping repeats and capping bursts. */
 export class Notifier {
   private sent: { at: number; key: string }[] = [];

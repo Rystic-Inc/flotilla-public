@@ -16,6 +16,8 @@ body {
 main { max-width: 1540px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
 /* The lockup, top left above the heading (the style sheet's .lockup). */
 header > .lockup { display: flex; width: fit-content; margin-bottom: 22px; }
+/* The link back to the board, on the live page for a signed-in person only. */
+header > .pagelink { display: block; width: fit-content; margin-top: 8px; font-size: 14px; font-weight: 600; }
 h1 { font-size: var(--t-title); font-weight: 800; line-height: 1.05; letter-spacing: -0.01em; margin: 0; text-wrap: balance; overflow-wrap: anywhere; }
 p { margin: 0; max-width: 65ch; }
 h2 { font-size: var(--t-body); font-weight: 600; margin: 0 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--ink); }
@@ -55,6 +57,7 @@ details.keybox .legend { margin-top: 10px; }
   <header>
     <!-- lockup -->
     <h1 id="h1"></h1>
+    <!-- boardlink -->
     <div class="nums" id="nums"></div>
     <p class="updated" id="updated">Connecting to live data</p>
   </header>

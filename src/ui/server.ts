@@ -53,7 +53,7 @@ import { DELIVERY_TIMING } from "../relay/bridge.ts";
 import { coordinatorDelivery } from "../relay/relaycast.ts";
 import { FLOTILLA, YOU, coordinatorSender } from "../senders.ts";
 import type { RelayHub, RelayMessage } from "../relay/hub.ts";
-import { notifierFor, notifyTool, type Notifier } from "../notify.ts";
+import { notifierFor, notifyFooter, notifyTool, type Notifier } from "../notify.ts";
 import { removePack, savePack, setDefaultPack } from "../packs.ts";
 import { accountEnv, checkSetup, isUnsetPlaceholder, problemOf as configProblemOf } from "../setup.ts";
 import { findRysticAccount, isRysticEnabled, simulatorCatalog, type SimulatorUi } from "../simulators.ts";
@@ -1892,7 +1892,8 @@ export async function serveUi(
       }
       if (req.method === "GET" && path === "/tree") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": PAGE_CSP, ...SECURITY_HEADERS });
-        return void res.end(treeHtml(undefined, box));
+        // A read-only tree link cannot open the board, so its page has no link to it.
+        return void res.end(treeHtml(undefined, box, { boardLink: !authToken || isAuthenticated(req, authToken) }));
       }
       if (req.method === "GET" && path === "/api/version") {
         return send(res, 200, { ...(revision ? { commit: revision } : {}), startedAt: new Date(startedAt).toISOString(), busy: [...seats.values()].filter((x) => x.channel.busy).map((x) => x.info.id) });
@@ -2721,7 +2722,7 @@ export async function serveUi(
   const port = boundPort;
   const url = `http://${host}:${port}`;
   process.stderr.write(`flotilla ui: ${url}${publicUrl ? ` (public: ${publicUrl.origin})` : ""}\n`);
-  if (notifier) notifier.footer = `Open the page: ${publicUrl?.origin ?? url}`;
+  if (notifier) notifier.footer = notifyFooter(publicUrl?.origin ?? url);
   return {
     url,
     checkIn: () => look(true),

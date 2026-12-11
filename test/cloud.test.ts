@@ -126,7 +126,7 @@ test("remote auth rejects unauthenticated requests, accepts bearer & HttpOnly se
   const port = new URL(ui.url).port;
   try {
     // Slack footer advertises the public origin without leaking the token.
-    assert.equal(notifier.footer, `Open the page: ${publicOrigin}`);
+    assert.equal(notifier.footer, `Work tree: ${publicOrigin}/tree · Board: ${publicOrigin}`);
     assert.equal(notifier.footer?.includes(token), false);
 
     // Host and Origin checks allow the configured publicOrigin while rejecting arbitrary hosts/origins.
