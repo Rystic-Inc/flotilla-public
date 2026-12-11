@@ -5,6 +5,23 @@
   </picture>
 </h1>
 
+<p>
+  <img src="docs/screenshots/04-board.png" alt="The Flotilla board: seven boats grouped under two coordinators, Harbor and Beacon, each with its status (working, done, on you, failed) and what its agent said last, next to Harbor's chat">
+</p>
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/18-tree.png" alt="The work tree: two goals, each coordinator's work items by state, branch, run and pull request, and a list of the three things that need you"></td>
+    <td width="50%"><img src="docs/screenshots/17-setup.png" alt="Setup: Boat connected, three AI model accounts ready, a $10 daily spending limit, model keys kept out of boats, and the setup check"></td>
+  </tr>
+  <tr>
+    <td align="center">The work tree (<code>/tree</code>)</td>
+    <td align="center">Setup</td>
+  </tr>
+</table>
+
+<sub>The board (top), the work tree and setup, shown with a made-up demo fleet.</sub>
+
 Run a fleet of coding agents in cloud sandboxes from your laptop. A coordinator
 launches [Boat](https://boat.dev) sandboxes ("boats"), each running one coding
 agent (Claude Code, Codex, or Gemini through Antigravity or pi). You pick the model and the
