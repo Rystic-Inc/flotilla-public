@@ -37,6 +37,29 @@ export interface RemoteCoordinator {
   account: string | null;
 }
 
+/** What `POST /api/coordinators` takes: a local coordinator runs in the page's process; a cloud one on its own boat. */
+export interface RemoteCoordinatorRequest {
+  mode: "local" | "cloud";
+  name?: string;
+  /** A local coordinator's one account. */
+  account?: string;
+  /** A cloud coordinator's accounts, and the boat it runs on. */
+  accounts?: string[];
+  agent?: string;
+  harness?: string;
+  model?: string;
+  effort?: string;
+  type?: string;
+  ttl_minutes?: number;
+}
+
+/** The coordinator `POST /api/coordinators` made, as the page lists it; a cloud one says its boat and whether it is still starting. */
+export type RemoteCreatedCoordinator = RemoteCoordinator & {
+  mode?: "local" | "cloud";
+  starting?: boolean;
+  cloud?: { boat: string; harness: string; model?: string; effort?: string; type: string; ttlMinutes: number };
+};
+
 export interface RemoteLaunchResult {
   boat: string;
   id: string;
@@ -213,6 +236,12 @@ export class RemoteClient {
 
   coordinators(): Promise<{ coordinators: RemoteCoordinator[]; choices: unknown[] }> {
     return this.call("GET", "/api/coordinators");
+  }
+
+  /** Makes a coordinator on the page; a cloud one's boat goes on starting after this returns. */
+  async createCoordinator(req: RemoteCoordinatorRequest): Promise<{ created: RemoteCreatedCoordinator; warnings?: string[] }> {
+    const { created, warnings } = await this.call<{ created: RemoteCreatedCoordinator; warnings?: string[] }>("POST", "/api/coordinators", req);
+    return { created, ...(warnings?.length ? { warnings } : {}) };
   }
 
   /** The coordinator a person names: by its id, else by its name (any case); an error naming them all when none or several match. */

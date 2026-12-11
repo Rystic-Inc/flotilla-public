@@ -41,9 +41,14 @@ Boats
   flotilla stop <name> | --all                         remove a boat (with --remote, the home boat removes its own)
 
 Coordinators
+  flotilla coordinator new [--mode local|cloud] [--name <n>] [--account <a>] [--json]
+      make a coordinator and print its id and name, and how to write to it (\`flotilla ask <name> "…"\`), which gives it its goal.
+      local (the default) runs in the page's own process; --mode cloud runs it on its own boat and also takes
+      [--agent <a> | --harness <h>] [--model <m>] [--effort <e>] [--type small|default|large|xlarge] [--ttl <minutes>] [--account <a>]...
+  flotilla coordinator ls [--json]                      the page's coordinators: id, name, working or idle, goal
   flotilla ask <coordinator> "<text>" [--no-wait]       write to a coordinator (id or name), print its replies until the turn ends
   flotilla chat <coordinator> [--last <n>]              read a coordinator's chat (its last n turns, default 3), and follow a running turn to its end
-      Both use the home boat's page when one is configured (--local: this machine's page).
+      All of these use the home boat's page when one is configured (--local: this machine's page).
 
 Work items (the plan, and each boat's branch and pull request after the boat is gone)
   flotilla work [ls] [--coordinator <id>] [--state left|now|you|done] [--json]
@@ -232,6 +237,8 @@ async function main(argv: string[]): Promise<void> {
       ref: { type: "string" },
       "public-url": { type: "string" },
       "auth-token-file": { type: "string" },
+      mode: { type: "string" },
+      name: { type: "string" },
     },
   });
 
@@ -484,6 +491,35 @@ async function main(argv: string[]): Promise<void> {
       fail(`${(e as Error).message}\n  Connect Boat by running \`${NPX_COMMAND}\` (or \`flotilla setup\`).`);
     }
     return cloudCommand(cloudFleet, positionals, values, openBrowser);
+  }
+
+  if (command === "coordinator" || command === "coordinators") {
+    const { RemoteClient } = await import("./remote.ts");
+    const { chatTarget, coordinatorRequest, listCoordinators, newCoordinator, unreachable } = await import("./home-cli.ts");
+    const sub = positionals[0] ?? (command === "coordinators" ? "ls" : undefined);
+    if (sub !== "new" && sub !== "ls") fail("coordinator needs new or ls: flotilla coordinator new [--mode local|cloud] | flotilla coordinator ls");
+    let req;
+    if (sub === "new") {
+      try {
+        req = coordinatorRequest(values);
+      } catch (e) {
+        fail((e as Error).message);
+      }
+    }
+    const target = chatTarget(config, {
+      remote: Boolean(values.remote || leadingRemote),
+      local: Boolean(values.local || leadingLocal),
+      ...(values.port !== undefined ? { port: Number(values.port) } : {}),
+    });
+    const client = new RemoteClient(target);
+    try {
+      if (req) await newCoordinator(client, req, { json: Boolean(values.json) });
+      else await listCoordinators(client, { json: Boolean(values.json) });
+    } catch (e) {
+      if ((e as Error).message === "fetch failed") fail(unreachable(target, (e as Error).cause ?? e).message);
+      fail((e as Error).message);
+    }
+    return;
   }
 
   if (command === "ask" || command === "chat") {
