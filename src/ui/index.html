@@ -12,6 +12,8 @@
   header { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--ink); }
   /* The lockup, top left (the style sheet's .lockup). */
   header h1 { display:flex; margin:0 6px 0 0; }
+  /* The link to the work tree, beside the buttons. */
+  header .pagelink { font-weight:600; white-space:nowrap; }
   main { display:grid; grid-template-columns:clamp(220px,18vw,280px) minmax(0,1fr) clamp(320px,26vw,400px); min-height:0; }
   section { display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--ink); }
   section:last-child { border-right:0; }
@@ -344,6 +346,7 @@
       </form>
     </div>
   </div>
+  <a class="pagelink" id="treeLink" href="/tree" title="The work tree: every goal, its agents, branches and pull requests, and what needs you">Work tree</a>
   <span id="status" role="status" aria-live="polite"></span>
   <button id="usageChip" title="Open usage" hidden></button>
   <button id="accountsBtn" title="Your AI model accounts: add, check, remove">Accounts</button>

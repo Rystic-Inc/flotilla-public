@@ -382,7 +382,10 @@ test("cloud open --tree prints the /tree link; --read-only prints a link that vi
     const cookie = login.headers.get("set-cookie")!.split(";")[0];
     assert.match(cookie, /^flotilla_view=/);
     const as = (path: string, init: RequestInit = {}) => fetch(home.ui.url + path, { redirect: "manual", ...init, headers: { cookie, "x-flotilla": "1", "content-type": "application/json", ...(init.headers as Record<string, string>) } });
-    assert.equal((await as("/tree")).status, 200);
+    const viewPage = await as("/tree");
+    assert.equal(viewPage.status, 200);
+    // A read-only link has no board to go to, so its tree page has no link to one.
+    assert.doesNotMatch(await viewPage.text(), /id="boardLink"/);
     const t = (await (await as("/api/tree")).json()) as any;
     assert.ok(Array.isArray(t.owners));
     const root = await as("/");
