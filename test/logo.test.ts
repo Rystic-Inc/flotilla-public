@@ -1,6 +1,7 @@
 // The Flotilla logo (RYS-10324): the F1 formation mark, five square boxes in a V pointing right with the lead box
 // filled, is in one folder with its lockup; every page the server sends names it as its favicon and shows the lockup
-// top left; the server hands the icons to anyone; and README.md opens with the lockup.
+// top left; the server hands the icons to anyone; and README.md opens with the lockup, with screenshots of the board,
+// the tree and setup under it (RYS-10321).
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
@@ -201,4 +202,15 @@ test("README.md opens with the lockup, reversed on a dark theme", () => {
   assert.match(top, /<source media="\(prefers-color-scheme: dark\)" srcset="src\/ui\/logo\/lockup-reversed\.svg">/);
   assert.match(top, /<img src="src\/ui\/logo\/lockup\.svg" alt="Flotilla" height="48">/);
   for (const m of top.matchAll(/(?:src|srcset)="([^"]+)"/g)) assert.ok(existsSync(new URL(`../${m[1]}`, import.meta.url)), `${m[1]} is not in the repo`);
+});
+
+test("README.md shows the board, the tree and setup under the lockup (RYS-10321), each a file in the repo with alt text", () => {
+  const readme = read("../README.md");
+  const afterLockup = readme.slice(readme.indexOf("</h1>") + 5);
+  const shots = [...afterLockup.slice(0, afterLockup.indexOf("\n## ")).matchAll(/<img src="(docs\/screenshots\/[^"]+)" alt="([^"]*)"/g)];
+  assert.deepEqual(shots.map((m) => m[1]).sort(), ["docs/screenshots/04-board.png", "docs/screenshots/17-setup.png", "docs/screenshots/18-tree.png"]);
+  for (const [, src, alt] of shots) {
+    assert.ok(existsSync(new URL(`../${src}`, import.meta.url)), `${src} is not in the repo`);
+    assert.ok(alt.trim().length > 20, `${src} has no alt text that says what it shows`);
+  }
 });
