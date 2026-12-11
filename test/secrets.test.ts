@@ -294,6 +294,59 @@ test("network policy fails closed without network.write, and supports live switc
   }
 });
 
+test("extend sets a boat's new end from now, keeps to boat.maxLifetimeSeconds, and works through the UI route", async () => {
+  const fake = fakeBoat();
+  const config = defaultConfig("test-");
+  config.boat.maxLifetimeSeconds = 4 * 3600;
+  const f = new Fleet(config, new BoatClient({ apiKey: "boat_admin", fetch: fake.fetchImpl }), { ANTHROPIC_API_KEY: "sk-ant" }, async () => CATALOG);
+  await f.launch({ name: "alpha", agent: "claude" });
+  const now = Date.parse("2026-12-11T12:00:00Z");
+  const box = fake.boxes.get("bx_1");
+  const patches = () => fake.calls.filter((c) => c.method === "PATCH" && c.path === "/sandboxes/bx_1").map((c) => c.body);
+
+  // Started an hour ago: two hours more fits under the four-hour ceiling.
+  box.createdAt = new Date(now - 3600_000).toISOString();
+  assert.deepEqual(await f.extend("alpha", 2 * 3600, now), { boat: "alpha", expiresAt: "2026-12-11T14:00:00.000Z", ttlSeconds: 7200, capped: false });
+  assert.deepEqual(patches().at(-1), { ttlSeconds: 7200 });
+
+  // Five hours more would pass it: it gets the three left, and says so.
+  const capped = await f.extend("alpha", 5 * 3600, now);
+  assert.equal(capped.capped, true);
+  assert.equal(capped.ttlSeconds, 3 * 3600);
+  assert.equal(capped.expiresAt, "2026-12-11T15:00:00.000Z");
+  assert.match(capped.note!, /capped at 4 h after it started \(boat\.maxLifetimeSeconds\)/);
+
+  // At its ceiling: refused, and Boat is not asked.
+  const before = patches().length;
+  box.createdAt = new Date(now - 4 * 3600_000 + 30_000).toISOString();
+  await assert.rejects(f.extend("alpha", 3600, now), /alpha is at its ceiling: boats run at most 4 h after they start/);
+  assert.equal(patches().length, before);
+
+  // No ceiling (0), or no known start: it gets what was asked.
+  config.boat.maxLifetimeSeconds = 0;
+  assert.equal((await f.extend("alpha", 3600, now)).capped, false);
+  config.boat.maxLifetimeSeconds = 4 * 3600;
+  delete box.createdAt;
+  assert.equal((await f.extend("alpha", 10 * 3600, now)).ttlSeconds, 10 * 3600);
+  await assert.rejects(f.extend("alpha", 0, now), /positive/);
+
+  // The page's route runs fleet_extend: minutes from now, an hour when not given.
+  const ui = await serveUi(f, { port: 0, saveConfig: () => {} });
+  try {
+    const post = (body: unknown) => fetch(`${ui.url}/api/boats/alpha/extend`, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) });
+    const ok = await post({ minutes: 30 });
+    assert.equal(ok.status, 200);
+    const r = await ok.json();
+    assert.equal(r.boat, "alpha");
+    assert.ok(Math.abs(r.ttlSeconds - 1800) <= 2, String(r.ttlSeconds));
+    assert.ok(Math.abs(Date.parse(r.expiresAt) - (Date.now() + 1800_000)) < 5000, r.expiresAt);
+    assert.ok(Math.abs((await (await post({})).json()).ttlSeconds - 3600) <= 2);
+    assert.ok(Math.abs(patches().at(-1).ttlSeconds - 3600) <= 2);
+  } finally {
+    await ui.close();
+  }
+});
+
 test("canLaunch fails closed when scoped Boat keys cannot be created, and revokes the key if sandbox creation fails", async () => {
   const config = defaultConfig("test-");
   config.packs.launch = { canLaunch: true };

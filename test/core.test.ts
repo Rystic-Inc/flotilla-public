@@ -402,7 +402,7 @@ test("a coordinator steers its own boats and those with none, and only reads ano
   assert.deepEqual(((await tool("fleet_list").run(f, { all: true }, me)) as any[]).map((b) => [b.name, b.coordinator]), [["loose", "none"], ["mine", "you"], ["theirs", "c2"]]);
   assert.equal(((await tool("fleet_list").run(f, {})) as any[]).length, 3, "a terminal sees every boat");
 
-  for (const [name, args] of [["fleet_tell", { text: "x" }], ["fleet_prompt", { text: "x" }], ["fleet_interrupt", {}], ["fleet_exec", { command: "ls" }], ["fleet_stop", {}]] as const) {
+  for (const [name, args] of [["fleet_tell", { text: "x" }], ["fleet_prompt", { text: "x" }], ["fleet_interrupt", {}], ["fleet_exec", { command: "ls" }], ["fleet_extend", {}], ["fleet_stop", {}]] as const) {
     await assert.rejects(tool(name).run(f, { name: "theirs", ...args }, me), /theirs is another coordinator's boat \(c2\)/, name);
   }
   assert.match(String(await tool("fleet_read").run(f, { name: "theirs" }, me)), /asked/);

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import type { Glance } from "../src/checkin.ts";
 import type { BoatInfo, Fleet } from "../src/fleet.ts";
 import { WorkStore, type PullRequest } from "../src/work.ts";
-import { DEFAULT_MAX_LIFETIME_SECONDS, KEEP_ALIVE_BY_MS, WorkTracker, boatBranches, keepAlivePlan, readBoatGit, checksOf, deriveState, failingChecks, mergesItself, githubReader, newestReview, parseBoatBranches, parsePrUrl, repoOfRemote, type PrNews } from "../src/work-tracker.ts";
+import { DEFAULT_MAX_LIFETIME_SECONDS, KEEP_ALIVE_BY_MS, WorkTracker, boatBranches, keepAlivePlan, lifetimeCap, readBoatGit, checksOf, deriveState, failingChecks, mergesItself, githubReader, newestReview, parseBoatBranches, parsePrUrl, repoOfRemote, type PrNews } from "../src/work-tracker.ts";
 
 const boat = (name: string, item?: string, extra: Partial<BoatInfo> = {}): BoatInfo => ({ id: `bx_${name}`, name, state: "ready", harness: "claude", accounts: [], ...(item ? { item } : {}), ...extra });
 const glance = (name: string, g: Partial<Glance>): Glance => ({ name, events: 3, working: false, failed: false, ...g });
@@ -680,6 +680,11 @@ test("a boat whose item is in progress is given more time near its end, up to it
   // 0 turns it off.
   assert.equal(keepAlivePlan(b(-50, 10), "now", now, 0), undefined);
   assert.equal(DEFAULT_MAX_LIFETIME_SECONDS, 12 * 3600);
+  // The same ceiling `flotilla extend` keeps to: what is asked, cut at the ceiling, and uncut with none or no known start.
+  assert.deepEqual(lifetimeCap(at(-60), now, 2 * H, 12 * H), { until: now + 2 * H, capped: false });
+  assert.deepEqual(lifetimeCap(at(-11 * 60), now, 2 * H, 12 * H), { until: now + H, capped: true });
+  assert.deepEqual(lifetimeCap(at(-60), now, 20 * H, 0), { until: now + 20 * H, capped: false });
+  assert.deepEqual(lifetimeCap(undefined, now, 20 * H, 12 * H), { until: now + 20 * H, capped: false });
 });
 
 test("the page keeps a boat on while its item is in progress, says so once, and leaves it alone once the item stops", async () => {
