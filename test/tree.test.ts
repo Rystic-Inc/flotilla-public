@@ -593,35 +593,43 @@ test("an item that stopped with nothing asked of the person is under Waiting: no
   assert.match(byL(after, "Validated end to end").t, /After: Nightly diff \(w\d+, done\)/);
 });
 
-test("a work item's hover shows what each live boat said last", () => {
+test("a work item's hover is its name and what its boats said last, and nothing else", () => {
   const one = buildTree({
     coordinators: [coord],
-    boats: [{ name: "b1", state: "running", coordinator: "c1", item: "w1", glance: { working: true, reason: "Running the tests on main" } }],
-    items: [item({ id: "w1", title: "Checkout page", state: "now", boats: ["b1"] })],
+    boats: [{ name: "b1", state: "running", coordinator: "c1", item: "w1", glance: { working: true, reason: "Running the tests", latest: "Running the tests on main. Two failed in tree.test.ts, fixing those next." } }],
+    items: [item({ id: "w1", title: "Checkout page", state: "now", boats: ["b1"], notes: "RYS-1" })],
   });
-  assert.match(items(one)[0].t, /\nLatest: Running the tests on main\n/);
+  assert.equal(items(one)[0].t, "Checkout page\nRunning the tests on main. Two failed in tree.test.ts, fixing those next.");
   const two = buildTree({
     coordinators: [coord],
     boats: [
       { name: "b1", state: "running", coordinator: "c1", item: "w1", glance: { working: true, reason: "Pushing the branch" } },
-      { name: "b2", state: "idle", coordinator: "c1", item: "w1", glance: { working: false, reason: "PR opened" } },
+      { name: "b2", state: "idle", coordinator: "c1", item: "w1", glance: { working: false, latest: "PR opened" } },
       { name: "b3", state: "idle", coordinator: "c1", item: "w1", glance: { working: false } },
     ],
     items: [item({ id: "w1", title: "Checkout page", state: "now", boats: ["b1", "b2", "b3"] })],
   });
-  const t = items(two)[0].t;
-  assert.match(t, /\nLatest: b1: Pushing the branch\nLatest: b2: PR opened\n/);
-  assert.ok(!t.includes("b3:"));
-  const none = buildTree({ coordinators: [coord], boats: [], items: [item({ id: "w1", title: "Checkout page", state: "left" })] });
-  assert.ok(!items(none)[0].t.includes("Latest:"));
+  assert.equal(items(two)[0].t, "Checkout page\nb1: Pushing the branch\nb2: PR opened");
+  const quiet = buildTree({
+    coordinators: [coord],
+    boats: [{ name: "b1", state: "running", coordinator: "c1", item: "w1", glance: { working: true } }],
+    items: [item({ id: "w1", title: "Checkout page", state: "now", boats: ["b1"] })],
+  });
+  assert.match(items(quiet)[0].t, /^Checkout page\nWork item w1/);
+  const done = buildTree({
+    coordinators: [coord],
+    boats: [{ name: "b1", state: "idle", coordinator: "c1", item: "w1", glance: { working: false, latest: "Merged." } }],
+    items: [item({ id: "w1", title: "Checkout page", state: "done", boats: ["b1"] })],
+  });
+  assert.ok(!items(done)[0].t.includes("Merged."));
 });
 
-test("a boat working on after its item is done shows what it said last", () => {
+test("a boat working on after its item is done hovers as what it said last", () => {
   const tree = buildTree({
     coordinators: [coord],
-    boats: [{ name: "b1", state: "running", coordinator: "c1", item: "w1", glance: { working: true, reason: "Watching the release run" } }],
+    boats: [{ name: "b1", state: "running", coordinator: "c1", item: "w1", glance: { working: true, latest: "Watching the release run" } }],
     items: [item({ id: "w1", title: "Checkout page", state: "done", boats: ["b1"] })],
   });
   const row = items(tree).find((i) => i.r === "running")!;
-  assert.match(row.t, /\nLatest: Watching the release run$/);
+  assert.equal(row.t, "b1, after Checkout page\nWatching the release run");
 });

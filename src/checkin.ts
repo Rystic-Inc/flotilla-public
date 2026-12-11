@@ -32,6 +32,8 @@ export interface Glance {
   status?: BoatStatus;
   /** One-line reason pulled from the agent's last message or error. */
   reason?: string;
+  /** The agent's last message or error, flattened and cut to 300 characters: what it is doing now, for the tree's hover. */
+  latest?: string;
   /** Pull request links found in responses and tool outputs. */
   prs?: PullRequestLink[];
   /** Number of unique files created by the agent. */
@@ -82,6 +84,9 @@ function asksHuman(text: string): boolean {
   if (/\?(?:\s|$|["')\]])/.test(plain)) return true;
   return NEEDS_HUMAN_RE.test(plain);
 }
+
+/** How much of the agent's last message the tree's hover shows. */
+const LATEST_MAX = 300;
 
 function cleanLine(text: string, max = 110): string {
   const flat = text
@@ -211,11 +216,16 @@ export function glanceOf(name: string, events: AgentEvent[], opts?: GlanceOption
             : undefined;
 
   let reason: string | undefined;
+  let latest: string | undefined;
   if (failed) {
     const errText = last?.kind === "error" ? last.message : lastPrompt?.error ? lastPrompt.error : lastText;
-    if (errText) reason = cleanLine(errText);
+    if (errText) {
+      reason = cleanLine(errText);
+      latest = cleanLine(errText, LATEST_MAX);
+    }
   } else if (lastText) {
     reason = reasonFromText(lastText, needsYou);
+    latest = cleanLine(lastText, LATEST_MAX);
   }
 
   const prs = extractPrs(events);
@@ -229,6 +239,7 @@ export function glanceOf(name: string, events: AgentEvent[], opts?: GlanceOption
     failed,
     ...(status ? { status } : {}),
     ...(reason ? { reason } : {}),
+    ...(latest ? { latest } : {}),
     ...(prs.length ? { prs } : {}),
     ...(filesCreated > 0 ? { filesCreated } : {}),
     ...(testsPassed ? { testsPassed } : {}),

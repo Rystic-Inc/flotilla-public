@@ -457,3 +457,12 @@ test("turn-end events across claude, codex, pi, and antigravity mark finished bo
   assert.equal(busy.working, true);
   assert.equal(busy.status, "working");
 });
+
+test("a glance keeps the last message up to 300 characters as latest, beside the short reason", () => {
+  const long = "First line of the update.\n\n" + "word ".repeat(100);
+  const g = glanceOf("a", [ev.prompt("1"), ev.response("1", long), ev.done()]);
+  assert.ok(g.reason!.length <= 111, g.reason);
+  assert.ok(g.latest!.startsWith("First line of the update. word word"));
+  assert.ok(g.latest!.length > 200 && g.latest!.length <= 301, String(g.latest!.length));
+  assert.equal(glanceOf("b", [ev.prompt("1"), ev.response("1", "Short.")]).latest, "Short.");
+});
