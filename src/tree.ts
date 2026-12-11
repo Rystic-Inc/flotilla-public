@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { UNKNOWN_PERSON } from "./config.ts";
 import { redactDeep } from "./redact.ts";
 import { withStyle } from "./style.ts";
+import { treeTitle, withTitle } from "./title.ts";
 import { openSummary, type OpenItem } from "./open.ts";
 import { asRead, type WorkItem, type WorkState } from "./work.ts";
 
@@ -95,6 +96,8 @@ export interface TreeMeta {
   open?: { rulings: number; followups: number; overdue: number };
   /** ISO time of the newest change on the page. */
   at: string;
+  /** The cloud home box the tree is from (`zach-home`), which the page's title starts with; unset run locally. */
+  box?: string;
 }
 
 /** `meta/page` and `owners/<id>`, as the skill's Artifact database held them. */
@@ -112,6 +115,8 @@ export interface TreeInput {
   /** The time a ruling's wait is judged by (the open queue's clock); now when unset. */
   now?: number;
   person?: string;
+  /** The cloud home box this runs on, which the page is titled with. */
+  box?: string;
 }
 
 // Longest names sent, in characters (DISPLAY-RULES.md); the page cuts each to the width its box is drawn at.
@@ -572,6 +577,7 @@ export function buildTree(raw: TreeInput): Tree {
       { n: String(counts.you), label: "waiting on you" },
     ],
     at: iso(newest),
+    ...(input.box ? { box: input.box } : {}),
   };
   const open = openSummary(input.open ?? [], input.now);
   if (open.rulings + open.followups) meta.open = open;
@@ -674,11 +680,15 @@ const escapeHtml = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g,
 
 const PAGE = new URL("./ui/tree.html", import.meta.url);
 
-/** The page's HTML; with a tree, that tree is baked in, so the file opens with no server. */
-export function treeHtml(tree?: Tree): string {
-  const page = withStyle(readFileSync(PAGE, "utf8"));
-  if (!tree) return page;
+/**
+ * The page's HTML; with a tree, that tree is baked in, so the file opens with no server. Its title is the one the
+ * page sets once it has the tree: after the name of the home box the tree is from (the tree's, else `box`).
+ */
+export function treeHtml(tree?: Tree, box?: string): string {
+  const styled = withStyle(readFileSync(PAGE, "utf8"));
+  if (!tree) return withTitle(styled, treeTitle(undefined, box));
   tree = redactDeep(tree);
+  const page = withTitle(styled, treeTitle(tree.meta.h1, tree.meta.box ?? box));
   // A reader that runs no script (or reads the file as text) gets the same tree as an outline.
   const outline = `<details class="outline"><summary>The tree as text</summary><pre>${escapeHtml(treeText(tree))}</pre></details>`;
   // `<` is escaped so no title can close the script element.

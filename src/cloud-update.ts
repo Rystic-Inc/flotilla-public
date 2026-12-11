@@ -5,12 +5,13 @@
 //      into ~/.flotilla/next, installs its dependencies there, and checks that it runs. Nothing the
 //      service uses is touched yet, so a failure here leaves the box as it was;
 //   3. moves the running copy to ~/.flotilla/previous and the new one into its place (~/.flotilla/src,
-//      where /usr/local/bin/flotilla points), and restarts the service;
+//      where /usr/local/bin/flotilla points), names the box in its cloud.env (its pages are titled with
+//      its name) when that does not yet, and restarts the service;
 //   4. waits for the page to answer on the box with the new commit (`/api/version`). A turn the restart
 //      cut short carries on by itself once the page is back (the page keeps its chat and resumes it);
 //   5. if the page does not come back on the new commit, the previous copy goes back and the service is
 //      restarted on it, and the command fails saying so.
-import { CLOUD_SERVICE_NAME, CLOUD_SUPERVISOR_LOOP, LIVE_STATES } from "./cloud.ts";
+import { CLOUD_NAME_ENV, CLOUD_SERVICE_NAME, CLOUD_SUPERVISOR_LOOP, LIVE_STATES, cloudNameLine } from "./cloud.ts";
 import { listHomeBoxes, resolveHomeBox } from "./cloud-move.ts";
 import { isSafeGitSource, ownSource, type Fleet } from "./fleet.ts";
 import { REVISION_FILE } from "./version.ts";
@@ -97,8 +98,29 @@ const linkLines = [
   "esac",
 ];
 
-/** Puts the staged copy in place of the running one, keeping the running one as ~/.flotilla/previous, and restarts the service. */
-export function cloudUpdateSwitchScript(): string {
+/**
+ * Names the box in its cloud.env (`export FLOTILLA_CLOUD_NAME=<name>`), so the page the restart starts titles its
+ * tabs with the box's name. A box set up before its pages were titled so has no such line; one that has another
+ * name's has it replaced.
+ */
+function nameLines(name: string | undefined): string[] {
+  const line = cloudNameLine(name);
+  if (!line) return [];
+  const env = "~/.config/flotilla/cloud.env";
+  return [
+    `if [ -f ${env} ] && ! grep -qsx ${quote(line)} ${env}; then`,
+    `  sed -i '/^export ${CLOUD_NAME_ENV}=/d' ${env}`,
+    `  if [ -n "$(tail -c1 ${env})" ]; then echo >> ${env}; fi`,
+    `  printf '%s\\n' ${quote(line)} >> ${env}`,
+    "fi",
+  ];
+}
+
+/**
+ * Puts the staged copy in place of the running one, keeping the running one as ~/.flotilla/previous, and restarts
+ * the service; with the box's name, names the box in its cloud.env first.
+ */
+export function cloudUpdateSwitchScript(name?: string): string {
   return [
     header("switch"),
     "set -euo pipefail",
@@ -107,6 +129,7 @@ export function cloudUpdateSwitchScript(): string {
     "if [ -e ~/.flotilla/src ]; then mv ~/.flotilla/src ~/.flotilla/previous; fi",
     "mv ~/.flotilla/next ~/.flotilla/src",
     ...linkLines,
+    ...nameLines(name),
     ...restartLines(),
     "echo switched",
   ].join("\n");
@@ -250,7 +273,7 @@ export async function cloudUpdate(fleet: Fleet, boxRef: string | undefined, opts
     (e) => (warnings.push(`could not ask the page which coordinators were working before the restart: ${(e as Error).message}`), [] as string[]),
   );
   log(`Restarting flotilla on ${box.name} on ${stage.to.slice(0, 12)}${before.length ? `; ${before.join(", ")} ${before.length === 1 ? "is" : "are"} mid-turn and carry on once it is back` : ""}...`);
-  const switched = await exec(cloudUpdateSwitchScript(), 120);
+  const switched = await exec(cloudUpdateSwitchScript(box.name), 120);
   const seconds = opts.healthSeconds ?? 120;
   let failure: string | undefined;
   let after: string[] = [];
