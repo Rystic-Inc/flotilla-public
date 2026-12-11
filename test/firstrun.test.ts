@@ -497,3 +497,13 @@ test("scripted fresh-machine run: `node bin/flotilla.mjs --no-open` starts clean
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the README's npx commands name the published package", () => {
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { name: string };
+  // An unscoped "flotilla" on npm belongs to an unrelated project.
+  assert.match(pkg.name, /^@[a-z0-9-]+\/flotilla$/);
+  const named = [...readme.matchAll(/npx ([^\s`)]+)/g)].map((m) => m[1]);
+  assert.ok(named.length > 0, "the README shows an npx command");
+  for (const name of named) assert.equal(`npx ${name}`, NPX_COMMAND);
+});

@@ -4,7 +4,7 @@ Thanks for your interest in contributing to Flotilla!
 
 ## Prerequisites
 
-- **Node.js 22.18 or newer** (Flotilla runs `.ts` files directly using Node's native type-stripping — there is no build step).
+- **Node.js 22.18 or newer.** A checkout runs its `.ts` files directly with Node's type stripping, so there is no build step while you work. Node does not strip types under `node_modules`, so `npm pack` and `npm publish` compile `src/` to `dist/` first (`npm run build`); the published package carries only `dist/`.
 - **npm** (bundled with Node.js).
 
 ## Local setup

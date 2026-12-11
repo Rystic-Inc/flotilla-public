@@ -1,5 +1,5 @@
 {
-  "name": "flotilla",
+  "name": "@rystic/flotilla",
   "version": "0.1.0",
   "description": "Launch coding agents in Boat sandboxes, let them talk over Agent Relay, and watch and steer them from one place.",
   "license": "Apache-2.0",
@@ -27,13 +27,15 @@
   "type": "module",
   "engines": { "node": ">=22.18" },
   "bin": { "flotilla": "bin/flotilla.mjs" },
-  "files": ["bin", "src"],
+  "files": ["bin", "dist"],
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
     "test": "node --test --import ./test/setup.ts \"test/*.test.ts\"",
     "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
     "prepublishOnly": "npm run typecheck && npm test",
     "ui": "node src/ui/server.ts",
     "verify:e2e": "node e2e/verify.ts"

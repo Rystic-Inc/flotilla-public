@@ -36,8 +36,8 @@ test("the mark and the lockup are SVG files in one folder, with the favicons", (
   for (const f of ["mark.svg", "mark-reversed.svg", "lockup.svg", "lockup-reversed.svg", "favicon.svg", "mark-16.svg", "favicon.ico", "apple-touch-icon.png", "README.md"]) {
     assert.ok(files.includes(f), `src/ui/logo/ has no ${f}`);
   }
-  // The folder ships with the package, as the server reads the icons from it.
-  assert.ok(JSON.parse(read("../package.json")).files.includes("src"));
+  // The folder ships with the package in dist/, as the server reads the icons from it.
+  assert.ok(JSON.parse(read("../package.json")).files.includes("dist"));
 });
 
 test("mark.svg is F1 exactly as picked; its reversed copy swaps black for white", () => {
