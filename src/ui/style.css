@@ -11,12 +11,13 @@
   This file is the style's one home. Every page (src/ui/index.html, src/ui/tree.html, the sign-in
   page in src/ui/server.ts, a saved `flotilla tree --html`, and the specimen sheet src/ui/style.html)
   has it put in its head where the page marks the place with a "style.css" comment (src/style.ts),
-  with the favicons from src/ui/logo/ just before it.
+  with the favicons from src/ui/logo/ just before it and the theme's script just after it.
   A page's own <style> is its layout, written in these tokens: no page holds a colour, a font or a
   box state of its own.
 
   The rules:
-    1. Light only. No dark palette.
+    1. Light and dark are one palette, reversed: dark swaps paper and ink. A page follows the
+       system until its switch is used; the choice is then kept.
     2. Three tokens do the work: paper, ink and soft. A hairline grey (rule) separates rows.
     3. Black fill means you: what you said, what waits on you, and the one button that acts for you.
     4. Red is the only hue, and it only warns: a spend meter near or at its limit, and Stop.
@@ -34,10 +35,11 @@
 /* 1. Tokens -----------------------------------------------------------------------------------
    Colour: ink draws, paper is the ground, soft is secondary words and empty boxes, rule is the
    hairline between rows and nothing else, warn is the one hue (a spend meter near or at its
-   limit, and Stop). Type: the sizes the screens use, in px. Geometry and motion: see sections 3
+   limit, and Stop). Dark gives the same five tokens reversed, under data-theme="dark", which the
+   theme's script (src/style.ts) sets on the root before the page draws. Type: the sizes the screens use, in px. Geometry and motion: see sections 3
    and 5. */
 :root {
-  --paper: #ffffff;
+  --paper: #f7f4ef;
   --ink: #000000;
   --soft: #555555;
   --rule: #d9d9d9;
@@ -68,7 +70,16 @@
 
   color-scheme: light;
 }
-:root[data-theme="dark"] { color-scheme: light; }
+/* Dark: the same five, reversed. Paper is black and ink is the light sheet's cream (rystic.ai's page colour); red is lifted to read on black. */
+:root[data-theme="dark"] {
+  --paper: #000000;
+  --ink: #f7f4ef;
+  --soft: #aaaaaa;
+  --rule: #262626;
+  --warn: #e5533f;
+
+  color-scheme: dark;
+}
 
 
 /* 2. Base and controls ------------------------------------------------------------------------ */
@@ -167,6 +178,10 @@ svg .glyph { fill: none; stroke: var(--paper); stroke-width: 1.6; }
 /* On or off: a filled or a hollow 8px square. */
 .sq, .mark.live, .mark.off { display: inline-block; flex: none; width: 8px; height: 8px; border: 1px solid var(--ink); background: var(--ink); font-size: 0; vertical-align: 0; }
 .sq.off, .mark.off { background: var(--paper); }
+/* The theme switch (a "theme" comment in a page, src/style.ts): a button whose square is filled when dark is on. */
+.theme { display: inline-flex; align-items: center; gap: 7px; flex: none; }
+.theme .sq { background: var(--paper); }
+:root[data-theme="dark"] .theme .sq { background: var(--ink); }
 /* Tabs: soft words; the chosen one is ink, bold, on a 2px rule. */
 .tab { border: 0; background: none; padding: 2px 0; font: 400 var(--t-ui) var(--sans); color: var(--soft); }
 .tab.on { color: var(--ink); font-weight: 700; border-bottom: 2px solid var(--ink); }

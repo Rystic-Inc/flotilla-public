@@ -143,6 +143,8 @@
   #usageChip .sub { font-size:var(--t-ui); }
   #usageChip .mark { color:var(--warn); }
   .setup-btn { display:inline-flex; gap:7px; align-items:center; }
+  /* The theme switch, last in the header, at the size of the buttons beside it. */
+  header > .theme { padding:7px 12px; }
   #setupBtn.on { outline:1px solid var(--ink); outline-offset:var(--rule-gap); }
   .mark { font-size:10px; } .mark.warn, .mark.crit { color:var(--ink); }
 
@@ -351,6 +353,7 @@
   <button id="usageChip" title="Open usage" hidden></button>
   <button id="accountsBtn" title="Your AI model accounts: add, check, remove">Accounts</button>
   <button class="setup-btn" id="setupBtn" title="First-run setup, Boat connection, spending limit, and setup check"><span class="sq off" id="setupDot" aria-hidden="true"></span>Setup</button>
+  <!-- theme -->
 </header>
 <div id="setupView" hidden>
   <div class="setup-wrap">
