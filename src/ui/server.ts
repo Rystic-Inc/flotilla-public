@@ -701,6 +701,9 @@ const LOGIN_PAGE = `<!doctype html>
   main, form { display: flex; flex-direction: column; gap: 12px; }
   h1 { display: flex; margin: 0 0 4px; }
   h1 .lockup { font-size: var(--t-head); }
+  /* The theme switch, in the card's top right corner, level with the lockup. */
+  main { position: relative; }
+  main > .theme { position: absolute; top: 22px; right: 22px; width: auto; }
   p { margin: 0; color: var(--soft); }
   p code { color: var(--ink); }
   input { width: 100%; }
@@ -716,6 +719,7 @@ const LOGIN_PAGE = `<!doctype html>
     <button class="primary" type="submit">Sign in</button>
   </form>
   <div id="err" class="alert" role="alert" hidden><span class="cap cross" aria-hidden="true"></span><span class="grow" id="errText"></span></div>
+<!-- theme -->
 </main>
 <script>
 const err = document.getElementById("err"), errText = document.getElementById("errText");

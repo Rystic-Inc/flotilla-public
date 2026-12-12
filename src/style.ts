@@ -15,6 +15,48 @@ export const LOGO_DIR = new URL("./ui/logo/", import.meta.url);
 /** Where a page asks for the lockup. */
 export const LOCKUP_MARK = "<!-- lockup -->";
 
+/** Where a page asks for the theme switch. */
+export const THEME_MARK = "<!-- theme -->";
+
+/** Where a browser keeps a person's choice of theme. */
+export const THEME_KEY = "flotilla-theme";
+
+/**
+ * The theme's script, in a page's head just after the style sheet, so it runs before the page draws: it sets
+ * `data-theme` on the root to the person's kept choice, or else to the system's, follows the system and other tabs
+ * while no choice is kept, and makes every theme switch on the page (`.theme`) turn dark on and off.
+ */
+export function themeScript(): string {
+  return `<script id="theme-script">
+(function () {
+  var KEY = ${JSON.stringify(THEME_KEY)}, root = document.documentElement, system = matchMedia("(prefers-color-scheme: dark)"), picked = null;
+  function kept() { try { var t = localStorage.getItem(KEY); return t === "dark" || t === "light" ? t : null; } catch (e) { return null; } }
+  function show() {
+    var theme = picked || kept() || (system.matches ? "dark" : "light");
+    root.setAttribute("data-theme", theme);
+    var all = document.querySelectorAll(".theme");
+    for (var i = 0; i < all.length; i++) all[i].setAttribute("aria-pressed", theme === "dark" ? "true" : "false");
+  }
+  show();
+  system.addEventListener("change", show);
+  addEventListener("storage", function (e) { if (e.key === KEY) { picked = null; show(); } });
+  document.addEventListener("DOMContentLoaded", show);
+  document.addEventListener("click", function (e) {
+    var b = e.target && e.target.closest ? e.target.closest(".theme") : null;
+    if (!b) return;
+    picked = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    try { localStorage.setItem(KEY, picked); } catch (err) {}
+    show();
+  });
+})();
+</script>`;
+}
+
+/** The theme switch: a button whose square is filled when dark is on (`.theme` in src/ui/style.css). */
+export function themeSwitchHtml(): string {
+  return `<button class="theme small" type="button" aria-pressed="false" title="Switch between light and dark"><span class="sq" aria-hidden="true"></span>Dark</button>`;
+}
+
 /**
  * The favicons a page names. The ICO, for a browser that takes no SVG icon, comes first and says its size, so a
  * browser that does take one still picks the SVG. The SVG is put in the page itself, so a saved copy keeps it.
@@ -47,13 +89,14 @@ export function lockupHtml(): string {
 
 /**
  * A page with the style sheet put in its head where it says `<!-- style.css -->`, with the favicons just before
- * it, and the lockup wherever the page asks for it. The page still loads nothing from outside itself, so a saved
+ * it and the theme's script just after it, and the lockup and the theme switch wherever the page asks for them. The page still loads nothing from outside itself, so a saved
  * copy keeps its style and its logo. The files are read on each call, as the pages are.
  */
 export function withStyle(page: string): string {
   if (!page.includes(STYLE_MARK)) return page;
   const css = readFileSync(STYLE_SHEET, "utf8");
   return page
-    .replace(STYLE_MARK, () => `${faviconLinks()}\n<style id="style-sheet">\n${css}</style>`)
-    .replaceAll(LOCKUP_MARK, () => lockupHtml());
+    .replace(STYLE_MARK, () => `${faviconLinks()}\n<style id="style-sheet">\n${css}</style>\n${themeScript()}`)
+    .replaceAll(LOCKUP_MARK, () => lockupHtml())
+    .replaceAll(THEME_MARK, () => themeSwitchHtml());
 }
