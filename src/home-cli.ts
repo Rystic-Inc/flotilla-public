@@ -232,9 +232,39 @@ export async function listCoordinators(client: RemoteClient, opts: { json?: bool
   }
   if (!coordinators.length) o.err('no coordinators. Make one: flotilla coordinator new\n');
   for (const c of coordinators) {
-    o.out(`${c.id}  ${c.name}  ${c.busy ? "working" : "idle"}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""}\n`);
+    o.out(`${c.id}  ${c.name}  ${c.paused ? "paused" : c.busy ? "working" : "idle"}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""}\n`);
   }
   return coordinators;
+}
+
+/**
+ * `flotilla pause <coordinator>`: holds the coordinator and its boats where they stand. Nothing is stopped, so
+ * nothing is lost; the boats are kept on (and go on costing machine time) until `flotilla resume`.
+ */
+export async function pauseCoordinator(client: RemoteClient, ref: string, opts: { json?: boolean; o?: ChatOut } = {}): Promise<void> {
+  const o = opts.o ?? stdio;
+  const c = await client.findCoordinator(ref);
+  const r = await client.pauseCoordinator(c.id);
+  if (opts.json) return void o.out(JSON.stringify(r, null, 2) + "\n");
+  o.out(`paused ${c.name} (${c.id}): ${r.boats.length} boat${r.boats.length === 1 ? "" : "s"} held, none stopped\n`);
+  for (const b of r.boats) {
+    o.out(`  ${b.name}  ${b.interrupted ? "turn interrupted" : "no turn interrupted"}${b.keptUntil ? ` · kept on until ${b.keptUntil}` : ""}${b.error ? ` · ${b.error}` : ""}\n`);
+  }
+  o.out(
+    "  Only your own messages reach it now; boats' messages and check-ins wait.\n" +
+      "  Its boats are kept on until you resume it, past the usual lifetime limit, and cost machine time meanwhile.\n" +
+      "  Do not stop a boat to save money: a stopped boat's disk is not kept. Have it push its work first.\n" +
+      `  Carry on with: flotilla resume ${ref}\n`,
+  );
+}
+
+/** `flotilla resume <coordinator>`: lifts the pause; the coordinator is handed what waited. */
+export async function resumeCoordinator(client: RemoteClient, ref: string, opts: { json?: boolean; o?: ChatOut } = {}): Promise<void> {
+  const o = opts.o ?? stdio;
+  const c = await client.findCoordinator(ref);
+  const r = await client.resumeCoordinator(c.id);
+  if (opts.json) return void o.out(JSON.stringify(r, null, 2) + "\n");
+  o.out(r.resumed ? `resumed ${c.name} (${c.id}): it reads what waited; tell it what to do next with flotilla ask ${ref} "…"\n` : `${c.name} (${c.id}) was not paused\n`);
 }
 
 /**

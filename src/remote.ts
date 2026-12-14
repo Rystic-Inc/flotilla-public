@@ -34,7 +34,17 @@ export interface RemoteCoordinator {
   name: string;
   goal: { text: string; met?: boolean; setAt: number; metAt?: number } | null;
   busy: boolean;
+  /** True while the person's pause holds (`flotilla pause`). */
+  paused?: boolean;
   account: string | null;
+}
+
+/** One of a paused coordinator's boats, as `flotilla pause` left it. */
+export interface RemoteHeldBoat {
+  name: string;
+  interrupted: boolean;
+  keptUntil?: string;
+  error?: string;
 }
 
 /** What `POST /api/coordinators` takes: a local coordinator runs in the page's process; a cloud one on its own boat. */
@@ -264,6 +274,16 @@ export class RemoteClient {
       text,
       ...(images?.length ? { images } : {}),
     });
+  }
+
+  /** Pauses a coordinator and its boats where they stand: nothing is stopped, so nothing is lost. */
+  pauseCoordinator(id: string): Promise<RemoteCoordinator & { boats: RemoteHeldBoat[] }> {
+    return this.call("POST", `/api/coordinators/${encodeURIComponent(id)}/pause`, {});
+  }
+
+  /** Lifts a coordinator's pause; `resumed` is false when it was not paused. */
+  resumeCoordinator(id: string): Promise<RemoteCoordinator & { resumed: boolean }> {
+    return this.call("POST", `/api/coordinators/${encodeURIComponent(id)}/resume`, {});
   }
 
   /** A coordinator's chat so far (after `since`), and whether a turn is running. */

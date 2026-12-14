@@ -867,7 +867,13 @@ today's figure.
   do not argue with it.
 - **No snapshots after stop.** Boats are created with `snapshots: false` and
   deleted rather than stopped. Give them short lifetimes (`--ttl`, default two
-  hours).
+  hours). Because of this, never stop a boat to hold its work
+  (`flotilla stop`, or `boat stop` with the Boat CLI): its disk and its
+  agent's conversation are erased, and it cannot be resumed. To hold work
+  without losing it, pause its coordinator: `flotilla pause <coordinator>`
+  interrupts the running turns, lets only your own messages reach the
+  coordinator, and keeps its boats on (past `boat.maxLifetimeSeconds`, and
+  costing machine time) until `flotilla resume <coordinator>`.
 - **Local UI protection.** The page and its API listen on loopback and refuse
   cross-site requests or requests without the page's own `x-flotilla: 1`
   header, since a launch spends money.

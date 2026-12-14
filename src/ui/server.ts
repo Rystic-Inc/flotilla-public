@@ -63,7 +63,7 @@ import { GOAL_FIRST, fleetToolsFor, goalTool, launchMany, notifyOnRuling, ruling
 import { OpenConflict, OpenNotFound, OpenStore, isOpenFilter, newOpenItem, openSummary, reminderDigest, snoozeUntil, TEXT_MAX, type OpenItem } from "../open.ts";
 import type { UsageTracker } from "../usage/tracker.ts";
 import { WORK_STATES, WorkStore, asRead, isWorkState, type ItemChange, type PullRequest, type WorkItem, type WorkState } from "../work.ts";
-import { WORK_SYNC_SECONDS, WorkTracker, type PrNews, type WorkTrackerOptions } from "../work-tracker.ts";
+import { KEEP_ALIVE_BY_MS, WORK_SYNC_SECONDS, WorkTracker, type PrNews, type WorkTrackerOptions } from "../work-tracker.ts";
 import { flotillaRevision } from "../version.ts";
 import { buildTree, treeHtml, type Tree, type TreeBoat } from "../tree.ts";
 import { treeViewToken } from "../remote.ts";
@@ -316,6 +316,8 @@ export class CoordinatorChannel {
   private wakes: number[] = [];
   private newsWakes: number[] = [];
   private paused = false;
+  /** The person paused the coordinator: only their own messages start or join a turn, until they resume it. */
+  private held = false;
   private flushTimer: NodeJS.Timeout | undefined;
   private steerDelayMs: number;
   private steerGapMs: number;
@@ -409,6 +411,30 @@ export class CoordinatorChannel {
     return this.running;
   }
 
+  /** True while the person's pause holds: see `hold`. */
+  get isHeld(): boolean {
+    return this.held;
+  }
+
+  /**
+   * The person's pause, on or off. While it holds, boats' relay messages are kept in the chat and wait, check-ins
+   * and news start nothing and join nothing, and only the person's own messages reach the coordinator. Lifting it
+   * hands the coordinator what waited. `quiet` leaves the chat unmarked (a pause read back after a restart).
+   */
+  hold(on: boolean, quiet = false): void {
+    if (this.held === on) return;
+    this.held = on;
+    if (on) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    if (!quiet) this.emit({ kind: "note", text: on ? "Paused by the person. Boats' messages wait here, check-ins are off, and its boats are kept on. `flotilla resume` carries on." : "Resumed by the person." });
+    if (!on) {
+      if (this.running) this.scheduleFlush();
+      else void this.pump();
+    }
+  }
+
   /** True while the turn running is one the person started or wrote into: what is done in it is on their word. */
   get personTurn(): boolean {
     return this.running && this.attended;
@@ -444,6 +470,7 @@ export class CoordinatorChannel {
   relay(message: RelayMessage): void {
     this.emit({ kind: "relay", from: message.from, text: message.text });
     this.queue.push({ kind: "relay", message });
+    if (this.held) return;
     if (this.running) this.scheduleFlush();
     else void this.pump();
   }
@@ -453,7 +480,7 @@ export class CoordinatorChannel {
    * A `work` turn (news of work items' pull requests) may launch and stop boats; a check-in may not.
    */
   checkIn(raw: string, kind: "checkin" | "work" = "checkin"): boolean {
-    if (this.running || this.queue.length || this.frozen) return false;
+    if (this.running || this.queue.length || this.frozen || this.held) return false;
     const text = redact(raw);
     this.emit({ kind: "checkin", text });
     this.queue.push({ kind, text });
@@ -467,7 +494,7 @@ export class CoordinatorChannel {
    * neither happened, or news has used its budget on turns nobody watches.
    */
   news(rawSteerText: string, wakeText: string, kind: "checkin" | "work" = "checkin"): boolean {
-    if (this.frozen) return false;
+    if (this.frozen || this.held) return false;
     const steerText = redact(rawSteerText);
     const t = this.now();
     this.newsWakes = this.newsWakes.filter((w) => t - w < WAKE_WINDOW_MS);
@@ -522,7 +549,7 @@ export class CoordinatorChannel {
   }
 
   private scheduleFlush(): void {
-    if (this.flushTimer || this.paused || !this.steer || !this.queue.some((q) => q.kind === "relay")) return;
+    if (this.flushTimer || this.paused || this.held || !this.steer || !this.queue.some((q) => q.kind === "relay")) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = undefined;
       this.flushRelay();
@@ -531,7 +558,7 @@ export class CoordinatorChannel {
 
   /** Hands the queued relay messages to the turn that is running; ones it cannot take wait for the next turn. */
   private flushRelay(): void {
-    if (!this.running || this.paused || !this.queue.some((q) => q.kind === "relay")) return;
+    if (!this.running || this.paused || this.held || !this.queue.some((q) => q.kind === "relay")) return;
     if (this.steerWait() > 0) return this.scheduleFlush();
     if (!this.takeWake()) return;
     const batch = this.queue.filter((q): q is { kind: "relay"; message: RelayMessage } => q.kind === "relay").map((q) => q.message);
@@ -569,6 +596,8 @@ export class CoordinatorChannel {
           kind = next.cut.kind;
           resumed = next.cut.resumed + 1;
         } else {
+          // Paused by the person: boats' messages wait.
+          if (this.held) return;
           if (!this.takeWake()) return;
           const batch: RelayMessage[] = [];
           while (this.queue.length && this.queue[0].kind === "relay") batch.push((this.queue.shift() as { message: RelayMessage }).message);
@@ -1221,6 +1250,7 @@ export async function serveUi(
       touched: info.createdAt,
       keep: () => store?.save({ info, memory: coordinator.memory(), log: channel.history, ...(workNews.get(info.id)?.length ? { pending: workNews.get(info.id) } : {}) }),
     };
+    if (info.heldAt) channel.hold(true, true);
     if (!resumed) channel.note("The earlier conversation could not be carried on (the coordinator's account or directory changed). This is a new one.");
     coordinator.onMemory = seat.keep;
     channel.onChange = seat.keep;
@@ -1378,6 +1408,7 @@ export async function serveUi(
       launching: () => [...launching.values()].filter((l) => !l.doneAt).map((l) => l.name),
       log: logLine,
       onPrNews: queueWorkNews,
+      held: heldBoat,
     });
     const tracker = workTracker;
     const every = opts.workSyncMs ?? WORK_SYNC_SECONDS * 1000;
@@ -1449,6 +1480,49 @@ export async function serveUi(
   startUsageSweep();
 
   const latest = () => [...seats.values()].sort((a, b) => b.touched - a.touched || b.info.createdAt - a.info.createdAt)[0];
+  /** True for a boat that works for `info`: one it launched, or the boat a cloud coordinator runs on. */
+  const worksFor = (b: BoatInfo, info: CoordinatorInfo): boolean => b.coordinator === info.id || (Boolean(info.cloud) && b.name === info.cloud?.boat);
+  /** True for a boat whose coordinator the person paused: the work tracker keeps it on until they resume it. */
+  const heldBoat = (b: BoatInfo): boolean => [...seats.values()].some((s) => s.info.heldAt !== undefined && worksFor(b, s.info));
+  /**
+   * `flotilla pause`: holds a coordinator and its boats where they stand, losing nothing. The coordinator is woken
+   * by nothing but the person from now on, the turn each of its boats is running is interrupted, and each boat
+   * that would end within the hour is given an hour now; the work tracker goes on keeping them on, past
+   * boat.maxLifetimeSeconds, until the person resumes it. No boat is stopped: a boat's disk is not kept when it stops.
+   */
+  const pauseSeat = async (seat: Seat): Promise<{ paused: true; boats: { name: string; interrupted: boolean; keptUntil?: string; error?: string }[] }> => {
+    if (!fleet) throw new HttpError(400, "Connect your Boat API key first (open Setup).");
+    const f = fleet;
+    seat.info.heldAt ??= Date.now();
+    seat.channel.hold(true);
+    seat.keep();
+    // A local coordinator's turn runs here and is ended; a cloud one's runs on its boat and is interrupted with the rest.
+    if (!seat.info.cloud) seat.coordinator.abort?.();
+    const mine = (await f.list()).filter((b) => worksFor(b, seat.info));
+    const boats = await Promise.all(
+      mine.map(async (b) => {
+        const row: { name: string; interrupted: boolean; keptUntil?: string; error?: string } = { name: b.name, interrupted: false };
+        try {
+          await f.interrupt(b.name);
+          row.interrupted = true;
+        } catch (e) {
+          row.error = `interrupt: ${(e as Error).message}`;
+        }
+        try {
+          const until = Date.now() + KEEP_ALIVE_BY_MS;
+          if (b.expiresAt && Date.parse(b.expiresAt) < until) {
+            await f.boat.extend(b.id, Math.ceil(KEEP_ALIVE_BY_MS / 1000));
+            row.keptUntil = new Date(until).toISOString();
+          }
+        } catch (e) {
+          row.error = [row.error, `keeping it on: ${(e as Error).message}`].filter(Boolean).join("; ");
+        }
+        return row;
+      }),
+    );
+    logLine(`coordinator ${seat.info.name} (${seat.info.id}): paused by the person; ${boats.length} boat${boats.length === 1 ? "" : "s"} held`);
+    return { paused: true, boats };
+  };
   const viewOf = (seat: Seat) => {
     const base = {
       id: seat.info.id,
@@ -1457,6 +1531,7 @@ export async function serveUi(
       ...(seat.info.outcome ? { outcome: seat.info.outcome } : {}),
       ...(seat.info.person ? { person: seat.info.person } : {}),
       busy: seat.channel.busy,
+      ...(seat.info.heldAt ? { paused: true, pausedAt: seat.info.heldAt } : {}),
       createdAt: seat.info.createdAt,
     };
     if (seat.coordinator instanceof CloudCoordinator && seat.info.cloud) {
@@ -2398,7 +2473,7 @@ export async function serveUi(
         });
         return void res.end(img.bytes);
       }
-      const cm = /^\/api\/coordinators\/([a-z0-9-]+)\/(ask|stream|history|close|rename|account)$/.exec(path);
+      const cm = /^\/api\/coordinators\/([a-z0-9-]+)\/(ask|stream|history|close|rename|account|pause|resume)$/.exec(path);
       if (cm) {
         const [, id, action] = cm;
         const seat = seats.get(id);
@@ -2417,6 +2492,15 @@ export async function serveUi(
         if (action === "account" && req.method === "GET") return send(res, 200, viewOf(seat));
         if (req.method !== "POST") return send(res, 405, { error: `${action} takes POST` });
         const body = await readJson(req, action === "ask" ? MAX_ASK_BODY_BYTES : MAX_BODY_BYTES);
+        if (action === "pause") return send(res, 200, { ...viewOf(seat), ...(await pauseSeat(seat)) });
+        if (action === "resume") {
+          const was = Boolean(seat.info.heldAt);
+          delete seat.info.heldAt;
+          seat.channel.hold(false);
+          seat.keep();
+          if (was) logLine(`coordinator ${seat.info.name} (${seat.info.id}): resumed by the person`);
+          return send(res, 200, { ...viewOf(seat), resumed: was });
+        }
         if (action === "ask") {
           const text = String(body.text ?? "");
           let parsed: { attachments: ImageAttachment[]; buffers: Buffer[] };

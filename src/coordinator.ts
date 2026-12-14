@@ -412,6 +412,8 @@ export interface CoordinatorInfo {
   person?: string;
   /** Present when this coordinator runs in a cloud Boat sandbox instead of locally. */
   cloud?: CoordinatorCloud;
+  /** When the person paused it (`flotilla pause`): nothing but their own messages wakes it, and its boats are kept on, until they resume it. */
+  heldAt?: number;
   createdAt: number;
 }
 
