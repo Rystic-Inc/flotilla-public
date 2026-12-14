@@ -392,3 +392,61 @@ test("a restart of the page carries on the turn it cut short, and news of pull r
     await p.ui.close();
   }
 });
+
+test("pausing a coordinator interrupts and keeps its own boats, stops none, and holds their messages until it is resumed", async () => {
+  const relay = fakeHub();
+  const p = await page({ relay: relay.hub });
+  try {
+    const [a] = await p.list();
+    const b = (await p.post("/api/coordinators", { name: "B" })).body.created;
+    const soon = new Date(Date.now() + 10 * 60_000).toISOString();
+    const later = new Date(Date.now() + 5 * 3600_000).toISOString();
+    p.add("a1", a.id);
+    p.add("a2", a.id);
+    p.add("b1", b.id);
+    p.boats[0].expiresAt = soon;
+    p.boats[1].expiresAt = later;
+    p.boats[2].expiresAt = soon;
+    const interrupted: string[] = [];
+    const extended: [string, number][] = [];
+    const stopped: string[] = [];
+    Object.assign(p.fleet, {
+      interrupt: async (name: string) => void interrupted.push(name),
+      stop: async (name: string) => void stopped.push(name),
+      boat: { extend: async (id: string, ttl: number) => void extended.push([id, ttl]) },
+    });
+
+    const paused = await p.post(`/api/coordinators/${a.id}/pause`);
+    assert.equal(paused.status, 200);
+    assert.equal(paused.body.paused, true);
+    assert.deepEqual(paused.body.boats.map((x: any) => [x.name, x.interrupted, Boolean(x.keptUntil)]), [["a1", true, true], ["a2", true, false]]);
+    assert.deepEqual(interrupted.sort(), ["a1", "a2"], "only its own boats");
+    assert.deepEqual(extended, [["bx_a1", 3600]], "the one that would end within the hour is given an hour");
+    assert.deepEqual(stopped, [], "no boat is stopped");
+    assert.equal((await p.list()).find((c) => c.id === a.id).paused, true);
+    assert.equal((await p.list()).find((c) => c.id === b.id).paused, undefined);
+
+    // Its boat's message is kept in the chat and wakes nothing; the other coordinator's boat still wakes it.
+    relay.say("a1", "all pushed");
+    relay.say("b1", "tests pass");
+    await settle();
+    assert.equal(p.q.prompts.length, 1);
+    assert.match(p.q.prompts[0], /tests pass/);
+    assert.ok((await p.chat(a.id)).some((e) => e.kind === "relay" && e.text === "all pushed"));
+
+    // The pause is kept with the coordinator, so a restart of the page does not lift it.
+    const saved = new CoordinatorStore(p.dir).list().find((s) => s.info.id === a.id);
+    assert.equal(typeof saved?.info.heldAt, "number");
+
+    const resumed = await p.post(`/api/coordinators/${a.id}/resume`);
+    assert.equal(resumed.body.resumed, true);
+    assert.equal(resumed.body.paused, undefined);
+    await settle();
+    assert.equal(p.q.prompts.length, 2, "what waited reaches it");
+    assert.match(p.q.prompts[1], /all pushed/);
+    assert.equal((await p.post(`/api/coordinators/${a.id}/resume`)).body.resumed, false);
+  } finally {
+    p.q.release();
+    await p.ui.close();
+  }
+});

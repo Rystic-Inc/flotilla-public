@@ -41,7 +41,8 @@ Boats
   flotilla network <name> <allow|open|deny> [--allow-host <host>]...  change a boat's outbound network policy
   flotilla extend <name> [--hours <n> | --minutes <n>] [--json]  give a boat more time: it now ends that long from now
       (default 1 hour), never past boat.maxLifetimeSeconds after it started (12 hours by default); says when that caps it
-  flotilla stop <name> | --all                         remove a boat (with --remote, the home boat removes its own)
+  flotilla stop <name> | --all                         remove a boat for good: its disk is not kept (with --remote, the home boat removes its own).
+      To hold work without losing it, use flotilla pause <coordinator> instead.
 
 Coordinators
   flotilla coordinator new [--mode local|cloud] [--name <n>] [--account <a>] [--json]
@@ -51,6 +52,9 @@ Coordinators
   flotilla coordinator ls [--json]                      the page's coordinators: id, name, working or idle, goal
   flotilla ask <coordinator> "<text>" [--no-wait]       write to a coordinator (id or name), print its replies until the turn ends
   flotilla chat <coordinator> [--last <n>]              read a coordinator's chat (its last n turns, default 3), and follow a running turn to its end
+  flotilla pause <coordinator> [--json]                 hold a coordinator and its boats where they stand: running turns are interrupted, only your own
+      messages reach it, and its boats are kept on (past boat.maxLifetimeSeconds) until you resume it. Nothing is stopped, so nothing is lost.
+  flotilla resume <coordinator> [--json]                lift the pause: the coordinator reads what waited
       All of these use the home boat's page when one is configured (--local: this machine's page).
 
 Work items (the plan, and each boat's branch and pull request after the boat is gone)
@@ -538,6 +542,26 @@ async function main(argv: string[]): Promise<void> {
     try {
       if (req) await newCoordinator(client, req, { json: Boolean(values.json) });
       else await listCoordinators(client, { json: Boolean(values.json) });
+    } catch (e) {
+      if ((e as Error).message === "fetch failed") fail(unreachable(target, (e as Error).cause ?? e).message);
+      fail((e as Error).message);
+    }
+    return;
+  }
+
+  if (command === "pause" || command === "resume") {
+    const { RemoteClient } = await import("./remote.ts");
+    const { chatTarget, pauseCoordinator, resumeCoordinator, unreachable } = await import("./home-cli.ts");
+    const ref = positionals[0] ?? fail(`${command} needs a coordinator, by its id or name (\`flotilla coordinator ls\` lists them)`);
+    const target = chatTarget(config, {
+      remote: Boolean(values.remote || leadingRemote),
+      local: Boolean(values.local || leadingLocal),
+      ...(values.port !== undefined ? { port: Number(values.port) } : {}),
+    });
+    const client = new RemoteClient(target);
+    try {
+      if (command === "pause") await pauseCoordinator(client, ref, { json: Boolean(values.json) });
+      else await resumeCoordinator(client, ref, { json: Boolean(values.json) });
     } catch (e) {
       if ((e as Error).message === "fetch failed") fail(unreachable(target, (e as Error).cause ?? e).message);
       fail((e as Error).message);

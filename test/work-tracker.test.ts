@@ -677,6 +677,13 @@ test("a boat whose item is in progress is given more time near its end, up to it
   // Near the ceiling it gets only what is left of it, and at the ceiling nothing more.
   assert.deepEqual(keepAlivePlan(b(-11 * 60 - 30, 10), "now", now, 12 * H), { ttlSeconds: 30 * 60, until: now + 30 * 60_000 });
   assert.equal(keepAlivePlan(b(-12 * 60 + 10, 10), "now", now, 12 * H), undefined);
+  // A boat whose coordinator is paused is kept on whatever its item's state, and past its ceiling: it is not stopped, so it loses nothing.
+  for (const st of ["now", "you", "done", "left", undefined] as const) assert.deepEqual(keepAlivePlan(b(-50, 10), st, now, 12 * H, true), { ttlSeconds: 3600, until: now + KEEP_ALIVE_BY_MS }, String(st));
+  assert.deepEqual(keepAlivePlan(b(-12 * 60 - 30, 10), "you", now, 12 * H, true), { ttlSeconds: 3600, until: now + KEEP_ALIVE_BY_MS });
+  assert.deepEqual(keepAlivePlan(b(-50, 10), undefined, now, 0, true), { ttlSeconds: 3600, until: now + KEEP_ALIVE_BY_MS });
+  // Still nothing for one with plenty of time left, or one that is gone.
+  assert.equal(keepAlivePlan(b(-50, 45), "now", now, 12 * H, true), undefined);
+  assert.equal(keepAlivePlan(b(-50, 10, "archived"), "now", now, 12 * H, true), undefined);
   // 0 turns it off.
   assert.equal(keepAlivePlan(b(-50, 10), "now", now, 0), undefined);
   assert.equal(DEFAULT_MAX_LIFETIME_SECONDS, 12 * 3600);
@@ -685,6 +692,35 @@ test("a boat whose item is in progress is given more time near its end, up to it
   assert.deepEqual(lifetimeCap(at(-11 * 60), now, 2 * H, 12 * H), { until: now + H, capped: true });
   assert.deepEqual(lifetimeCap(at(-60), now, 20 * H, 0), { until: now + 20 * H, capped: false });
   assert.deepEqual(lifetimeCap(undefined, now, 20 * H, 12 * H), { until: now + 20 * H, capped: false });
+});
+
+test("a paused coordinator's boats are kept on past the ceiling, on an item or not; another coordinator's are not", async () => {
+  const w = world();
+  const logs: string[] = [];
+  const extended: string[] = [];
+  const fleet = Object.assign(w.fleet, {
+    config: { accounts: {}, boat: { maxLifetimeSeconds: 4 * 3600 } },
+    boat: { extend: async (id: string) => void extended.push(id) },
+  });
+  const tracker = new WorkTracker(fleet as unknown as Fleet, {
+    github: { pull: async () => undefined, pullForBranch: async () => undefined },
+    glance: async (bs) => bs.map((b) => glance(b.name, w.glances.get(b.name) ?? {})),
+    log: (l) => logs.push(l),
+    held: (b) => b.coordinator === "c1",
+  });
+  const [item] = w.work.add([{ title: "Saved and idle", coordinator: "c1" }], "c1");
+  w.work.update(item.id, { boats: ["old"] }, "c1");
+  const soon = () => new Date(Date.now() + 5 * 60_000).toISOString();
+  // Past its four-hour ceiling with its turn over, one with no item, and another coordinator's boat in the same state.
+  w.boats.push(boat("old", item.id, { state: "idle", createdAt: ago(5 * 3600_000), expiresAt: soon(), coordinator: "c1" }));
+  w.boats.push(boat("loose", undefined, { state: "idle", createdAt: ago(5 * 3600_000), expiresAt: soon(), coordinator: "c1" }));
+  w.boats.push(boat("theirs", undefined, { state: "idle", createdAt: ago(5 * 3600_000), expiresAt: soon(), coordinator: "c2" }));
+  w.glances.set("old", { status: "done", promptId: "p1" });
+  await tracker.sync();
+  await flush();
+  await tracker.sync();
+  assert.deepEqual([...new Set(extended)].sort(), ["bx_loose", "bx_old"]);
+  assert.ok(logs.some((l) => /old is kept on until .*: its coordinator is paused/.test(l)), logs.join("\n"));
 });
 
 test("the page keeps a boat on while its item is in progress, says so once, and leaves it alone once the item stops", async () => {
