@@ -232,7 +232,7 @@ export async function listCoordinators(client: RemoteClient, opts: { json?: bool
   }
   if (!coordinators.length) o.err('no coordinators. Make one: flotilla coordinator new\n');
   for (const c of coordinators) {
-    o.out(`${c.id}  ${c.name}  ${c.paused ? "paused" : c.busy ? "working" : "idle"}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""}\n`);
+    o.out(`${c.id}  ${c.name}  ${c.paused ? "paused" : c.busy ? "working" : "idle"}${c.retired ? " · retired" : ""}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""}\n`);
   }
   return coordinators;
 }
@@ -256,6 +256,16 @@ export async function pauseCoordinator(client: RemoteClient, ref: string, opts: 
       "  Do not stop a boat to save money: a stopped boat's disk is not kept. Have it push its work first.\n" +
       `  Carry on with: flotilla resume ${ref}\n`,
   );
+}
+
+/** `flotilla retire|unretire <coordinator>`: the work tree leaves out (or draws again) the coordinator and its work items. */
+export async function retireCoordinator(client: RemoteClient, ref: string, retire: boolean, opts: { json?: boolean; o?: ChatOut } = {}): Promise<void> {
+  const o = opts.o ?? stdio;
+  const c = await client.findCoordinator(ref);
+  const r = await client.retireCoordinator(c.id, retire);
+  if (opts.json) return void o.out(JSON.stringify(r, null, 2) + "\n");
+  if (!r.changed) return void o.out(`${c.name} (${c.id}) was ${retire ? "already" : "not"} retired\n`);
+  o.out(retire ? `retired ${c.name} (${c.id}): the work tree no longer shows it or its items; bring it back with flotilla unretire ${ref}\n` : `unretired ${c.name} (${c.id}): the work tree shows it again\n`);
 }
 
 /** `flotilla resume <coordinator>`: lifts the pause; the coordinator is handed what waited. */
