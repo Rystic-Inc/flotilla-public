@@ -783,6 +783,9 @@ changed flashes. The rules for every box are in
 - `flotilla tree --html > tree.html` writes the same page with the tree in it. It opens
   with no server, shows finished work, and ends with the tree as plain text.
 - `flotilla tree` prints that text. Add `--remote` to read the cloud page's tree.
+- `flotilla retire <coordinator>...` leaves finished coordinators, their work items and
+  their boats off the tree; the counts say how many are hidden. Nothing is deleted:
+  `flotilla coordinator ls` still lists them, and `flotilla unretire <coordinator>` draws them again.
 
 Secrets are redacted in all of them, as everywhere in flotilla.
 

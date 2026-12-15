@@ -55,6 +55,8 @@ Coordinators
   flotilla pause <coordinator> [--json]                 hold a coordinator and its boats where they stand: running turns are interrupted, only your own
       messages reach it, and its boats are kept on (past boat.maxLifetimeSeconds) until you resume it. Nothing is stopped, so nothing is lost.
   flotilla resume <coordinator> [--json]                lift the pause: the coordinator reads what waited
+  flotilla retire <coordinator>... [--json]             leave finished coordinators and their work items off the work tree; nothing is deleted
+  flotilla unretire <coordinator>... [--json]           draw them on the work tree again
       All of these use the home boat's page when one is configured (--local: this machine's page).
 
 Work items (the plan, and each boat's branch and pull request after the boat is gone)
@@ -569,6 +571,25 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
 
+  if (command === "retire" || command === "unretire") {
+    const { RemoteClient } = await import("./remote.ts");
+    const { chatTarget, retireCoordinator, unreachable } = await import("./home-cli.ts");
+    if (!positionals.length) fail(`${command} needs a coordinator, by its id or name (\`flotilla coordinator ls\` lists them)`);
+    const target = chatTarget(config, {
+      remote: Boolean(values.remote || leadingRemote),
+      local: Boolean(values.local || leadingLocal),
+      ...(values.port !== undefined ? { port: Number(values.port) } : {}),
+    });
+    const client = new RemoteClient(target);
+    try {
+      for (const ref of positionals) await retireCoordinator(client, ref, command === "retire", { json: Boolean(values.json) });
+    } catch (e) {
+      if ((e as Error).message === "fetch failed") fail(unreachable(target, (e as Error).cause ?? e).message);
+      fail((e as Error).message);
+    }
+    return;
+  }
+
   if (command === "ask" || command === "chat") {
     const { RemoteClient } = await import("./remote.ts");
     const { askCoordinator, chatTarget, showChat, unreachable } = await import("./home-cli.ts");
@@ -744,6 +765,7 @@ async function main(argv: string[]): Promise<void> {
       name: s.info.name,
       goal: (s.info as { goal?: { text: string; met?: boolean; setAt?: number; metAt?: number } }).goal ?? null,
       ...(s.info.person ? { person: s.info.person } : {}),
+      ...(s.info.retiredAt ? { retired: true } : {}),
       createdAt: s.info.createdAt,
     }));
     const { OpenStore } = await import("./open.ts");

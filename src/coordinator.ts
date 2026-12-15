@@ -414,6 +414,8 @@ export interface CoordinatorInfo {
   cloud?: CoordinatorCloud;
   /** When the person paused it (`flotilla pause`): nothing but their own messages wakes it, and its boats are kept on, until they resume it. */
   heldAt?: number;
+  /** When the person retired it (`flotilla retire`): the work tree no longer draws it or its work items; nothing else changes. */
+  retiredAt?: number;
   createdAt: number;
 }
 

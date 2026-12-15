@@ -1532,6 +1532,7 @@ export async function serveUi(
       ...(seat.info.person ? { person: seat.info.person } : {}),
       busy: seat.channel.busy,
       ...(seat.info.heldAt ? { paused: true, pausedAt: seat.info.heldAt } : {}),
+      ...(seat.info.retiredAt ? { retired: true, retiredAt: seat.info.retiredAt } : {}),
       createdAt: seat.info.createdAt,
     };
     if (seat.coordinator instanceof CloudCoordinator && seat.info.cloud) {
@@ -1836,6 +1837,7 @@ export async function serveUi(
         // Keeps a coordinator's own goal on its info.
         goal: (s.info as { goal?: { text: string; met?: boolean; setAt?: number; metAt?: number } }).goal ?? null,
         ...(s.info.person ? { person: s.info.person } : {}),
+        ...(s.info.retiredAt ? { retired: true } : {}),
         createdAt: s.info.createdAt,
       })),
       boats: treeBoats,
@@ -2473,7 +2475,7 @@ export async function serveUi(
         });
         return void res.end(img.bytes);
       }
-      const cm = /^\/api\/coordinators\/([a-z0-9-]+)\/(ask|stream|history|close|rename|account|pause|resume)$/.exec(path);
+      const cm = /^\/api\/coordinators\/([a-z0-9-]+)\/(ask|stream|history|close|rename|account|pause|resume|retire|unretire)$/.exec(path);
       if (cm) {
         const [, id, action] = cm;
         const seat = seats.get(id);
@@ -2500,6 +2502,14 @@ export async function serveUi(
           seat.keep();
           if (was) logLine(`coordinator ${seat.info.name} (${seat.info.id}): resumed by the person`);
           return send(res, 200, { ...viewOf(seat), resumed: was });
+        }
+        if (action === "retire" || action === "unretire") {
+          const was = Boolean(seat.info.retiredAt);
+          if (action === "retire") seat.info.retiredAt ??= Date.now();
+          else delete seat.info.retiredAt;
+          seat.keep();
+          if (was !== (action === "retire")) logLine(`coordinator ${seat.info.name} (${seat.info.id}): ${action}d by the person`);
+          return send(res, 200, { ...viewOf(seat), changed: was !== (action === "retire") });
         }
         if (action === "ask") {
           const text = String(body.text ?? "");

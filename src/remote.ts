@@ -36,6 +36,8 @@ export interface RemoteCoordinator {
   busy: boolean;
   /** True while the person's pause holds (`flotilla pause`). */
   paused?: boolean;
+  /** True once the person retired it (`flotilla retire`): the work tree leaves it out. */
+  retired?: boolean;
   account: string | null;
 }
 
@@ -284,6 +286,11 @@ export class RemoteClient {
   /** Lifts a coordinator's pause; `resumed` is false when it was not paused. */
   resumeCoordinator(id: string): Promise<RemoteCoordinator & { resumed: boolean }> {
     return this.call("POST", `/api/coordinators/${encodeURIComponent(id)}/resume`, {});
+  }
+
+  /** Retires a coordinator (the tree leaves it and its items out) or brings it back; `changed` is false when it already was. */
+  retireCoordinator(id: string, retire: boolean): Promise<RemoteCoordinator & { changed: boolean }> {
+    return this.call("POST", `/api/coordinators/${encodeURIComponent(id)}/${retire ? "retire" : "unretire"}`, {});
   }
 
   /** A coordinator's chat so far (after `since`), and whether a turn is running. */
