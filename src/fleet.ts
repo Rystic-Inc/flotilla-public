@@ -1129,6 +1129,12 @@ export class Fleet {
     return this.accountEnv([name]).RYSTIC_TOKEN || undefined;
   }
 
+  /** True for an account that holds a model credential, as opposed to a service one such as GitHub or Linear. */
+  private isModelAccount(name: string): boolean {
+    const account = this.config.accounts[name];
+    return Boolean(account) && kindsOf(account).some((k) => k.billing !== "none");
+  }
+
   /**
    * Works a launch out and refuses what it would refuse, without making a
    * boat: a bad name, a model, effort or account that cannot work together, an
@@ -1154,7 +1160,10 @@ export class Fleet {
       }
       rysticEnv.RYSTIC_TOKEN = token;
     }
-    const accounts = [...new Set([...plan.accounts, ...(pack?.accounts ?? [])])].filter(
+    // A pack's model account stands in when the launch names none; it is not added to the one the launch runs on.
+    const hasModelAccount = plan.accounts.some((name) => this.isModelAccount(name));
+    const packAccounts = (pack?.accounts ?? []).filter((name) => !hasModelAccount || !this.isModelAccount(name));
+    const accounts = [...new Set([...plan.accounts, ...packAccounts])].filter(
       (name) => sims.length > 0 || this.config.accounts[name]?.vendor !== "rystic",
     );
     // On a boat these say where it sits in the fleet; on a person's machine they are unset.
