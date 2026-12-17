@@ -668,6 +668,17 @@ test("fleet_launch with no accounts, or an empty list, gets the model's account 
   }
 });
 
+test("a pack's model account is used when the launch names none, not added to the one the launch runs on", async () => {
+  const { fleet: f } = fleet(undefined, { GH: "ghp_x" });
+  f.config.accounts.github = { vendor: "github", env: { GH_TOKEN: { fromEnv: "GH" } } };
+  f.config.packs.work = { repos: ["org/repo"], accounts: ["anthropic", "github"] };
+  f.config.defaultPack = "work";
+  const codex = await f.check({ name: "on-openai", agent: "codex" });
+  assert.deepEqual([...codex.accounts].sort(), ["github", "openai"]);
+  const claude = await f.check({ name: "on-anthropic", agent: "claude" });
+  assert.deepEqual([...claude.accounts].sort(), ["anthropic", "github"]);
+});
+
 test("a boat a home box lets launch gets no networkWrite: its launch-scoped key cannot set a network, so its boats use their environment's", () => {
   const { fleet: f } = fleet();
   const home = cloudHomeConfig(f.config, { proxiedEnvs: { anthropic: { environment: "flotilla-anthropic" } }, networkWrite: true });
