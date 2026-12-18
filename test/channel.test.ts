@@ -620,6 +620,43 @@ test("the channel says when the coordinator has finished its work", async () => 
   assert.equal(idle, 1, "once, after the queue is empty");
 });
 
+test("the local coordinator passes compaction and cache defaults to the SDK without overriding the process", async (t) => {
+  const defaults = {
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW: "500000",
+    CLAUDE_CODE_PROMPT_CACHE_TTL: "1h",
+    CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "1h",
+  };
+  const keys = Object.keys(defaults);
+  for (const key of keys) {
+    const saved = process.env[key];
+    delete process.env[key];
+    t.after(() => {
+      if (saved === undefined) delete process.env[key];
+      else process.env[key] = saved;
+    });
+  }
+  const config = defaultConfig();
+  config.coordinator = { apiKey: { fromCommand: "echo k" } };
+  const turn = async () => {
+    let captured: Record<string, string> | undefined;
+    const fakeQuery = (async function* ({ options }: { options: { env: NodeJS.ProcessEnv } }) {
+      captured = Object.fromEntries(keys.filter((k) => k in options.env).map((k) => [k, options.env[k]!]));
+      yield { type: "result", subtype: "success", modelUsage: {} };
+    }) as any;
+    for await (const _ of new Coordinator({ config } as Fleet, [], fakeQuery).send("hi")) void _;
+    return captured;
+  };
+  assert.deepEqual(await turn(), defaults);
+  config.autoCompactTokens = 0;
+  assert.deepEqual(await turn(), {});
+  config.autoCompactTokens = 250_000;
+  process.env.CLAUDE_CODE_PROMPT_CACHE_TTL = "5m";
+  assert.deepEqual(await turn(), { ...defaults, CLAUDE_CODE_AUTO_COMPACT_WINDOW: "250000", CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" });
+  process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = "300000";
+  process.env.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL = "5m";
+  assert.deepEqual(await turn(), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "300000", CLAUDE_CODE_PROMPT_CACHE_TTL: "5m", CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "5m" });
+});
+
 test("a coordinator is told when the person chose permissive launches, so it does not argue with the choice", async () => {
   const prompts: string[] = [];
   const fakeQuery = ((arg: { prompt: AsyncIterable<any>; options: { systemPrompt: string } }) =>

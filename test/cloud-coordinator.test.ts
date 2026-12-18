@@ -243,6 +243,7 @@ test("cloud coordinator launches a dedicated coordinator boat with coordinator p
     assert.match(allCmds, /bundle\.gz\.b64/);
     assert.match(allCmds, /\.claude\.json/);
     assert.match(allCmds, /FLOTILLA_COORDINATOR/);
+    assert.ok(allCmds.includes("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), "the coordinator's own boat gets compaction too");
 
     // Cloud coordinator boat is hidden from the worker boats sidebar, fleet_list, and waitAny, and guarded against coordinator actions.
     assert.deepEqual((await p.get("/api/boats")).body, []);

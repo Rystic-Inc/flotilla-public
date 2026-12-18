@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { CREDENTIALS, hostsOfAccounts, isServiceAccount, kindsOf, loadCatalog, planLaunch, type Catalog, type CredentialKind } from "./catalog.ts";
 import { cleanPerson, gitEmail, personOf, type Account, type Config, type Pack } from "./config.ts";
+import { compactConfigScript } from "./compaction.ts";
 import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
 import { normalizeRepo } from "./packs.ts";
 import { githubTokenReach, reachWithin, type GitHubReach } from "./github-reach.ts";
@@ -1785,6 +1786,11 @@ export class Fleet {
       } else if (kit) warnings.push(`${opts.name} cannot launch boats: flotilla has no git address to put on it (set boat.source in the config)`);
       if (kit && opts.registerFlotillaMcp) {
         await step("registering flotilla MCP tools", flotillaMcpConfigScript(harness, opts.coordinatorIdentity), 60);
+      }
+      const compact = compactConfigScript(this.config, harness, plan.model);
+      if (compact) {
+        const result = await this.boat.exec(created.id, compact, 30).catch(() => undefined);
+        if (result?.exitCode !== 0) warnings.push(`could not configure ${harness} context compaction on ${opts.name}`);
       }
       if (harness === "antigravity") {
         const allowInstall = this.env[AGY_INSTALL_OPT_IN] === "1" || this.config.boat.allowAntigravityInstall === true;
