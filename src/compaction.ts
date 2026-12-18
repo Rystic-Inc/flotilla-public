@@ -18,7 +18,7 @@ export function claudeCompactEnv(config: Config): Record<string, string> {
   };
 }
 
-/** Runs once on a new worker or cloud coordinator, before the harness gets its first prompt. */
+/** Safe to repeat on a new worker or cloud coordinator before the harness gets its first prompt. */
 export function compactConfigScript(config: Config, harness: string, model?: string): string {
   const tokens = compactTokens(config);
   if (!tokens) return "";

@@ -1789,8 +1789,21 @@ export class Fleet {
       }
       const compact = compactConfigScript(this.config, harness, plan.model);
       if (compact) {
-        const result = await this.boat.exec(created.id, compact, 30).catch(() => undefined);
-        if (result?.exitCode !== 0) warnings.push(`could not configure ${harness} context compaction on ${opts.name}`);
+        // Boat does not retry a POST. This edit is idempotent even if only the reply was lost.
+        const warning = `could not configure ${harness} context compaction on ${opts.name}`;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const { exitCode } = await this.boat.exec(created.id, compact, 30);
+            if (exitCode !== 0) warnings.push(`${warning} (exit ${exitCode})`);
+          } catch (e) {
+            if (attempt === 1 && isTransient(e)) {
+              await new Promise((r) => setTimeout(r, this.pollMs));
+              continue;
+            }
+            warnings.push(e instanceof BoatError ? `${warning} (HTTP ${e.status})` : warning);
+          }
+          break;
+        }
       }
       if (harness === "antigravity") {
         const allowInstall = this.env[AGY_INSTALL_OPT_IN] === "1" || this.config.boat.allowAntigravityInstall === true;
