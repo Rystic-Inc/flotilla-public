@@ -179,7 +179,10 @@ file only you can read when no keyring is available. The config,
 - **`autoCompactTokens`**: the context size to aim for before compacting a
   conversation on new boats and coordinators (default `400000`). Set this
   top-level field to `0` to skip both compaction and cache defaults. Changing
-  it does not reconfigure running boats.
+  it does not reconfigure running boats. If the connection breaks or Boat
+  returns a server error while setting up compaction, Flotilla tries that
+  step once more before the first prompt. A failed setup warns but does
+  not stop the launch.
 
 Flotilla requests that window and a one-hour prompt cache for Claude Code
 and its subagents. The local coordinator keeps any values you set in its

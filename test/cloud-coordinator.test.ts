@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -29,6 +29,8 @@ const PAGE = readFileSync(new URL("../src/ui/index.html", import.meta.url), "utf
 interface FakeBoatOptions {
   /** Whether /api-keys/scoped returns 403 (triggers permissive fallback). */
   forbidScopedKey?: boolean;
+  /** Override the response to a setup command, if any. */
+  command?: (command: string) => Response | undefined;
   /** Scripted NDJSON stream lines emitted when the coordinator boat is prompted; undefined plays the usual turn. */
   streamLines?: (promptText: string, promptId: string, convoId: string) => string[] | undefined;
   /** The raw events a boat's history holds. */
@@ -91,7 +93,7 @@ function fakeCloudBoat(opts: FakeBoatOptions = {}) {
       }
       if (sub === "/commands" && method === "POST") {
         commands.push({ id, command: String(body.command ?? "") });
-        return json(200, { exitCode: 0, stdout: "0\nok\n", stderr: "" });
+        return opts.command?.(body.command) ?? json(200, { exitCode: 0, stdout: "0\nok\n", stderr: "" });
       }
       if (sub === "/prompt" && method === "POST") {
         prompts.push({ id, body });
@@ -302,6 +304,55 @@ test("cloud coordinator launches a dedicated coordinator boat with coordinator p
     }
   } finally {
     await p.ui.close();
+  }
+});
+
+test("a Codex cloud coordinator gets its 38% threshold even if Boat drops the compaction command once", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-cc-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const run = (script: string) => execFileSync("bash", ["-ec", script], { cwd: home, env: { HOME: home, PATH: process.env.PATH } });
+  let attempts = 0;
+  const fake = fakeCloudBoat({
+    command(cmd) {
+      // Run just the two edits to Codex's config, in launch order, under a clean HOME.
+      const mcp = cmd.match(/FLOTILLA_CMD=[\s\S]*?(?=\nFLOTILLA_STEP_EOF_)/);
+      if (mcp) run(mcp[0]);
+      if (cmd.includes("FLOTILLA_COMPACT")) {
+        if (++attempts === 1) return new Response("unavailable", { status: 503 });
+        run(cmd);
+      }
+    },
+  });
+  const p = await openUi(fake);
+  t.after(() => p.ui.close());
+  const created = await p.post("/api/coordinators", { mode: "cloud", harness: "codex", model: "gpt-6.3-astra", account: "openai", sync: true });
+  assert.equal(created.status, 200);
+  const cc = created.body.created;
+  assert.equal(cc.cloud.model, "gpt-6.3-astra");
+  assert.equal(cc.starting, false);
+  const config = JSON.parse(execFileSync("python3", ["-c", "import json, sys, tomllib; print(json.dumps(tomllib.load(open(sys.argv[1], 'rb'))))", join(home, ".codex/config.toml")], { encoding: "utf8" }));
+  assert.equal(config.mcp_servers.flotilla.env.FLOTILLA_COORDINATOR, cc.id);
+  assert.equal(config.model_post_turn_compact_threshold_percent, 38);
+  assert.equal(config.model_auto_compact_token_limit, 400_000);
+  assert.equal(attempts, 2);
+  assert.ok(!created.body.warnings?.some((w: string) => w.includes("compaction")));
+});
+
+test("compaction warns after a second outage and does not retry a refusal", async (t) => {
+  for (const status of [503, 403, 200]) {
+    const fake = fakeCloudBoat({
+      command(cmd) {
+        if (!cmd.includes("FLOTILLA_COMPACT")) return;
+        return status === 200 ? Response.json({ exitCode: 1, stderr: "private output" }) : new Response("private output", { status });
+      },
+    });
+    const p = await openUi(fake);
+    t.after(() => p.ui.close());
+    const created = await p.post("/api/coordinators", { mode: "cloud", harness: "codex", model: "gpt-6.3-astra", account: "openai", sync: true });
+    assert.equal(created.status, 200);
+    assert.equal(fake.commands.filter((c) => c.command.includes("FLOTILLA_COMPACT")).length, status === 503 ? 2 : 1);
+    const reason = status === 200 ? "exit 1" : `HTTP ${status}`;
+    assert.ok(created.body.warnings.includes(`could not configure codex context compaction on ${created.body.created.cloud.boat} (${reason})`));
   }
 });
 
