@@ -173,7 +173,7 @@ test("Codex compaction updates top-level keys without touching tables or duplica
     return text;
   };
   await configureWorker(home, "codex", "gpt-6.3-astra");
-  const once = check(500_000, 48);
+  const once = check(400_000, 38);
   await configureWorker(home, "codex", "gpt-6.3-astra");
   assert.equal(readFileSync(file, "utf8"), once);
   await configureWorker(home, "codex", "gpt-6.3-astra", 300_000);
@@ -186,7 +186,7 @@ test("Codex gets only a token limit when the model's window is unknown", async (
   const home = mkdtempSync(join(tmpdir(), "flotilla-codex-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   await configureWorker(home, "codex", "unknown-model");
-  assert.equal(readFileSync(join(home, ".codex/config.toml"), "utf8").trim(), "model_auto_compact_token_limit = 500000");
+  assert.equal(readFileSync(join(home, ".codex/config.toml"), "utf8").trim(), "model_auto_compact_token_limit = 400000");
 });
 
 test("Claude workers merge the compact window and cache lifetimes into existing settings", async (t) => {
