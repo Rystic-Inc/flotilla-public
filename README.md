@@ -183,11 +183,14 @@ file only you can read when no keyring is available. The config,
 
 Flotilla requests that window and a one-hour prompt cache for Claude Code
 and its subagents. The local coordinator keeps any values you set in its
-environment. Codex gets a token limit, but Boat's command-line limit
-takes precedence. For models with a known context window (currently
-`gpt-6.3-astra`), Flotilla also sets a post-turn threshold: by default, Codex
-compacts after a turn that reaches 48% of the usable window. Other harnesses
-are unchanged.
+environment.
+
+Flotilla writes a token limit for Codex, but Boat's command-line limit takes
+precedence. **The Codex turn-end compaction threshold applies only to models
+in Flotilla's context window table.** Currently that table lists only
+`gpt-6.3-astra`, which gets a threshold of 48% by default. Flotilla's built-in
+Codex default, `gpt-6.2-astra`, is not in the table yet, so it gets only the
+token limit that Boat overrides. Other harnesses are unchanged.
 
 Which models exist, and which kind of account each needs, comes from Boat's
 live list (`https://boat.dev/api/provider-models`), saved on this machine for
