@@ -622,7 +622,7 @@ test("the channel says when the coordinator has finished its work", async () => 
 
 test("the local coordinator passes compaction and cache defaults to the SDK without overriding the process", async (t) => {
   const defaults = {
-    CLAUDE_CODE_AUTO_COMPACT_WINDOW: "500000",
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW: "400000",
     CLAUDE_CODE_PROMPT_CACHE_TTL: "1h",
     CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "1h",
   };
