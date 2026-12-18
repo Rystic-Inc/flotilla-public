@@ -176,6 +176,21 @@ file only you can read when no keyring is available. The config,
   Opus 5.5 and Codex on GPT-6.2 Astra, both at `xhigh`:
   `"defaults": { "claude": { "model": "opus-5-5", "effort": "xhigh" } }`.
   The page offers these first, and what you pick or pass wins.
+- **`autoCompactTokens`**: the context size to aim for before compacting a
+  conversation on new boats and coordinators (default `500000`). Set this
+  top-level field to `0` to skip both compaction and cache defaults. Changing
+  it does not reconfigure running boats.
+
+Flotilla requests that window and a one-hour prompt cache for Claude Code
+and its subagents. The local coordinator keeps any values you set in its
+environment.
+
+Flotilla writes a token limit for Codex, but Boat's command-line limit takes
+precedence. **The Codex turn-end compaction threshold applies only to models
+in Flotilla's context window table.** Currently that table lists only
+`gpt-6.3-astra`, which gets a threshold of 48% by default. Flotilla's built-in
+Codex default, `gpt-6.2-astra`, is not in the table yet, so it gets only the
+token limit that Boat overrides. Other harnesses are unchanged.
 
 Which models exist, and which kind of account each needs, comes from Boat's
 live list (`https://boat.dev/api/provider-models`), saved on this machine for

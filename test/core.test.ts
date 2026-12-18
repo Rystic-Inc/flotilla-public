@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { BoatClient, dropSteerEchoes, normalizeEvent, parseStreamLine, unwrapSteer, type AgentEvent } from "../src/boat.ts";
 import { defaultConfig } from "../src/config.ts";
 import { parseEnvFile, resolveSecret } from "../src/env.ts";
-import { readFileSync } from "node:fs";
 import { parseCatalog } from "../src/catalog.ts";
 import { Fleet, INSTALL_AGY, boatConfig, houseRules, toInfo } from "../src/fleet.ts";
 import { cloudHomeConfig } from "../src/cloud.ts";
@@ -141,6 +144,76 @@ test("launch routes model keys through Boat's AI proxy, applies the default allo
   assert.equal(info.model, "opus-5-5");
   assert.equal(info.effort, "xhigh");
   assert.equal(info.network, "allow");
+});
+
+/** Run just the compaction script that a plain worker gets before its first prompt. */
+async function configureWorker(home: string, agent: string, model?: string, tokens?: number) {
+  const { fake, fleet: f } = fleet();
+  if (tokens !== undefined) f.config.autoCompactTokens = tokens;
+  await f.launch({ name: "worker", agent, model, task: "start" });
+  const setup = fake.calls.findIndex((c) => c.path.endsWith("/commands") && c.body.command.includes("FLOTILLA_COMPACT"));
+  assert.ok(setup >= 0 && setup < fake.calls.findIndex((c) => c.path.endsWith("/prompt")));
+  execFileSync("bash", ["-euc", fake.calls[setup].body.command], { cwd: home, env: { PATH: process.env.PATH, HOME: home } });
+}
+
+test("Codex compaction updates top-level keys without touching tables or duplicating lines", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-codex-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, ".codex"));
+  const file = join(home, ".codex/config.toml");
+  const tables = '[mcp_servers.flotilla]\ncommand = "flotilla"\n[profiles.test]\nmodel_auto_compact_token_limit = 123\n';
+  writeFileSync(file, 'model = "gpt-6.3-astra"\nmodel_auto_compact_token_limit=900000\n' + tables);
+  const check = (tokens: number, percent: number) => {
+    const text = readFileSync(file, "utf8");
+    assert.ok(text.endsWith(tables));
+    const parsed = JSON.parse(execFileSync("python3", ["-c", "import json, sys, tomllib; print(json.dumps(tomllib.loads(sys.stdin.read())))"], { input: text, encoding: "utf8" }));
+    assert.equal(parsed.model, "gpt-6.3-astra");
+    assert.equal(parsed.model_auto_compact_token_limit, tokens);
+    assert.equal(parsed.model_post_turn_compact_threshold_percent, percent);
+    return text;
+  };
+  await configureWorker(home, "codex", "gpt-6.3-astra");
+  const once = check(500_000, 48);
+  await configureWorker(home, "codex", "gpt-6.3-astra");
+  assert.equal(readFileSync(file, "utf8"), once);
+  await configureWorker(home, "codex", "gpt-6.3-astra", 300_000);
+  check(300_000, 29);
+  await configureWorker(home, "codex", "gpt-6.3-astra", 2_000_000);
+  check(2_000_000, 100);
+});
+
+test("Codex gets only a token limit when the model's window is unknown", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-codex-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  await configureWorker(home, "codex", "unknown-model");
+  assert.equal(readFileSync(join(home, ".codex/config.toml"), "utf8").trim(), "model_auto_compact_token_limit = 500000");
+});
+
+test("Claude workers merge the compact window and cache lifetimes into existing settings", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-claude-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, ".claude"));
+  const file = join(home, ".claude/settings.json");
+  writeFileSync(file, JSON.stringify({ theme: "dark", env: { KEEP: "yes", CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000" } }));
+  await configureWorker(home, "claude", undefined, 250_000);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+    theme: "dark",
+    env: {
+      KEEP: "yes",
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "250000",
+      CLAUDE_CODE_PROMPT_CACHE_TTL: "1h",
+      CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "1h",
+    },
+  });
+});
+
+test("zero disables compaction and cache setup, including on launches from a cloud home or another boat", async () => {
+  const { fake, fleet: f } = fleet();
+  f.config.autoCompactTokens = 0;
+  for (const agent of ["claude", "codex"]) await f.launch({ name: agent, agent });
+  assert.equal(fake.calls.some((c) => c.path.endsWith("/commands")), false);
+  assert.equal(cloudHomeConfig(f.config, { proxiedEnvs: {} }).autoCompactTokens, 0);
+  assert.equal(boatConfig(f.config, []).autoCompactTokens, 0);
 });
 
 test("launch refuses an account whose secret is missing, before creating anything", async () => {
@@ -325,7 +398,7 @@ test("an Antigravity boat gets the CLI installed before its first prompt, and ot
   assert.deepEqual(fake.calls.find((c) => c.path === "/sandboxes")!.body.env, { FLOTILLA_BOAT: "n", FLOTILLA_DEPTH: "1" });
   assert.equal(fake.calls.find((c) => c.path.endsWith("/prompt"))!.body.provider, "antigravity");
   await f.launch({ name: "c", agent: "claude" });
-  assert.equal(fake.calls.filter((c) => c.path.endsWith("/commands")).length, 1);
+  assert.equal(fake.calls.filter((c) => c.body?.command === INSTALL_AGY).length, 1);
 });
 
 test("boat.allowAntigravityInstall in the config installs the Antigravity CLI, and reaches cloud home and launching boats", async () => {

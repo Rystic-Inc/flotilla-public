@@ -419,6 +419,7 @@ export function cloudHomeConfig(config: Config, input: CloudHomeConfigInput): Co
     packs: Object.fromEntries(Object.entries(config.packs).map(([n, p]) => [n, cloudPack(p, keptSet)])),
     ...(config.defaultPack ? { defaultPack: config.defaultPack } : {}),
     ...(config.defaults ? { defaults: config.defaults } : {}),
+    ...(config.autoCompactTokens !== undefined ? { autoCompactTokens: config.autoCompactTokens } : {}),
     ...(config.prices ? { prices: config.prices } : {}),
     ...(config.budget ? { budget: config.budget } : {}),
     setup: { completedAt: config.setup?.completedAt ?? new Date().toISOString() },

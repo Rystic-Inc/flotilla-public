@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { join } from "node:path";
 import { createSdkMcpServer, query, tool, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { Config } from "./config.ts";
+import { claudeCompactEnv } from "./compaction.ts";
 import { expandHome, loadEnv, resolveSecret, type SecretRef } from "./env.ts";
 import { COORDINATOR_HARNESS, growth } from "./usage/ledger.ts";
 import type { ModelUsage } from "./usage/reader.ts";
@@ -788,7 +789,7 @@ export class Coordinator implements CoordinatorBackend {
     try {
       const config = this.fleet.config.coordinator ?? {};
       const auth = coordinatorAuth(this.fleet.config, this.account);
-      const env: Record<string, string | undefined> = { ...process.env };
+      const env: Record<string, string | undefined> = { ...claudeCompactEnv(this.fleet.config), ...process.env };
       if (auth.boatProxy) {
         // On a cloud home boat, Boat's AI credentials proxy injects placeholder credentials
         // and ANTHROPIC_BASE_URL into the sandbox environment; pass them through untouched.
