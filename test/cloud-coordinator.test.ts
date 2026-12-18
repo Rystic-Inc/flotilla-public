@@ -231,7 +231,7 @@ test("cloud coordinator launches a dedicated coordinator boat with coordinator p
     const agentsMd = req.files.find((f: any) => f.path === "AGENTS.md")?.content ?? "";
     assert.match(claudeMd, /You coordinate a fleet of boats/);
     assert.match(claudeMd, new RegExp(`coordinator id \`${cc.id}\``));
-    assert.doesNotMatch(claudeMd, /A coordinator launched you/);
+    assert.doesNotMatch(claudeMd, /A coordinator launched you|25 minutes/);
     assert.equal(claudeMd, agentsMd);
     const allCmds = fake.commands.map((c) => c.command).join("\n");
     const bundledInline = req.files.some((f: any) => f.path === FLOTILLA_BUNDLE_FILE);

@@ -229,13 +229,43 @@ test("launch refuses a second boat of the same name and a bad name", async () =>
   await assert.rejects(f.launch({ name: "Bad Name", agent: "codex" }), /lower-case/);
 });
 
+test("worker rules and the first prompt say how to wait on each harness", async () => {
+  for (const agent of ["codex", "claude", "neon-signin"]) {
+    const { fake, fleet: f } = fleet();
+    const task = "[coordinator] Check the build.";
+    await f.launch({ name: "worker", agent, task });
+    const create = fake.calls.find((c) => c.method === "POST" && c.path === "/sandboxes")!.body;
+    const prompt = fake.calls.find((c) => c.path.endsWith("/prompt"))!.body.prompt as string;
+    assert.ok(prompt.startsWith(task + "\n\n[flotilla] "));
+    const rule = prompt.slice((task + "\n\n[flotilla] ").length);
+    for (const path of ["AGENTS.md", "CLAUDE.md"]) {
+      assert.ok(create.files.find((x: any) => x.path === path).content.includes(rule));
+    }
+    assert.match(rule, /one blocking command/);
+    assert.match(rule, /never poll/);
+    assert.match(rule, /failure line.*first gate.*no output/);
+    assert.match(rule, /25 minutes.*look once.*block again/);
+    if (agent === "codex") assert.match(rule, /yield_time_ms/);
+    else if (agent === "claude") assert.match(rule, /Monitor/);
+    else assert.doesNotMatch(rule, /Monitor|yield_time_ms/);
+
+    // The feed and relay delivery checks still see the original message, not a steer.
+    const event = normalizeEvent({ type: "prompt", data: { prompt } });
+    assert.ok(event.kind === "prompt");
+    assert.equal(event.text, task);
+    assert.ok(!event.restatesSteer);
+  }
+});
+
 test("the first prompt starts a conversation and later ones continue it", async () => {
   const { fake, fleet: f } = fleet();
   await f.launch({ name: "alpha", agent: "codex", model: "gpt-5.4-mini" });
   await f.prompt("alpha", "one");
   await f.prompt("alpha", "two");
   const prompts = fake.calls.filter((c) => c.path.endsWith("/prompt")).map((c) => c.body);
-  assert.deepEqual(prompts[0], { prompt: "one", provider: "codex", model: "gpt-5.4-mini", new: true });
+  const { prompt, ...options } = prompts[0];
+  assert.match(prompt, /^one\n\n\[flotilla\] .*yield_time_ms/);
+  assert.deepEqual(options, { provider: "codex", model: "gpt-5.4-mini", new: true });
   assert.deepEqual(prompts[1], { prompt: "two", provider: "codex", model: "gpt-5.4-mini", conversationId: "c-new" });
 });
 
@@ -781,12 +811,12 @@ test("a boat launched on an item with an open pull request is put on it, to push
   assert.match(rules, /git push origin HEAD:slugify/);
   assert.match(rules, /Do not open another pull request/);
   const prompt = fake.calls.filter((c) => c.path.endsWith("/prompt")).at(-1)!.body.prompt as string;
-  assert.match(prompt, /^This boat continues an existing pull request[\s\S]*\n\nYour task:\nAnswer the review\.$/);
+  assert.match(prompt, /^This boat continues an existing pull request[\s\S]*\n\nYour task:\nAnswer the review\.\n\n\[flotilla\] .*Monitor/);
   assert.deepEqual(f.work.get(item.id)!.boats, ["fix"]);
 
   const fresh = (await tool.run(f, { name: "redo", agent: "claude", item: item.id, pull_request: "new", task: "Start over." }, { coordinator: "c1" })) as any;
   assert.equal(fresh.pull_request, undefined);
-  assert.equal(fake.calls.filter((c) => c.path.endsWith("/prompt")).at(-1)!.body.prompt, "Start over.");
+  assert.match(fake.calls.filter((c) => c.path.endsWith("/prompt")).at(-1)!.body.prompt, /^Start over\.\n\n\[flotilla\] .*Monitor/);
 
   await assert.rejects(tool.run(f, { name: "late", agent: "claude", item: item.id, pull_request: "4" }, { coordinator: "c1" }), /pull request #4 is closed: a boat can be put only on an open one/);
   await assert.rejects(tool.run(f, { name: "lost", agent: "claude", item: item.id, pull_request: "#12" }, { coordinator: "c1" }), /has no pull request #12; its pull requests are #4 \(closed\), #9 \(open\)/);

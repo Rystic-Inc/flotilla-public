@@ -260,6 +260,13 @@ A new boat is Boat's `large` size (8 vCPU, 16 GB) unless `--type`, the page's
 **New boat → More options**, or `boat.type` in the config says otherwise. Larger sizes use Boat
 time faster.
 
+Every worker boat's rules and first prompt tell it to do useful work while a
+process runs. If there is none, it waits with one blocking command (or Monitor
+in Claude Code), not by polling every few seconds. Codex sets the shell tool's
+`yield_time_ms` to cover the wait. The wait ends when the process finishes,
+reports a failure (the first gate to fail counts), or goes quiet for a stretch.
+After 25 minutes the boat looks once and blocks again if it still needs to.
+
 A **starter workspace** (called a `pack` in the config and CLI) is what every
 boat of a kind starts with: repositories to clone, setup commands, non-secret
 environment variables, and optional extra accounts. On a fresh install there are

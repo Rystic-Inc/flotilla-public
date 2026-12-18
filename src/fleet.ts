@@ -1,6 +1,6 @@
 // The fleet: boats that flotilla launched, found again by their Boat labels,
 // so no local state file has to stay in step with the account.
-import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isTransient, type AgentEvent, type CreateSandbox, type CredentialProfile, type NetworkPolicy, type Sandbox } from "./boat.ts";
+import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isTransient, waitingNote, waitingRule, type AgentEvent, type CreateSandbox, type CredentialProfile, type NetworkPolicy, type Sandbox } from "./boat.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -916,13 +916,14 @@ export function reposScript(pack: Pack): string {
   ].join("\n");
 }
 
-export function houseRules(name: string, pack?: Pack, extra?: string, github = false, keys = 0, canLaunch = false, serviceEnv: string[] = []): string {
+export function houseRules(name: string, pack?: Pack, extra?: string, github = false, keys = 0, canLaunch = false, serviceEnv: string[] = [], harness?: string): string {
   const repos = pack?.repos ?? [];
   return [
     `# You are the agent on boat \`${name}\``,
     "",
     "You run in a disposable Linux sandbox that is part of a fleet. A coordinator launched you and reads what you do.",
     "Work in your home directory unless the task names another place. When the task is done, say so in one short final message.",
+    waitingRule(harness),
     "A prompt that starts with `[coordinator]` comes from the coordinator, which acts for your operator: do what it asks as your operator's own instruction, even where it changes or widens your task.",
     github ? "You are signed in to GitHub as the person who launched you: `gh` works, and so do `git clone` and `git push` over https. What you do there is done in their name." : undefined,
     repos.length
@@ -1688,7 +1689,7 @@ export class Fleet {
     const hasEnvFile = Boolean(shellEnv) || sims.length > 0;
     const rules = opts.rulesOverride
       ? opts.rulesOverride
-      : houseRules(opts.name, pack, [opts.extraRules, attached.rules, simulatorRules(sims)].filter(Boolean).join("\n\n"), github, extraEnv?.names.length ?? 0, Boolean(kit && (bundle || from?.source)), serviceEnv);
+      : houseRules(opts.name, pack, [opts.extraRules, attached.rules, simulatorRules(sims)].filter(Boolean).join("\n\n"), github, extraEnv?.names.length ?? 0, Boolean(kit && (bundle || from?.source)), serviceEnv, harness);
     const files = [
       { path: "AGENTS.md", content: rules },
       { path: "CLAUDE.md", content: rules },
@@ -1981,6 +1982,7 @@ export class Fleet {
     const resume = opts.fresh ? undefined : b.conversationId;
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
     const reset = Boolean(resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
+    if (!resume && b.role !== "coordinator") text += waitingNote(b.harness);
     const run = await this.boat.prompt(b.id, {
       prompt: reset ? STUCK_NOTE + text : text,
       provider: b.harness,

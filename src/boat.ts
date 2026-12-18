@@ -351,6 +351,22 @@ export interface ConversationInfo {
   prompts: number;
 }
 
+/** In a worker's house rules and again after its first task. */
+export function waitingRule(harness?: string): string {
+  const monitor = harness === "claude" ? " or Monitor" : "";
+  const yieldTime = harness === "codex" ? " Set the shell tool's `yield_time_ms` to cover the wait." : "";
+  return (
+    `Do useful work while a process runs. Otherwise use one blocking command${monitor}; never poll every few seconds.${yieldTime} ` +
+    "Wait at most 25 minutes. Stop waiting when it finishes or fails, on a failure line, at the first gate to fail, or after a stretch with no output. On timeout, look once and block again."
+  );
+}
+
+export function waitingNote(harness: string): string {
+  return `\n\n[flotilla] ${waitingRule(harness)}`;
+}
+
+const WAIT_NOTES = ["codex", "claude", ""].map(waitingNote);
+
 const STEER_WRAPPER = /^This is a message from the user, the same person who gave you the original task\.[\s\S]*?The user's instruction: /;
 
 /** Boat rewrites a steered turn's prompt as its own preamble plus the instruction; keep the instruction. */
@@ -389,7 +405,10 @@ export function normalizeEvent(raw: Record<string, any>): AgentEvent {
   const data = raw.data ?? {};
   const base = { id: String(raw.id ?? ""), at: Number(raw.timestamp ?? 0), conversationId: raw.conversationId };
   if (raw.type === "prompt") {
-    const prompt = String(data.prompt ?? "");
+    // Keep the original task in the feed and in the relay's check for a message already delivered.
+    const rawPrompt = String(data.prompt ?? "");
+    const note = WAIT_NOTES.find((s) => rawPrompt.endsWith(s));
+    const prompt = note ? rawPrompt.slice(0, -note.length) : rawPrompt;
     const text = unwrapSteer(prompt);
     return { kind: "prompt", ...base, taskId: raw.taskId, text, status: data.status, ...(data.error ? { error: String(data.error) } : {}), ...(text !== prompt ? { restatesSteer: true as const } : {}) };
   }

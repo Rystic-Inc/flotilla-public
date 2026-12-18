@@ -203,7 +203,7 @@ test("addBoatProfileAccount creates a zero-local-secret account and Fleet launch
     assert.equal(launched.name, "try-profile");
     assert.ok(fake.createBodies[0].environment, "boat launches through a Boat proxy environment");
     assert.equal(fake.createBodies[0].env?.OPENAI_API_KEY, undefined);
-    assert.equal(fake.prompts[0].prompt, "say hi");
+    assert.match(fake.prompts[0].prompt, /^say hi\n\n\[flotilla\] .*yield_time_ms/);
   } finally {
     await fake.close();
   }
@@ -408,7 +408,7 @@ test("page starts in setup mode without a Boat key and walks a newcomer through 
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(fake.sandboxes.length, 1);
     assert.equal(fake.prompts.length, 1);
-    assert.equal(fake.prompts[0].prompt, STARTER_TASKS[0].prompt);
+    assert.ok(fake.prompts[0].prompt.startsWith(STARTER_TASKS[0].prompt + "\n\n[flotilla] "));
   } finally {
     await ui.close();
     await fake.close();
