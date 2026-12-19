@@ -882,8 +882,9 @@ account and per boat, the requests and tokens used and an estimated cost, for
 today, the last 7 or 30 days, or everything on record. The header carries
 today's figure.
 
-- **Tokens** come from the records each agent keeps on its own boat (Claude
-  Code, Codex, Antigravity and pi are read). A boat's records die with it, so
+- **Tokens** come from Boat's AI proxy meters where available, otherwise
+  from the records each agent keeps on its own boat (Claude Code, Codex,
+  Antigravity and pi are read). A boat's records die with it, so
   flotilla reads every live boat while the Usage tab or header is on screen,
   every five minutes for as long as `flotilla ui` runs, and once more just
   before a boat is stopped. The readings are kept
@@ -893,7 +894,27 @@ today's figure.
 - **Dollars are an estimate**: tokens times the list prices in
   `src/usage/prices.ts`, dated there. Set `prices` in the config to add a model
   or correct one, in dollars per million tokens. Your vendor's invoice is the
-  real figure; flotilla sees only what its own boats used.
+  real figure; flotilla sees only what its own boats used. The model estimate
+  per boat and in total separates input, cache writes, cache reads and output.
+  In `--json`, `costBreakdown` is in dollars; the lifetime amounts are included
+  in `cacheWrite`, not additional charges. The model total includes plans;
+  machine time and Boat proxy fees are separate.
+- **Claude Code** writes cost 1.25× the model's input price for five minutes
+  and 2× for one hour. Flotilla uses the recorded lifetimes, not the requested
+  TTL. Writes without a lifetime (including proxy meters and local coordinator
+  turns) use the five-minute rate and mark the affected totals **lower bound**.
+  Haiku 5.5 estimates are also lower bounds: the reader does not keep per-request
+  Claude prompt sizes, so it uses the rate for prompts up to 100,000 tokens.
+  The `fable` alias means Claude Fable 5.2.
+- **Codex** transcripts separate requests above 272,000 input tokens (including
+  cached tokens) from those at or below it. GPT-6.3 Astra and GPT-6.2 Sol use
+  the corresponding Standard rate for the whole request, including output.
+  Writes use the default 30-minute rate. The ledger keeps one row per model
+  and harness, with long requests as a subset, so an older reader sees the
+  same running totals. Older records and daily proxy meters lack per-request
+  sizes: affected estimates use short rates and are marked **lower bound**.
+  An override may supply `cacheWrite1h` or a `long` rate table
+  (`input`, `cacheRead`, `cacheWrite`, `output`); without these it stays flat.
 - **Plan limits** are shown for an account with `claudeConfigDir`: how much of
   the plan's 5-hour and 7-day windows is used, when each resets, and any extra
   usage billed beyond the plan. They are the plan's own figures, so they

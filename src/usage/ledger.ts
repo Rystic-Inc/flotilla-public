@@ -8,8 +8,8 @@ import { isPlan } from "../catalog.ts";
 import type { Config } from "../config.ts";
 import { expandHome } from "../env.ts";
 import { SIM_LABEL, parseSimLabel } from "../fleet.ts";
-import { costOf, vendorOf, type Price } from "./prices.ts";
-import { isSubscriptionCredential, vendorOfCredential, type ModelUsage } from "./reader.ts";
+import { billableUsage, estimate, vendorOf, type CostBreakdown, type PriceLimit } from "./prices.ts";
+import { isSubscriptionCredential, vendorOfCredential, type ModelUsage, type UsageCounts } from "./reader.ts";
 
 export const LEDGER_PATH = expandHome(process.env.FLOTILLA_LEDGER ?? "~/.config/flotilla/usage.json");
 
@@ -74,6 +74,8 @@ export interface UsageSource {
 }
 
 const COUNTS = ["requests", "input", "cacheRead", "cacheWrite", "output"] as const;
+const LIFETIMES = ["cacheWrite5m", "cacheWrite1h", "cacheWriteExtra"] as const;
+const DETAILS = [...LIFETIMES, "tieredRequests"] as const;
 const keyOf = (u: ModelUsage) => `${u.harness}\n${u.model}`;
 const roundUsd = (n: number) => Math.round(n * 1e6) / 1e6;
 
@@ -107,8 +109,76 @@ export function daysBetween(fromDay: string, toDay: string): string[] {
 
 function addInto(list: ModelUsage[], u: ModelUsage): void {
   const m = list.find((x) => keyOf(x) === keyOf(u));
-  if (!m) list.push({ ...u });
-  else for (const k of COUNTS) m[k] += u[k];
+  if (!m) {
+    list.push({ ...u });
+    return;
+  }
+  for (const k of COUNTS) m[k] += u[k];
+  for (const k of DETAILS) if (u[k] !== undefined) m[k] = (m[k] ?? 0) + u[k];
+  if (u.longContext) {
+    const sum = { ...u.longContext };
+    for (const k of COUNTS) sum[k] += m.longContext?.[k] ?? 0;
+    m.longContext = sum;
+  }
+}
+
+/** The first preview stored two Codex rows and excluded writes from input.
+ * Fold those back into the original units on load, not in a separate migration. */
+function singleRows(rows: ModelUsage[]): ModelUsage[] {
+  if (!rows.some((u) => "contextTier" in u)) return rows;
+  const result: ModelUsage[] = [];
+  for (const row of rows) {
+    if (!("contextTier" in row)) {
+      addInto(result, row);
+      continue;
+    }
+    const { contextTier, ...u } = row;
+    u.input += u.cacheWrite;
+    u.tieredRequests = u.requests;
+    if (contextTier === "long") {
+      const { requests, input, cacheRead, cacheWrite, output } = u;
+      u.longContext = { requests, input, cacheRead, cacheWrite, output };
+    }
+    addInto(result, u);
+  }
+  return result;
+}
+
+/** The base release replaces usage without the optional fields, but keeps
+ * them on days. Recover them only if those days exactly cover this snapshot. */
+function baseline(old: UsageRecord, next: ModelUsage[]): ModelUsage[] {
+  return old.usage.map((u) => {
+    if (DETAILS.some((k) => u[k] !== undefined)) return u;
+    if (!next.some((n) => keyOf(u) === keyOf(n) && DETAILS.some((k) => n[k] !== undefined))) return u;
+    const past: ModelUsage[] = [];
+    for (const day of Object.values(old.days)) {
+      const row = day.find((r) => keyOf(r) === keyOf(u));
+      if (row) addInto(past, row);
+    }
+    return past.length && COUNTS.every((k) => past[0][k] === u[k]) ? past[0] : u;
+  });
+}
+
+/** An older reader left only aggregate counters in the running snapshot.
+ * One tier tells us the delta's tier too. With both tiers, only the net
+ * increase is known, so leave that interval unsplit and resume next sweep. */
+function contextGrowth(old: ModelUsage, u: ModelUsage, d: ModelUsage): void {
+  if (u.tieredRequests === undefined) return;
+  d.tieredRequests = d.requests;
+  if (!u.longContext) return;
+  const long: UsageCounts = { ...u.longContext };
+  if (old.requests && old.tieredRequests !== old.requests) {
+    if (long.requests !== u.requests) {
+      delete d.longContext;
+      delete d.tieredRequests;
+      return;
+    }
+    for (const k of COUNTS) long[k] = d[k];
+  } else {
+    for (const k of COUNTS) long[k] -= old.longContext?.[k] ?? 0;
+  }
+  if (long.requests) d.longContext = long;
+  else delete d.longContext;
 }
 
 /** What `next` has beyond `prev`. A count that went down means the records started over, so all of it is new. */
@@ -118,7 +188,16 @@ export function growth(prev: ModelUsage[], next: ModelUsage[]): ModelUsage[] {
     const old = prev.find((x) => keyOf(x) === keyOf(u));
     const restarted = old !== undefined && COUNTS.some((k) => u[k] < old[k]);
     const d = { ...u };
-    if (old && !restarted) for (const k of COUNTS) d[k] = u[k] - old[k];
+    if (old && !restarted) {
+      for (const k of COUNTS) d[k] = u[k] - old[k];
+      contextGrowth(old, u, d);
+      for (const k of LIFETIMES) if (u[k] !== undefined) d[k] = u[k] - (old[k] ?? 0);
+      // Lifetime information learned about old writes is not new usage.
+      // If this delta cannot be allocated, keep only its total at the 5m rate.
+      if ((d.cacheWrite5m ?? 0) + (d.cacheWrite1h ?? 0) > d.cacheWrite + (d.cacheWriteExtra ?? 0) || LIFETIMES.some((k) => (d[k] ?? 0) < 0)) {
+        for (const k of LIFETIMES) delete d[k];
+      }
+    }
     if (COUNTS.some((k) => d[k] > 0)) out.push(d);
   }
   return out;
@@ -147,7 +226,10 @@ export class Ledger {
     this.path = path;
     if (existsSync(path)) {
       for (const r of (JSON.parse(readFileSync(path, "utf8")).records ?? []) as UsageRecord[]) {
-        this.records.set(r.id, { ...r, days: r.days ?? { [dayOf(r.lastSeen)]: r.usage ?? [] } });
+        const usage = singleRows(r.usage ?? []);
+        const days = r.days ?? { [dayOf(r.lastSeen)]: usage };
+        for (const day of Object.keys(days)) days[day] = singleRows(days[day]);
+        this.records.set(r.id, { ...r, usage, days });
       }
     }
   }
@@ -189,7 +271,7 @@ export class Ledger {
   /** Takes a boat's on-boat running totals (proxy off); what they grew by since the last reading counts for today. */
   record(boat: UsageSource, totals: ModelUsage[], now = Date.now()): void {
     const old = this.records.get(boat.id);
-    this.put(boat, totals, growth(old?.usage ?? [], totals), now);
+    this.put(boat, totals, growth(old ? baseline(old, totals) : [], totals), now);
     const cur = this.records.get(boat.id)!;
     if (cur.proxied === undefined) {
       cur.proxied = false;
@@ -274,6 +356,10 @@ export interface Totals {
   output: number;
   /** Estimated model dollars at list price, over the models that have a price. */
   cost: number;
+  costBreakdown: CostBreakdown;
+  /** Where incomplete pricing information forced use of the cheapest rate. */
+  lowerBound: boolean;
+  priceLimits: PriceLimit[];
   /** Models with tokens but no price, so `cost` leaves them out. */
   unpriced: string[];
 }
@@ -374,16 +460,23 @@ export interface UsageSummary extends BoatCosts {
   hasProxied: boolean;
 }
 
-const zero = (): Totals => ({ requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0, unpriced: [] });
+const zero = (): Totals => ({
+  requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0, unpriced: [], lowerBound: false, priceLimits: [],
+  costBreakdown: { input: 0, cacheWrite: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheWriteUnknown: 0, cacheRead: 0, output: 0 },
+});
 const zeroBoat = (): BoatCosts => ({ machineSeconds: 0, machineCost: 0, aiProxyCost: 0, boatCost: 0 });
 const tokens = (t: Totals) => t.input + t.cacheRead + t.cacheWrite + t.output;
 
-function addTo(t: Totals, u: ModelUsage, prices?: Record<string, Price>): void {
+function addTo(t: Totals, u: ModelUsage, c: ReturnType<typeof estimate>): void {
   for (const k of COUNTS) t[k] += u[k];
-  const c = costOf(u, prices);
   if (c === undefined) {
     if (u.input + u.output + u.cacheRead + u.cacheWrite > 0 && !t.unpriced.includes(u.model)) t.unpriced.push(u.model);
-  } else t.cost += c;
+  } else {
+    t.cost += c.cost;
+    for (const reason of c.priceLimits) if (!t.priceLimits.includes(reason)) t.priceLimits.push(reason);
+    t.lowerBound ||= c.lowerBound;
+    for (const k of Object.keys(c.costBreakdown) as (keyof CostBreakdown)[]) t.costBreakdown[k] += c.costBreakdown[k];
+  }
 }
 
 function addBoatCosts(target: BoatCosts, mSec: number, mUsd: number, proxyUsd: number): void {
@@ -519,12 +612,14 @@ export function summarize(records: UsageRecord[], config: Pick<Config, "accounts
         hasEstimates = true;
       }
 
-      for (const u of aiRows) {
+      for (const row of aiRows) {
+        const cost = estimate(row, config.prices, useBoatAi);
+        const u = cost?.usage ?? billableUsage(row, useBoatAi);
         usedAnyModel = true;
-        addTo(boat, u, config.prices);
-        addTo(total, u, config.prices);
-        addTo(coord, u, config.prices);
-        addTo(dayEntry, u, config.prices);
+        addTo(boat, u, cost);
+        addTo(total, u, cost);
+        addTo(coord, u, cost);
+        addTo(dayEntry, u, cost);
         if (u.model && !boat.models.includes(u.model)) boat.models.push(u.model);
         const name = accountFor(u.model, r.accounts, config, u.credential);
         let a = accounts.get(name);
@@ -534,7 +629,7 @@ export function summarize(records: UsageRecord[], config: Pick<Config, "accounts
           const plan = def ? isPlan(def) : isSubscriptionCredential(u.credential);
           accounts.set(name, (a = { ...zero(), account: name, vendor: v, plan, boats: 0, models: [], estimated: false, proxied: false, ids: new Set() }));
         }
-        addTo(a, u, config.prices);
+        addTo(a, u, cost);
         if (dayEstimated) a.estimated = true;
         else a.proxied = true;
         if (!a.plan) boat.plan = false;

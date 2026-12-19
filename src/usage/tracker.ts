@@ -4,7 +4,7 @@
 import { quietly } from "../audit.ts";
 import { BoatError, type AccountSandboxAiUsage, type AiUsageRow } from "../boat.ts";
 import { toInfo, type Fleet } from "../fleet.ts";
-import { COORDINATOR_HARNESS, Ledger, dayOf, daysBetween, nextDay, summarize, type MachineDay, type UsageSource, type UsageSummary } from "./ledger.ts";
+import { COORDINATOR_HARNESS, Ledger, dayOf, daysBetween, nextDay, summarize, type MachineDay, type Totals, type UsageSource, type UsageSummary } from "./ledger.ts";
 import { planLimits, type PlanLimits } from "./limits.ts";
 import { PRICES_AS_OF } from "./prices.ts";
 import { boatAiByDay, parseUsageOutput, usageCommand, vendorOfCredential, type ModelUsage } from "./reader.ts";
@@ -261,6 +261,18 @@ function duration(seconds: number): string {
   return `${h}h ${m % 60}m`;
 }
 
+function costDetails(t: Totals): string[] {
+  const c = t.costBreakdown;
+  if (!c) return []; // A remote page running a previous release.
+  const lifetimes: string[] = [];
+  if (c.cacheWrite5m || c.cacheWrite1h) lifetimes.push(`5m ${dollars(c.cacheWrite5m)}`, `1h ${dollars(c.cacheWrite1h)}`);
+  if (c.cacheWriteUnknown) lifetimes.push(`unknown lifetime ${dollars(c.cacheWriteUnknown)} at 5m`);
+  const other = c.cacheWrite - c.cacheWrite5m - c.cacheWrite1h - c.cacheWriteUnknown;
+  if (lifetimes.length && other > 1e-9) lifetimes.push(`other ${dollars(other)}`);
+  const split = lifetimes.length ? ` (${lifetimes.join(", ")})` : "";
+  return [`  input ${dollars(c.input)} · cache write ${dollars(c.cacheWrite)}${split} · cache read ${dollars(c.cacheRead)} · output ${dollars(c.output)}`];
+}
+
 /** The report as plain text, for `flotilla usage`. */
 export function renderReport(r: UsageReport): string {
   const lines: string[] = [];
@@ -305,8 +317,8 @@ export function renderReport(r: UsageReport): string {
   // `input` is everything sent at the full or cache-write price; `cached` is what was read back from the cache.
   const row = (name: string, n: string, t: { requests: number; input: number; cacheRead: number; cacheWrite: number; output: number }, cost: string) =>
     `${name.padEnd(22)} ${n.padStart(5)} ${String(t.requests).padStart(8)} ${compact(t.input + t.cacheWrite).padStart(8)} ${compact(t.cacheRead).padStart(8)} ${compact(t.output).padStart(8)}  ${cost}`;
-  const costOf = (t: { cost: number; unpriced: string[]; plan: boolean; estimated?: boolean }) => {
-    const cost = dollars(t.cost) + (t.unpriced.length ? ` + unpriced: ${t.unpriced.join(", ")}` : "");
+  const costOf = (t: Totals & { plan?: boolean; estimated?: boolean }) => {
+    const cost = dollars(t.cost) + (t.lowerBound ? " (lower bound)" : "") + (t.unpriced.length ? ` + unpriced: ${t.unpriced.join(", ")}` : "");
     const base = t.plan ? `in plan (${cost} at list price)` : cost;
     return t.estimated ? `${base} (estimate)` : base;
   };
@@ -318,13 +330,19 @@ export function renderReport(r: UsageReport): string {
     lines.push("", `${"boat".padEnd(22)} ${"".padStart(5)} ${"requests".padStart(8)} ${"input".padStart(8)} ${"cached".padStart(8)} ${"output".padStart(8)}  est. cost`);
     for (const b of r.boats) {
       const boatTag = b.boatCost > 0 ? ` · Boat ${dollars(b.boatCost)}` : "";
-      lines.push(row(b.name, b.harness === COORDINATOR_HARNESS ? "local" : b.live ? "live" : "gone", b, `${costOf(b)}${boatTag}`));
+      lines.push(row(b.name, b.harness === COORDINATOR_HARNESS ? "local" : b.live ? "live" : "gone", b, `${costOf(b)}${boatTag}`), ...costDetails(b));
     }
   }
+  const billedBound = r.accounts.some((a) => !a.plan && a.lowerBound);
   lines.push(
     "",
-    `Billed by the token: ${dollars(r.billedCost)}, estimated at list prices of ${r.pricesAsOf}. The vendor's invoice is the real figure.`,
+    `Total model estimate (including plans): ${costOf(r.total)}`,
+    ...costDetails(r.total),
+    `Billed by the token: ${dollars(r.billedCost)}${billedBound ? " (lower bound)" : ""}, estimated at list prices last updated ${r.pricesAsOf}. The vendor's invoice is the real figure.`,
   );
+  if (r.total.costBreakdown?.cacheWriteUnknown) lines.push("Claude writes of unknown lifetime use the 5m rate; affected estimates are a lower bound.");
+  if (r.total.priceLimits?.includes("haikuContext")) lines.push("Haiku 5.5 uses the rate for prompts up to 100,000 tokens; affected estimates are a lower bound.");
+  if (r.total.priceLimits?.includes("codexContext")) lines.push("Codex requests without a context split use short rates; affected estimates are a lower bound.");
   if (r.simBoats > 0) {
     lines.push(`Rystic simulators (${r.simBoats} ${r.simBoats === 1 ? "boat" : "boats"}) are billed directly by Rystic (https://www.rystic.ai/account), not Boat.`);
   }

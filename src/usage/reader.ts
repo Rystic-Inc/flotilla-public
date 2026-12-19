@@ -3,15 +3,29 @@
 // proxy is off, and those numbers are labeled as estimates.
 import type { AiUsageRow } from "../boat.ts";
 
-/** Tokens one model used on one boat. `input` never includes cached tokens. */
-export interface ModelUsage {
-  harness: string;
-  model: string;
+/** The original ledger counters. Codex transcript input excludes cache
+ * reads but includes writes. Keep these units for older Flotilla readers. */
+export interface UsageCounts {
   requests: number;
   input: number;
   cacheRead: number;
   cacheWrite: number;
   output: number;
+}
+
+/** One running total per harness and model, with optional pricing detail. */
+export interface ModelUsage extends UsageCounts {
+  harness: string;
+  model: string;
+  cacheWrite5m?: number;
+  cacheWrite1h?: number;
+  /** Writes present only in Claude's lifetime fields, not its aggregate. */
+  cacheWriteExtra?: number;
+  /** Number of Codex requests classified, including short ones. Can be
+   * smaller than requests if an older reader contributed to this day. */
+  tieredRequests?: number;
+  /** Subset of the five counters above for prompts over 272,000 tokens. */
+  longContext?: UsageCounts;
   /** Boat AI credential id when metered by Boat's proxy (e.g. `claude-subscription`, `anthropic-api-key`). */
   credential?: string;
   /** Failed AI requests, when metered by Boat's proxy. */
@@ -27,15 +41,22 @@ import glob, json, os, re, sys
 from collections import defaultdict
 
 HOME = os.path.expanduser("~")
-rows = defaultdict(lambda: {"requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0})
+def counters():
+    return {"requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0}
 
-def add(harness, model, input=0, cache_read=0, cache_write=0, output=0):
-    r = rows[(harness, model or "unknown")]
+rows = defaultdict(counters)
+
+def count(r, input, cache_read, cache_write, output):
     r["requests"] += 1
     r["input"] += max(0, int(input or 0))
     r["cacheRead"] += max(0, int(cache_read or 0))
     r["cacheWrite"] += max(0, int(cache_write or 0))
     r["output"] += max(0, int(output or 0))
+
+def add(harness, model, input=0, cache_read=0, cache_write=0, output=0):
+    r = rows[(harness, model or "unknown")]
+    count(r, input, cache_read, cache_write, output)
+    return r
 
 def lines(path):
     try:
@@ -60,9 +81,20 @@ for path in glob.glob(HOME + "/.claude/projects/**/*.jsonl", recursive=True):
         if key in seen:
             continue
         seen.add(key)
-        add("claude", m.get("model"), u.get("input_tokens"), u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens"), u.get("output_tokens"))
+        creation = u.get("cache_creation")
+        creation = creation if isinstance(creation, dict) else {}
+        five = max(0, int(creation.get("ephemeral_5m_input_tokens") or 0))
+        hour = max(0, int(creation.get("ephemeral_1h_input_tokens") or 0))
+        written = max(0, int(u.get("cache_creation_input_tokens") or 0))
+        r = add("claude", m.get("model"), u.get("input_tokens"), u.get("cache_read_input_tokens"), written, u.get("output_tokens"))
+        if five + hour > written:
+            r["cacheWriteExtra"] = r.get("cacheWriteExtra", 0) + five + hour - written
+        if five or hour:
+            r["cacheWrite5m"] = r.get("cacheWrite5m", 0) + five
+            r["cacheWrite1h"] = r.get("cacheWrite1h", 0) + hour
 
-# Codex counts cached tokens inside input_tokens.
+# Use inclusive prompt size for pricing. Keep one row and the original
+# input counter (including writes); subtract writes only when reporting.
 seen = set()
 for path in glob.glob(HOME + "/.codex/sessions/**/rollout-*.jsonl", recursive=True):
     model = None
@@ -74,8 +106,15 @@ for path in glob.glob(HOME + "/.codex/sessions/**/rollout-*.jsonl", recursive=Tr
         if not isinstance(u, dict) or p.get("response_id") in seen:
             continue
         seen.add(p.get("response_id"))
+        total = int(u.get("input_tokens") or 0)
         cached = int(u.get("cached_input_tokens") or 0)
-        add("codex", model, int(u.get("input_tokens") or 0) - cached, cached, u.get("cache_write_input_tokens"), u.get("output_tokens"))
+        written = int(u.get("cache_write_input_tokens") or 0)
+        r = add("codex", model, total - cached, cached, written, u.get("output_tokens"))
+        r["tieredRequests"] = r.get("tieredRequests", 0) + 1
+        if total > 272000:
+            if "longContext" not in r:
+                r["longContext"] = counters()
+            count(r["longContext"], total - cached, cached, written, u.get("output_tokens"))
 
 # Antigravity names the model with its effort level on the end.
 for path in glob.glob(HOME + "/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl"):
