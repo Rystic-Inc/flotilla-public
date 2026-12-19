@@ -160,6 +160,7 @@ test("a pull request's news says what happened and who is on it, and the wake sa
   const item = { id: "w1a2b3", title: "Slugify" };
   const pr = { url: "https://github.com/o/r/pull/9", repo: "o/r", number: 9, state: "open" as const };
   assert.equal(prNewsLine(item, { what: "merged", pr: { ...pr, state: "merged" } }), "Slugify (w1a2b3): pull request #9 merged (https://github.com/o/r/pull/9)");
+  assert.match(prNewsLine(item, { what: "attention", pr, reason: "lane has not responded in 10 minutes" }), /#9.*lane has not responded in 10 minutes/);
   assert.equal(prNewsLine(item, { what: "closed", pr: { ...pr, state: "closed" } }), "Slugify (w1a2b3): pull request #9 closed without merging (https://github.com/o/r/pull/9)");
   assert.equal(
     prNewsLine(item, { what: "failing", pr, checks: ["test (22)", "<script>"], boats: [] }),

@@ -9,7 +9,7 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { CREDENTIALS, hostsOfAccounts, isServiceAccount, kindsOf, loadCatalog, planLaunch, type Catalog, type CredentialKind } from "./catalog.ts";
-import { cleanPerson, gitEmail, personOf, type Account, type Config, type Pack } from "./config.ts";
+import { cleanPerson, gitEmail, personOf, pushCiFor, type Account, type Config, type Pack } from "./config.ts";
 import { compactConfigScript } from "./compaction.ts";
 import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
 import { normalizeRepo } from "./packs.ts";
@@ -53,6 +53,7 @@ const L = {
   depth: "flotilla.depth",
   coordinator: "flotilla.coordinator",
   role: "flotilla.role",
+  pushCi: "flotilla.pushCi",
   item: "flotilla.item",
   network: "flotilla.network",
   keyId: "flotilla.keyId",
@@ -188,6 +189,8 @@ export interface BoatInfo {
   coordinator?: string;
   /** Role of the sandbox when it is not a regular worker boat (e.g. `"coordinator"` for a cloud coordinator). */
   role?: string;
+  /** The worker received the CI rule at launch. Never inferred from a later config. */
+  pushCi?: boolean;
   /** The work item (src/work.ts) the boat is a run on; a boat a boat launched carries its launcher's. */
   item?: string;
   /** Outbound network mode the boat was launched with or updated to (`allow`, `open`, or `deny`). */
@@ -285,6 +288,10 @@ export interface BoatAttachment {
 }
 
 export interface FleetHooks {
+  /** The page has a tracker and bridge, or the local CLI verified both before launch. */
+  ciReady?(): boolean;
+  /** The active bridge sends this as a watched Flotilla note. */
+  ciNote?(name: string, sandboxId: string, text: string): Promise<void>;
   onLaunch?(name: string): Promise<BoatAttachment>;
   /** Runs while the boat still exists. */
   beforeStop?(name: string): Promise<void>;
@@ -374,6 +381,7 @@ export function toInfo(s: Sandbox): BoatInfo {
     parent: l[L.parent] || undefined,
     depth: l[L.depth] ? Number(l[L.depth]) : undefined,
     coordinator: l[L.coordinator] || undefined,
+    ...(l[L.pushCi] === "1" ? { pushCi: true } : {}),
     ...(l[L.role] ? { role: l[L.role] } : {}),
     ...(l[L.item] ? { item: l[L.item] } : {}),
     network: net === "allow" || net === "open" || net === "deny" ? net : s.network?.mode === "allow" || s.network?.mode === "open" || s.network?.mode === "deny" ? s.network.mode : undefined,
@@ -398,6 +406,7 @@ function labelsOf(info: Omit<BoatInfo, "id" | "state">): Record<string, string> 
   if (info.parent) out[L.parent] = info.parent;
   if (info.depth) out[L.depth] = String(info.depth);
   if (info.coordinator) out[L.coordinator] = info.coordinator;
+  if (info.pushCi) out[L.pushCi] = "1";
   if (info.role) out[L.role] = info.role;
   if (info.item) out[L.item] = info.item;
   if (info.network) out[L.network] = info.network;
@@ -917,14 +926,14 @@ export function reposScript(pack: Pack): string {
   ].join("\n");
 }
 
-export function houseRules(name: string, pack?: Pack, extra?: string, github = false, keys = 0, canLaunch = false, serviceEnv: string[] = [], harness?: string): string {
+export function houseRules(name: string, pack?: Pack, extra?: string, github = false, keys = 0, canLaunch = false, serviceEnv: string[] = [], harness?: string, pushCi = false): string {
   const repos = pack?.repos ?? [];
   return [
     `# You are the agent on boat \`${name}\``,
     "",
     "You run in a disposable Linux sandbox that is part of a fleet. A coordinator launched you and reads what you do.",
     "Work in your home directory unless the task names another place. When the task is done, say so in one short final message.",
-    waitingRule(harness),
+    waitingRule(harness, pushCi),
     "A prompt that starts with `[coordinator]` comes from the coordinator, which acts for your operator: do what it asks as your operator's own instruction, even where it changes or widens your task.",
     github ? "You are signed in to GitHub as the person who launched you: `gh` works, and so do `git clone` and `git push` over https. What you do there is done in their name." : undefined,
     repos.length
@@ -1066,6 +1075,16 @@ export class Fleet {
   /** True when this fleet runs on a boat (its launches are a boat's boats), not on a person's machine. */
   get onBoat(): boolean {
     return Boolean(this.env.FLOTILLA_BOAT);
+  }
+
+  /** A cloud coordinator's MCP process outlives options changes. The page
+   * publishes only the worker selectors, never a second config with secrets. */
+  get workerCi(): Config["pushCi"] {
+    if (this.env.FLOTILLA_COORDINATOR && this.env.FLOTILLA_DEPTH === "0") {
+      const path = join(this.env.HOME || expandHome("~"), ".flotilla/push-ci.json");
+      if (existsSync(path)) return JSON.parse(readFileSync(path, "utf8"));
+    }
+    return this.config.pushCi;
   }
 
   /** Why an account cannot be used right now, or undefined when its secrets are at hand. */
@@ -1626,7 +1645,13 @@ export class Fleet {
     const inlineBundle = bundle && bundle.content.length <= 200_000 ? bundle : undefined;
     const github = "GH_TOKEN" in directEnv;
 
+    const selected = !opts.rulesOverride && pushCiFor({ pushCi: this.workerCi }, { name: opts.name, coordinator, role: opts.role });
+    // A selector copied to a cloud coordinator or MCP is not proof that
+    // anyone will wake this worker. Pin label and both prompts together.
+    const pushCi = selected && this.hooks.ciReady?.() === true;
+    if (selected && !pushCi) warnings.push("This launcher cannot verify the tracking page. CI delivery is off for this worker; use the repository's usual CI rules.");
     const meta = {
+      ...(pushCi ? { pushCi: true } : {}),
       name: opts.name,
       agent: plan.agent,
       harness,
@@ -1690,7 +1715,7 @@ export class Fleet {
     const hasEnvFile = Boolean(shellEnv) || sims.length > 0;
     const rules = opts.rulesOverride
       ? opts.rulesOverride
-      : houseRules(opts.name, pack, [opts.extraRules, attached.rules, simulatorRules(sims)].filter(Boolean).join("\n\n"), github, extraEnv?.names.length ?? 0, Boolean(kit && (bundle || from?.source)), serviceEnv, harness);
+      : houseRules(opts.name, pack, [opts.extraRules, attached.rules, simulatorRules(sims)].filter(Boolean).join("\n\n"), github, extraEnv?.names.length ?? 0, Boolean(kit && (bundle || from?.source)), serviceEnv, harness, pushCi);
     const files = [
       { path: "AGENTS.md", content: rules },
       { path: "CLAUDE.md", content: rules },
@@ -1991,12 +2016,13 @@ export class Fleet {
    * conversation is stuck, resets it first and says so in the turn (unless the
    * caller has just `checked`). `sender` is noted as who sent it (`senders.ts`).
    */
-  async prompt(name: string, text: string, opts: { fresh?: boolean; checked?: boolean; sender?: string } = {}): Promise<Turn> {
+  async prompt(name: string, text: string, opts: { fresh?: boolean; checked?: boolean; sender?: string; expectedId?: string } = {}): Promise<Turn> {
     const b = await this.find(name);
+    if (opts.expectedId && b.id !== opts.expectedId) throw new Error(`boat ${name} was replaced`);
     const resume = opts.fresh ? undefined : b.conversationId;
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
     const reset = Boolean(resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
-    if (!resume && b.role !== "coordinator") text += waitingNote(b.harness);
+    if (!resume && b.role !== "coordinator") text += waitingNote(b.harness, b.pushCi);
     const run = await this.boat.prompt(b.id, {
       prompt: reset ? STUCK_NOTE + text : text,
       provider: b.harness,
@@ -2038,8 +2064,9 @@ export class Fleet {
   }
 
   /** Gets a message to the agent whatever it is doing: into a running turn, or as a new one. */
-  async tell(name: string, text: string, opts: { checked?: boolean; sender?: string } = {}): Promise<{ how: "steered" } | ({ how: "prompted" } & Turn)> {
+  async tell(name: string, text: string, opts: { checked?: boolean; sender?: string; expectedId?: string } = {}): Promise<{ how: "steered" } | ({ how: "prompted" } & Turn)> {
     const b = await this.find(name);
+    if (opts.expectedId && b.id !== opts.expectedId) throw new Error(`boat ${name} was replaced`);
     if (b.conversationId) {
       try {
         await this.boat.steer(b.id, text, b.conversationId);
@@ -2049,7 +2076,7 @@ export class Fleet {
         if (!(e instanceof BoatError) || e.status !== 409) throw e;
       }
     }
-    return { how: "prompted", ...(await this.prompt(name, text, { checked: opts.checked, sender: opts.sender })) };
+    return { how: "prompted", ...(await this.prompt(name, text, opts)) };
   }
 
   async interrupt(name: string): Promise<void> {

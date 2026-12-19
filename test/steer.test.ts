@@ -364,3 +364,17 @@ test("a boat whose turn continued a steer and ended reads as done, not as workin
   assert.equal(g.working, false);
   assert.equal(g.status, "done");
 });
+
+test("CI push: a dropped CI steer goes through the bridge's reset and replay", async () => {
+  const f = courierFleet();
+  f.setState((told) => ({ running: false, stuck: false, events: [responseEv(10), steerEv(told[0].text, 20)] }));
+  const b = bridge(f.fleet);
+  try {
+    await f.fleet.hooks.ciNote!("lead", "bx_lead", "[flotilla CI] passed");
+    await until(() => f.told.length === 2);
+    assert.deepEqual(f.interrupted, [1]);
+    assert.match(f.told[1].text, /\[flotilla CI\] passed/);
+  } finally {
+    b.stop();
+  }
+});

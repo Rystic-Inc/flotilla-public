@@ -432,6 +432,14 @@ export class RemoteClient {
     return r.simulators ?? [];
   }
 
+  pushCiStatus(): Promise<Pick<Config, "pushCi" | "home"> & { ready: boolean }> {
+    return this.call("GET", "/api/options/push-ci");
+  }
+
+  setPushCi(change: { enabled: boolean; boat?: string; coordinator?: string }): Promise<{ note: string }> {
+    return this.call("POST", "/api/options/push-ci", change);
+  }
+
   options(): Promise<unknown> {
     return this.call("GET", "/api/options");
   }

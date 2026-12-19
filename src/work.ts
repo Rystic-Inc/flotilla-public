@@ -6,6 +6,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import type { CiCheck } from "./ci.ts";
 import { expandHome } from "./env.ts";
 import { withFileLock } from "./file-lock.ts";
 
@@ -38,6 +39,8 @@ export interface PullRequest {
   checks?: "pending" | "green" | "failing";
   /** The names of its head commit's failing checks, while it is open and some fail. */
   failing?: string[];
+  /** From the rollup on opted-in items. No log text is stored here. */
+  ci?: { decision: string; jobs: CiCheck[]; gated?: boolean; mergeBlocked?: boolean };
   /** Who opened it, as GitHub names them. */
   author?: string;
   /** Its newest review, while it is open: a reply its author made to a review comment does not count. */
@@ -59,6 +62,8 @@ export interface BoatBranchRecord {
   branch: string;
   /** The boat that pushed it. */
   boat: string;
+  /** A reused boat name must not inherit ownership. */
+  sandboxId?: string;
   /** When that boat was made, or the item planned if later (ms): a pull request opened before then is not its. */
   since?: number;
   /** The boat's own commits seen at the branch's tip, newest last: a pull request from the branch is its only with one of these as its head. */
@@ -110,6 +115,10 @@ export interface WorkItem {
    * joins the item only from one of these, so a branch keeps finding its pull request after the boat is gone.
    */
   boatBranches?: BoatBranchRecord[];
+  /** The local item for a selected worker launched without one on this machine. */
+  ciSandbox?: string;
+  /** Event key to first delivery attempt, including coordinator escalations. */
+  ciSent?: Record<string, number>;
   /**
    * Each finished pull request (by URL) and the state its coordinator was told it ended in. Kept with the
    * item, so a merge another process recorded (`flotilla stop` at a terminal) is still told by the page.
@@ -226,10 +235,10 @@ export class WorkStore {
   }
 
   /** Every item, oldest first; with `coordinator`, that coordinator's. */
-  list(filter: { coordinator?: string; state?: WorkState } = {}): WorkItem[] {
+  list(filter: { coordinator?: string; state?: WorkState; includeCi?: boolean } = {}): WorkItem[] {
     this.load();
     return [...this.items.values()]
-      .filter((i) => (filter.coordinator === undefined || i.coordinator === filter.coordinator) && (!filter.state || i.state === filter.state))
+      .filter((i) => (!i.ciSandbox || filter.includeCi) && (filter.coordinator === undefined || i.coordinator === filter.coordinator) && (!filter.state || i.state === filter.state))
       .sort((a, b) => a.createdAt - b.createdAt)
       .map((i) => structuredClone(i));
   }
@@ -238,7 +247,7 @@ export class WorkStore {
     return this.locked(() => this.addLocked(items, by));
   }
 
-  private addLocked(items: NewItem[], by: string): WorkItem[] {
+  private addLocked(items: NewItem[], by: string, ciSandbox?: string): WorkItem[] {
     const now = this.now();
     const made: WorkItem[] = [];
     for (const n of items) {
@@ -249,6 +258,7 @@ export class WorkStore {
       const after = n.after === undefined ? [] : this.afterOf(n.after);
       const item: WorkItem = {
         id: this.newId(),
+        ...(ciSandbox ? { ciSandbox } : {}),
         ...(n.coordinator ? { coordinator: n.coordinator } : {}),
         ...(n.goal?.trim() ? { goal: n.goal.trim() } : {}),
         group: n.group?.trim() || title,
@@ -308,7 +318,7 @@ export class WorkStore {
     set("told", change.told);
     for (const b of change.boatBranches ?? []) {
       const list = item.boatBranches ?? [];
-      const at = list.findIndex((x) => x.repo === b.repo && x.branch === b.branch && x.boat === b.boat);
+      const at = list.findIndex((x) => x.repo === b.repo && x.branch === b.branch && x.boat === b.boat && x.sandboxId === b.sandboxId);
       if (at < 0) {
         item.boatBranches = [...list, { ...b, ...(b.heads ? { heads: b.heads.slice(-10) } : {}) }];
         changed = true;
@@ -376,6 +386,26 @@ export class WorkStore {
         this.save();
       }
       return fresh;
+    });
+  }
+
+  /** A CLI worker can have no item; a cloud launcher may keep its plan in another work.json. */
+  ciItem(boat: { name: string; id: string; coordinator?: string }): WorkItem {
+    return this.locked(() => {
+      const existing = [...this.items.values()].find((i) => i.ciSandbox === boat.id);
+      if (existing) return structuredClone(existing);
+      return this.addLocked([{ title: boat.name, coordinator: boat.coordinator }], "flotilla", boat.id)[0];
+    });
+  }
+
+  /** Claim before the network calls: a concurrent pass or restart cannot refetch a log or wake twice. */
+  claimCi(id: string, key: string): boolean {
+    return this.locked(() => {
+      const item = this.items.get(id);
+      if (!item || item.ciSent?.[key] !== undefined) return false;
+      (item.ciSent ??= {})[key] = this.now();
+      this.save();
+      return true;
     });
   }
 
