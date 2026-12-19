@@ -917,7 +917,8 @@ function ciWorld(enabled = true, standalone = false) {
     review: false, reviewState: "CHANGES_REQUESTED", working: false, gone: false, held: false,
     refuse: false, logStatus: 200, partial: false, missing: false, auto: false, rateLimited: false,
     existing: false, named: false, graphError: "", empty: false, merge: "CLEAN", suite: "COMPLETED",
-    suiteId: "ci", draft: false, external: false, contextRequired: "test",
+    suiteId: "ci", draft: false, external: false, contextRequired: "test" as string | null,
+    base: "main", ruleChecks: [] as string[] | null, partialRules: false, ruleError: false,
   };
   const check = (name: string, conclusion: string | null, required = true, age = 0) => ({
     __typename: "CheckRun", id: "node-" + name, checkSuite: { id: "ci", status: "COMPLETED", app: { slug: "github-actions" } }, name, isRequired: required, status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion,
@@ -939,7 +940,7 @@ function ciWorld(enabled = true, standalone = false) {
       cost.rest++;
       return Response.json(body, { headers: { etag } });
     };
-    const pull = { html_url: pr(9, "open").url, draft: state.draft, ...(state.existing ? { created_at: new Date(now - 3600_000).toISOString() } : {}), auto_merge: state.auto, mergeable_state: state.merge, state: state.lifecycle, merged_at: state.lifecycle === "merged" ? "2026-01-01" : null, number: 9, head: { sha: state.head, ref: "feat" } };
+    const pull = { html_url: pr(9, "open").url, base: { ref: state.base }, draft: state.draft, ...(state.existing ? { created_at: new Date(now - 3600_000).toISOString() } : {}), auto_merge: state.auto, mergeable_state: state.merge, state: state.lifecycle, merged_at: state.lifecycle === "merged" ? "2026-01-01" : null, number: 9, head: { sha: state.head, ref: "feat" } };
     if (path.endsWith("/pulls")) return rest([pull]);
     if (path.endsWith("/pulls/9")) return state.missing ? new Response(null, { status: 404 }) : rest(pull);
     if (path.endsWith("/reviews")) return rest(state.review ? [{ id: 99, state: state.reviewState, user: { login: "reviewer" } }] : []);
@@ -958,9 +959,20 @@ function ciWorld(enabled = true, standalone = false) {
       const suites = new Map(checks.map((c) => [c.checkSuite?.id, c.checkSuite?.status]));
       suites.set(state.suiteId, state.suite);
       const nodes = [...suites].map(([id, status]) => ({ id, status }));
-      return Response.json({ data: { repository: { pullRequest: {
-        headRefOid: state.head, reviewDecision: state.decision,
-        mergeStateStatus: state.merge, baseRef: { branchProtectionRule: { requiredStatusCheckContexts: [state.contextRequired] } },
+      const rules = state.ruleChecks && {
+        pageInfo: { hasNextPage: state.partialRules },
+        nodes: [
+          { type: "PULL_REQUEST" },
+          ...state.ruleChecks.map((context) => ({ type: "REQUIRED_STATUS_CHECKS", parameters: { requiredStatusChecks: [{ context }] } })),
+        ],
+      };
+      const errors = state.ruleError ? [{ message: "Forbidden", path: ["repository", "pullRequest", "baseRef", "rules"] }] : undefined;
+      return Response.json({ errors, data: { repository: { pullRequest: {
+        headRefOid: state.head, reviewDecision: state.decision, mergeStateStatus: state.merge,
+        baseRef: {
+          branchProtectionRule: state.contextRequired === null ? null : { requiredStatusCheckContexts: [state.contextRequired] },
+          rules: body.query.includes("requiredStatusChecks") ? rules : undefined,
+        },
         statusCheckRollup: state.empty ? null : { commit: { checkSuites: { nodes, pageInfo: { hasNextPage: false } } }, state: checks.every((c) => c.conclusion === "SUCCESS") ? "SUCCESS" : "PENDING", contexts: { nodes: checks, pageInfo: { hasNextPage: state.partial } } },
       } } } });
     }
@@ -1425,6 +1437,86 @@ for (const decision of ["REVIEW_REQUIRED", null]) {
   });
 }
 
+test("CI push: a ruleset-only BLOCKED base waits for its missing check, then passes and hands off once", async () => {
+  const w = ciWorld();
+  w.state.merge = "BLOCKED";
+  w.state.decision = w.state.contextRequired = null;
+  w.state.ruleChecks = ["code"];
+  w.checks.splice(0, 2, w.check("paths", "SUCCESS", false));
+  w.state.suiteId = "workflow";
+  w.state.suite = "QUEUED";
+  await w.tracker.sync();
+  assert.equal(w.work.get(w.item!.id)?.pr?.checks, "pending");
+  assert.equal(w.messages.length + w.news.length, 0);
+  const code = w.check("code", "SUCCESS");
+  code.checkSuite.id = "workflow";
+  w.checks.push(code);
+  w.state.suite = "COMPLETED";
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 1);
+  assert.match(w.messages[0], /all checks passed/);
+  assert.equal(w.news.length, 1);
+  assert.ok(w.news[0].what === "attention");
+  assert.match(w.news[0].reason, /checks passed; needs a person/);
+  assert.deepEqual(w.cost, { rest: 5, unchanged: 5, graphql: 2 });
+});
+
+test("CI push: classic protection and all applicable rulesets must agree before passing", async () => {
+  const w = ciWorld();
+  w.state.merge = "BLOCKED";
+  w.state.decision = "REVIEW_REQUIRED";
+  w.state.ruleChecks = ["build", "code"];
+  w.checks.splice(0, 2, w.check("test", "SUCCESS"), w.check("build", "SUCCESS"), w.check("code", "SUCCESS", false));
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 0, "an optional namesake is not the required job");
+  w.checks[2].isRequired = true;
+  w.checks.shift();
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 0, "classic protection still requires test");
+  w.checks.push(w.check("test", "SUCCESS"));
+  await w.tracker.sync();
+  assert.match(w.messages[0], /all checks passed/);
+});
+
+test("CI push: unreadable rules on BLOCKED need a review decision and every suite registered", async () => {
+  for (const cause of ["no decision", "approved", "empty suite", "partial rules", "review", "field error"]) {
+    const w = ciWorld();
+    w.state.merge = "BLOCKED";
+    w.state.contextRequired = null;
+    w.state.ruleChecks = null;
+    w.state.decision = "REVIEW_REQUIRED";
+    w.checks.splice(0, 2, w.check("test", "SUCCESS"));
+    if (cause === "no decision") w.state.decision = null;
+    if (cause === "approved") w.state.decision = "APPROVED";
+    if (cause === "empty suite") { w.state.suite = "QUEUED"; w.state.suiteId = "unknown"; }
+    if (cause === "partial rules") { w.state.ruleChecks = []; w.state.partialRules = true; w.state.decision = null; }
+    if (cause === "field error") w.state.ruleError = true;
+    await w.tracker.sync();
+    await w.tracker.sync();
+    const pass = cause === "review" || cause === "field error";
+    assert.equal(w.work.get(w.item!.id)?.pr?.checks, pass ? "green" : "pending", cause);
+    assert.equal(w.messages.length, pass ? 1 : 0, cause);
+    assert.equal(w.news.length, pass ? 1 : 0, cause);
+    if (pass) assert.match(w.messages[0], /all checks passed/);
+  }
+});
+
+test("CI push: retargeting the same head rechecks the base branch rules", async () => {
+  const w = ciWorld();
+  w.state.contextRequired = null;
+  w.state.merge = "BLOCKED";
+  w.state.ruleChecks = ["code"];
+  w.checks.splice(0, 2, w.check("test", "SUCCESS"));
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 0);
+  w.state.base = "release";
+  w.state.ruleChecks = ["test"];
+  await w.tracker.sync();
+  assert.match(w.messages[0], /all checks passed/);
+  assert.equal(w.cost.graphql, 2);
+});
+
 test("CI push: empty QUEUED suites on drafts and protected heads cost one rollup in an hour", async () => {
   for (const draft of [true, false]) {
     const w = ciWorld();
@@ -1494,6 +1586,30 @@ test("CI push: no ten-minute escalation while a failed head is still running", a
   await w.tracker.sync();
   assert.equal(w.news.length, 1);
   assert.match(JSON.stringify(w.news), /10 minutes/);
+});
+
+test("CI push: two hours queued in another suite do not suppress the ten-minute failure alert", async () => {
+  for (const status of ["QUEUED", "IN_PROGRESS", "superseded"]) {
+    const w = ciWorld();
+    w.state.suiteId = w.checks[1].checkSuite.id = "offline-runner";
+    w.state.suite = w.checks[1].checkSuite.status = status === "superseded" ? "IN_PROGRESS" : status;
+    w.checks[1].status = "QUEUED";
+    w.checks[1].detailsUrl = w.checks[1].detailsUrl.replace("12345678901", "12345678902");
+    if (status === "superseded") {
+      w.checks[1].name = "test";
+      w.checks[1].detailsUrl = w.checks[1].detailsUrl.replace("98765432101", "98765432100");
+    }
+    await watchHour(w, (tick) => {
+      if (tick === 40) assert.equal(w.news.length, 0);
+      if (tick === 41) assert.equal(w.news.length, 1, status);
+    });
+    await watchHour(w);
+    assert.equal(w.messages.length, 1);
+    assert.equal(w.news.length, 1);
+    assert.ok(w.news[0].what === "attention");
+    assert.match(w.news[0].reason, /test still failed.*10 minutes/);
+    assert.deepEqual(w.cost, { rest: 5, unchanged: 1915, graphql: 1 });
+  }
 });
 
 test("CI push: a different active suite can finish without changing the failed head's check list", async () => {

@@ -197,6 +197,7 @@ type GhPull = {
   merged_at: string | null;
   closed_at: string | null;
   head?: { ref?: string; sha?: string };
+  base?: { ref?: string };
   auto_merge?: unknown;
   labels?: { name?: string }[];
   user?: { login?: string };
@@ -368,7 +369,7 @@ export function githubReader(token: TokenSource, fetchImpl: typeof fetch = fetch
         return { ...(checks ? { checks } : {}), ...(failing.length ? { failing } : {}) };
       };
       if (!ci) return basic(status);
-      const signature = JSON.stringify([pr.head, p.mergeable_state, runs, (await readReviews)?.at(-1)?.id]);
+      const signature = JSON.stringify([pr.head, p.base?.ref, p.mergeable_state, runs, (await readReviews)?.at(-1)?.id]);
       const hit = enriched.get(pr.url);
       const retry = graphRetry.get(pr.url);
       if (now() < (retry?.until ?? 0) || now() < graphPausedUntil || !(await token())) return basic(await readStatus());

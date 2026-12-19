@@ -9,7 +9,16 @@ export const CI_QUERY = `query WorkerCI($owner: String!, $repo: String!, $number
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       headRefOid reviewDecision mergeStateStatus
-      baseRef { branchProtectionRule { requiredStatusCheckContexts } }
+      baseRef {
+        branchProtectionRule { requiredStatusCheckContexts }
+        rules(first: 100) {
+          pageInfo { hasNextPage }
+          nodes {
+            type
+            parameters { ... on RequiredStatusChecksParameters { requiredStatusChecks { context } } }
+          }
+        }
+      }
       statusCheckRollup {
         state
         commit { checkSuites(first: 100) { pageInfo { hasNextPage } nodes { id status } } }
@@ -61,13 +70,21 @@ interface Rollup {
   contexts: Page<Context>;
 }
 
+interface BaseRef {
+  branchProtectionRule?: { requiredStatusCheckContexts?: string[] | null } | null;
+  rules?: Page<{
+    type: string;
+    parameters?: { requiredStatusChecks?: { context: string }[] } | null;
+  } | null> | null;
+}
+
 export interface CiAnswer {
-  errors?: { type?: string; message?: string }[];
+  errors?: { type?: string; message?: string; path?: (string | number)[] }[];
   data?: { repository?: { pullRequest?: {
     headRefOid: string;
     reviewDecision?: string | null;
     mergeStateStatus?: string;
-    baseRef?: { branchProtectionRule?: { requiredStatusCheckContexts?: string[] } };
+    baseRef?: BaseRef | null;
     statusCheckRollup?: Rollup | null;
   } } };
 }
@@ -114,17 +131,42 @@ export function latestByName<T>(rows: T[], fields: (row: T) => { name?: string; 
   return [...newest.values()];
 }
 
+/** GitHub applies both classic protection and active rulesets on this ref.
+ * isRequired identifies registered rows, but cannot name a job not yet seen. */
+function requiredChecks(base: BaseRef | null | undefined) {
+  const classic = base?.branchProtectionRule?.requiredStatusCheckContexts;
+  const names = new Set(classic ?? []);
+  const rules = base?.rules;
+  let complete = (base?.branchProtectionRule === null || Array.isArray(classic)) &&
+    rules?.pageInfo?.hasNextPage === false && Array.isArray(rules.nodes);
+  for (const rule of rules?.nodes ?? []) {
+    if (!rule?.type) { complete = false; continue; }
+    if (rule.type !== "REQUIRED_STATUS_CHECKS") continue;
+    const checks = rule.parameters?.requiredStatusChecks;
+    if (!checks) { complete = false; continue; }
+    for (const check of checks) {
+      if (check?.context) names.add(check.context);
+      else complete = false;
+    }
+  }
+  return { names, complete };
+}
+
 /** A partial rollup can prove failure, not success. A green path filter can be
  * the only registered check while the suites it gates have yet to start. */
 export function ciSnapshot(pr: PullRequest, answer: CiAnswer): Partial<PullRequest> {
   const pull = answer.data?.repository?.pullRequest;
-  if (!pull || answer.errors?.length || pull.headRefOid !== pr.head) throw new Error("GitHub did not return CI for this head");
+  // A permission error confined to the base rules leaves the rollup usable,
+  // but makes its required list incomplete. Never excuse a check field error.
+  const badRollup = answer.errors?.some((e) => e.path?.slice(0, 3).join(".") !== "repository.pullRequest.baseRef" ||
+    e.type === "RATE_LIMITED" || /rate limit/i.test(e.message ?? ""));
+  if (!pull || badRollup || pull.headRefOid !== pr.head) throw new Error("GitHub did not return CI for this head");
   const rollup = pull.statusCheckRollup;
   if (!rollup) return {};
   const jobs: CiCheck[] = [];
   const failing: string[] = [];
   const suites = rollup.commit?.checkSuites;
-  const required = pull.baseRef?.branchProtectionRule?.requiredStatusCheckContexts ?? [];
+  const required = requiredChecks(pull.baseRef);
   const rows = latestByName(rollup.contexts.nodes, (c) => ({
     name: c.name ?? c.context, started: c.startedAt ?? c.createdAt,
     id: Number(details(pr.repo, c).job ?? c.url?.match(/\/runs\/(\d+)/)?.[1]),
@@ -135,11 +177,15 @@ export function ciSnapshot(pr: PullRequest, answer: CiAnswer): Partial<PullReque
   const suiteIds = new Set(rollup.contexts.nodes.map((c) => c.checkSuite?.id));
   const active = suites?.nodes.some((s) => s.status !== "COMPLETED" && suiteIds.has(s.id));
   const complete = !!suites && !suites.pageInfo.hasNextPage && !active && !rollup.contexts.pageInfo.hasNextPage;
-  // BLOCKED is also how GitHub reports missing approval or an admin-only
-  // merge. Judge CI by the registered checks; report the merge gate separately.
-  const registered = required.every((name) => rows.some((c) => c.isRequired && (c.name ?? c.context) === name));
+  // BLOCKED can mean missing approval, admin-only merge or missing jobs.
+  // Without the full policy a review must explain it, and even an empty
+  // suite could be the workflow that has yet to register a required job.
+  const reviewBlocks = pull.reviewDecision === "REVIEW_REQUIRED" || pull.reviewDecision === "CHANGES_REQUESTED";
+  const explained = pull.mergeStateStatus !== "BLOCKED" || (required.complete && !answer.errors?.length) ||
+    (reviewBlocks && suites?.nodes.every((s) => suiteIds.has(s.id)));
+  const registered = [...required.names].every((name) => rows.some((c) => c.isRequired && (c.name ?? c.context) === name));
   const allGreen = rows.length > 0 && rows.every((c) => GOOD.has(c.conclusion ?? c.state ?? ""));
-  const passed = allGreen && complete && registered &&
+  const passed = allGreen && complete && registered && explained &&
     !["UNKNOWN", "UNSTABLE"].includes(pull.mergeStateStatus ?? "UNKNOWN") &&
     (rollup.state === "SUCCESS" || rows.length < rollup.contexts.nodes.length);
   for (const c of rows) {
@@ -156,10 +202,13 @@ export function ciSnapshot(pr: PullRequest, answer: CiAnswer): Partial<PullReque
       ...(attempt ? { attempt } : {}), ...(result === "ACTION_REQUIRED" ? { needsPerson: true } : {}),
       ...(job.run && c.checkSuite?.status !== "COMPLETED" ? { runPending: true } : {}) });
   }
-  // Suite-only transitions can release a pass, a rerun or a deferred
-  // escalation. A visible running job also changes the REST list on completion.
+  // An unrelated suite can be finishing after its last job. A queued job
+  // isn't running, even when its suite says IN_PROGRESS; its eventual start
+  // will change the REST list. Don't suppress failure escalation on its behalf.
+  const finishing = suites?.nodes.some((s) => s.status === "IN_PROGRESS" && suiteIds.has(s.id) &&
+    !rollup.contexts.nodes.some((c) => c.checkSuite?.id === s.id && c.status !== "COMPLETED"));
   const gated = (allGreen && (active || pull.mergeStateStatus === "UNKNOWN")) ||
-    jobs.some((j) => j.state === "failed" && (active || j.runPending));
+    jobs.some((j) => j.state === "failed" && (finishing || j.runPending));
   return {
     checks: failing.length ? "failing" : passed ? "green" : "pending",
     ...(failing.length ? { failing: failing.slice(0, 8) } : {}),
