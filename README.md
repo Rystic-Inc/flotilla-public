@@ -43,7 +43,7 @@ coordinator you run.
 Needs **Node.js 22.18 or newer** and a [Boat](https://boat.dev) account. No config files to edit by hand.
 
 ```bash
-npx flotilla
+npx @rystic/flotilla
 ```
 
 That opens Flotilla in your browser (`http://127.0.0.1:4517`) and walks you through three quick steps:
@@ -58,7 +58,7 @@ Prefer the terminal or running from a local checkout?
 
 ```bash
 npm install
-node bin/flotilla.mjs             # opens the page (same as `npx flotilla`)
+node bin/flotilla.mjs             # opens the page (same as `npx @rystic/flotilla`)
 node bin/flotilla.mjs install     # optional: links `flotilla` onto your PATH
 flotilla setup                    # guided terminal setup (Boat key, one model, limit)
 flotilla doctor                   # prints the same setup check in your terminal

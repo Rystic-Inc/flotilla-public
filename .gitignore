@@ -4,3 +4,5 @@ spikes/
 .DS_Store
 reference/
 e2e-runs/
+dist/
+*.tgz
