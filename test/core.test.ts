@@ -863,6 +863,7 @@ test("fleet_launch_many launches each boat side by side, reports each one that f
 
 test("only selected workers get push CI in their rules and first prompt; options show the rollout", async () => {
   const { fake, fleet: f } = fleet();
+  f.hooks.ciReady = () => true;
   const options = () => fleetTools.find((t) => t.name === "fleet_options")!.run(f, {}) as Promise<any>;
   assert.equal((await options()).push_ci, undefined);
   f.config.pushCi = { coordinators: ["harbor"], boats: ["solo"] };
@@ -895,6 +896,7 @@ test("only selected workers get push CI in their rules and first prompt; options
 test("pushed CI uses the owner's conversation: steer while working, prompt while idle, never a replacement sandbox", async () => {
   const { fake, fleet: f } = fleet();
   f.config.pushCi = { boats: ["solo"] };
+  f.hooks.ciReady = () => true;
   const b = await f.launch({ name: "solo", agent: "codex", task: "Build it" });
   const opts = { expectedId: b.id, sender: "Flotilla" };
   assert.equal((await f.tell("solo", "failed", opts)).how, "steered");
@@ -904,17 +906,48 @@ test("pushed CI uses the owner's conversation: steer while working, prompt while
   assert.equal(fake.calls.filter((c) => c.path.endsWith("/prompt")).length, 2);
 });
 
-test("CI push: a running cloud launcher reads the page's selection anew only at launch", async (t) => {
+test("CI push: unverified MCP and cloud launches omit the label, rules and first-prompt promise", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "flotilla-ci-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(join(home, ".flotilla"));
-  const { fleet: f } = fleet(undefined, { HOME: home, FLOTILLA_COORDINATOR: "harbor", FLOTILLA_DEPTH: "0" });
   const path = join(home, ".flotilla/push-ci.json");
-  writeFileSync(path, JSON.stringify({ coordinators: ["harbor"] }));
-  const first = await f.launch({ name: "first", agent: "codex", task: "build" });
-  assert.equal(first.pushCi, true);
-  writeFileSync(path, "{}");
-  const second = await f.launch({ name: "second", agent: "codex", task: "build" });
-  assert.equal(second.pushCi, undefined);
-  assert.equal((await f.find("first")).pushCi, true);
+  const selected = { coordinators: ["harbor"] };
+  writeFileSync(path, JSON.stringify(selected));
+  const tool = fleetTools.find((t) => t.name === "fleet_launch")!;
+  for (const cloud of [false, true]) {
+    const { fake, fleet: f } = fleet(undefined, cloud ? { HOME: home, FLOTILLA_COORDINATOR: "harbor", FLOTILLA_DEPTH: "0" } : {});
+    if (!cloud) f.config.pushCi = selected;
+    const result = await tool.run(f, { name: "lane", agent: "codex", task: "Build" }, { coordinator: "harbor" }) as any;
+    const create = fake.calls.find((c) => c.method === "POST" && c.path === "/sandboxes")!.body;
+    assert.equal(create.labels["flotilla.pushCi"], undefined);
+    assert.match(result.warnings.join(" "), /cannot verify.*CI delivery.*off/i);
+    const prompt = fake.calls.find((c) => c.path.endsWith("/prompt"))!.body.prompt;
+    for (const text of [create.files[0].content, create.files[1].content, prompt]) {
+      assert.doesNotMatch(text, /Flotilla will wake you|wait-pr.sh|gh run rerun/);
+      assert.match(text, /one blocking command/);
+    }
+    if (cloud) {
+      writeFileSync(path, "{}");
+      const second = await f.launch({ name: "second", agent: "codex", task: "build" });
+      assert.equal(second.pushCi, undefined);
+      assert.doesNotMatch(JSON.stringify(second.warnings ?? []), /CI delivery/);
+    }
+  }
+});
+
+test("CI push: a page launch needs both the work tracker and the delivery bridge", async (t) => {
+  const { serveUi } = await import("../src/ui/server.ts");
+  const { fleet: f } = fleet();
+  const dir = mkdtempSync(join(tmpdir(), "flotilla-ci-"));
+  f.config.pushCi = { coordinators: ["harbor"] };
+  const github = { pull: async () => undefined, pullForBranch: async () => undefined };
+  const ui = await serveUi(f, { port: 0, coordinators: dir, saveConfig: () => {}, trackWork: { github } });
+  t.after(async () => { await ui.close(); rmSync(dir, { recursive: true, force: true }); });
+  const launch = (name: string) => f.launch({ name, coordinator: "harbor", agent: "codex", task: "Build" });
+  assert.equal((await launch("before")).pushCi, undefined);
+  f.hooks.ciNote = async () => {};
+  assert.equal((await launch("during")).pushCi, true);
+  delete f.hooks.ciNote;
+  assert.equal((await launch("after")).pushCi, undefined);
+  assert.equal((await f.find("during")).pushCi, true);
 });

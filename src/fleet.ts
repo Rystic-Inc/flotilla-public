@@ -288,6 +288,8 @@ export interface BoatAttachment {
 }
 
 export interface FleetHooks {
+  /** The page has a tracker and bridge, or the local CLI verified both before launch. */
+  ciReady?(): boolean;
   /** The active bridge sends this as a watched Flotilla note. */
   ciNote?(name: string, sandboxId: string, text: string): Promise<void>;
   onLaunch?(name: string): Promise<BoatAttachment>;
@@ -1642,8 +1644,11 @@ export class Fleet {
     const inlineBundle = bundle && bundle.content.length <= 200_000 ? bundle : undefined;
     const github = "GH_TOKEN" in directEnv;
 
-    const pushCi = !opts.rulesOverride && pushCiFor({ pushCi: this.workerCi }, { name: opts.name, coordinator, role: opts.role });
-    if (pushCi && !this.hooks.ciNote) warnings.push("CI delivery needs the Flotilla page running and tracking this fleet; this launcher cannot verify the page is running");
+    const selected = !opts.rulesOverride && pushCiFor({ pushCi: this.workerCi }, { name: opts.name, coordinator, role: opts.role });
+    // A selector copied to a cloud coordinator or MCP is not proof that
+    // anyone will wake this worker. Pin label and both prompts together.
+    const pushCi = selected && this.hooks.ciReady?.() === true;
+    if (selected && !pushCi) warnings.push("This launcher cannot verify the tracking page. CI delivery is off for this worker; use the repository's usual CI rules.");
     const meta = {
       ...(pushCi ? { pushCi: true } : {}),
       name: opts.name,

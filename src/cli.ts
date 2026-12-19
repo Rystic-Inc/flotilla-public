@@ -642,6 +642,7 @@ async function main(argv: string[]): Promise<void> {
   const remoteTarget = REMOTE_COMMANDS.has(command)
     ? resolveRemoteTarget(config, { remote: Boolean(values.remote || leadingRemote), local: Boolean(values.local || leadingLocal) })
     : undefined;
+  let verifiedCi = false;
   if (command === "launch" && !remoteTarget) {
     const refusal = localStartRefusal(config, "launch", { local: Boolean(values.local || leadingLocal) });
     if (refusal) fail(refusal);
@@ -653,6 +654,7 @@ async function main(argv: string[]): Promise<void> {
       if (!page?.ready || (config.home && config.home !== page.home) || !pushCiFor(page, worker)) {
         fail("CI delivery needs a running Flotilla page with the same setting. Check the page and port or turn it off with flotilla options --push-ci off.");
       }
+      verifiedCi = true;
     }
   }
 
@@ -807,6 +809,7 @@ async function main(argv: string[]): Promise<void> {
   } catch (e) {
     fail(`${(e as Error).message}\n  Connect Boat by running \`${NPX_COMMAND}\` (or \`flotilla setup\`).`);
   }
+  if (verifiedCi) fleet.hooks.ciReady = () => true;
   await adoptOwn(fleet);
   if (command === "relay") return (await import("./relay/cli.ts")).relayCommand(fleet, positionals);
   const { attachRelay, relayTools } = await import("./relay/bridge.ts");

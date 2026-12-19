@@ -40,7 +40,7 @@ export interface PullRequest {
   /** The names of its head commit's failing checks, while it is open and some fail. */
   failing?: string[];
   /** From the rollup on opted-in items. No log text is stored here. */
-  ci?: { decision: string; jobs: CiCheck[]; gated?: boolean };
+  ci?: { decision: string; jobs: CiCheck[]; gated?: boolean; mergeBlocked?: boolean };
   /** Who opened it, as GitHub names them. */
   author?: string;
   /** Its newest review, while it is open: a reply its author made to a review comment does not count. */

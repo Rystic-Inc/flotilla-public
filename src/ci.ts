@@ -12,14 +12,14 @@ export const CI_QUERY = `query WorkerCI($owner: String!, $repo: String!, $number
       baseRef { branchProtectionRule { requiredStatusCheckContexts } }
       statusCheckRollup {
         state
-        commit { checkSuites(first: 100) { pageInfo { hasNextPage } nodes { status app { slug } } } }
+        commit { checkSuites(first: 100) { pageInfo { hasNextPage } nodes { id status } } }
         contexts(first: 100) {
           pageInfo { hasNextPage }
           nodes {
             __typename
             ... on CheckRun {
               id name status conclusion startedAt detailsUrl url isRequired(pullRequestNumber: $number)
-              checkSuite { status app { slug } }
+              checkSuite { id status app { slug } }
               steps(first: 100) { nodes { number conclusion } }
             }
             ... on StatusContext {
@@ -46,7 +46,7 @@ interface Context {
   detailsUrl?: string;
   url?: string;
   targetUrl?: string;
-  checkSuite?: { status?: string; app?: { slug?: string } };
+  checkSuite?: { id: string; status?: string; app?: { slug?: string } };
   steps?: { nodes: { number: number; conclusion?: string }[] };
 }
 
@@ -57,7 +57,7 @@ interface Page<T> {
 
 interface Rollup {
   state: string;
-  commit?: { checkSuites?: Page<{ status: string; app?: { slug?: string } }> };
+  commit?: { checkSuites?: Page<{ id: string; status: string }> };
   contexts: Page<Context>;
 }
 
@@ -129,15 +129,18 @@ export function ciSnapshot(pr: PullRequest, answer: CiAnswer): Partial<PullReque
     name: c.name ?? c.context, started: c.startedAt ?? c.createdAt,
     id: Number(details(pr.repo, c).job ?? c.url?.match(/\/runs\/(\d+)/)?.[1]),
   }));
-  // GitHub also creates QUEUED placeholders for installed apps that never
-  // register a check. Ignore those only on CLEAN heads with no outstanding row.
-  const complete = !!suites && !suites.pageInfo.hasNextPage && suites.nodes.every((s) =>
-    s.status === "COMPLETED" || (s.status === "QUEUED" && s.app?.slug && s.app.slug !== "github-actions" && pull.mergeStateStatus === "CLEAN"));
-
-  const registered = required.every((name) => rows.some((c) => (c.name ?? c.context) === name));
+  // Even Actions can leave a QUEUED suite with no jobs. Join the two
+  // complete pages by id instead of paying for checkRuns on every suite.
+  // Include superseded rows here: a suite with an old job is not empty.
+  const suiteIds = new Set(rollup.contexts.nodes.map((c) => c.checkSuite?.id));
+  const active = suites?.nodes.some((s) => s.status !== "COMPLETED" && suiteIds.has(s.id));
+  const complete = !!suites && !suites.pageInfo.hasNextPage && !active && !rollup.contexts.pageInfo.hasNextPage;
+  // BLOCKED is also how GitHub reports missing approval or an admin-only
+  // merge. Judge CI by the registered checks; report the merge gate separately.
+  const registered = required.every((name) => rows.some((c) => c.isRequired && (c.name ?? c.context) === name));
   const allGreen = rows.length > 0 && rows.every((c) => GOOD.has(c.conclusion ?? c.state ?? ""));
-  const passed = allGreen && complete && registered && !rollup.contexts.pageInfo.hasNextPage &&
-    !["BLOCKED", "UNKNOWN", "UNSTABLE"].includes(pull.mergeStateStatus ?? "UNKNOWN") &&
+  const passed = allGreen && complete && registered &&
+    !["UNKNOWN", "UNSTABLE"].includes(pull.mergeStateStatus ?? "UNKNOWN") &&
     (rollup.state === "SUCCESS" || rows.length < rollup.contexts.nodes.length);
   for (const c of rows) {
     const name = clean(c.name ?? c.context ?? "check").slice(0, 120);
@@ -153,10 +156,18 @@ export function ciSnapshot(pr: PullRequest, answer: CiAnswer): Partial<PullReque
       ...(attempt ? { attempt } : {}), ...(result === "ACTION_REQUIRED" ? { needsPerson: true } : {}),
       ...(job.run && c.checkSuite?.status !== "COMPLETED" ? { runPending: true } : {}) });
   }
+  // Suite-only transitions can release a pass, a rerun or a deferred
+  // escalation. A visible running job also changes the REST list on completion.
+  const gated = (allGreen && (active || pull.mergeStateStatus === "UNKNOWN")) ||
+    jobs.some((j) => j.state === "failed" && (active || j.runPending));
   return {
     checks: failing.length ? "failing" : passed ? "green" : "pending",
     ...(failing.length ? { failing: failing.slice(0, 8) } : {}),
-    ci: { jobs, decision: pull.reviewDecision ?? "none", ...(allGreen && (!complete || pull.mergeStateStatus === "UNKNOWN") ? { gated: true } : {}) },
+    ci: {
+      jobs, decision: pull.reviewDecision ?? "none",
+      ...(pull.mergeStateStatus === "BLOCKED" ? { mergeBlocked: true } : {}),
+      ...(gated ? { gated: true } : {}),
+    },
   };
 }
 

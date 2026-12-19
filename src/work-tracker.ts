@@ -310,8 +310,8 @@ export function githubReader(token: TokenSource, fetchImpl: typeof fetch = fetch
   const cache = new Map<string, { etag: string; body: unknown }>();
   let pausedUntil = 0;
   let graphPausedUntil = 0;
-  const graphRetry = new Map<string, number>();
-  const enriched = new Map<string, { signature: string; summary: Partial<PullRequest>; refresh: number; status?: string }>();
+  const graphRetry = new Map<string, { until: number; delay: number }>();
+  const enriched = new Map<string, { signature: string; summary: Partial<PullRequest>; refresh: number; attempts: number; status?: string }>();
   const request = async (path: string, etag?: string, query?: object): Promise<Response> => {
     if (query && now() < graphPausedUntil) throw new Error("GraphQL paused");
     if (!query && now() < pausedUntil) throw new Error(`GitHub's rate limit is spent until ${new Date(pausedUntil).toISOString()}`);
@@ -370,7 +370,8 @@ export function githubReader(token: TokenSource, fetchImpl: typeof fetch = fetch
       if (!ci) return basic(status);
       const signature = JSON.stringify([pr.head, p.mergeable_state, runs, (await readReviews)?.at(-1)?.id]);
       const hit = enriched.get(pr.url);
-      if (now() < (graphRetry.get(pr.url) ?? 0) || now() < graphPausedUntil || !(await token())) return basic(await readStatus());
+      const retry = graphRetry.get(pr.url);
+      if (now() < (retry?.until ?? 0) || now() < graphPausedUntil || !(await token())) return basic(await readStatus());
       if (hit?.signature === signature && now() < hit.refresh) {
         const statuses = await readStatus();
         const current = JSON.stringify(statuses?.statuses ?? []);
@@ -379,6 +380,7 @@ export function githubReader(token: TokenSource, fetchImpl: typeof fetch = fetch
           // A status outside Actions changed. Use its REST verdict now, enrich on
           // the next pass, never a fifth read or a pass from the stale rollup.
           hit.refresh = 0;
+          hit.attempts = 0;
           return basic(statuses);
         }
         hit.status = current;
@@ -394,16 +396,21 @@ export function githubReader(token: TokenSource, fetchImpl: typeof fetch = fetch
         }
         const summary = ciSnapshot(pr, answer);
         graphRetry.delete(pr.url);
-        // A suite can finish after the final check without changing the check list.
-        const waiting = summary.ci?.gated || summary.ci?.jobs.some((j) => j.runPending && j.state === "failed");
-        enriched.set(pr.url, { signature, summary, refresh: waiting ? now() + 60_000 : Infinity,
-          ...(hit?.signature === signature ? { status: hit.status } : {}) });
+        // A suite can finish after its last check. Allow three follow-ups
+        // (1, 2, 4 minutes apart), then wait for new REST evidence.
+        const unchanged = hit?.signature === signature;
+        const retries = unchanged ? hit.attempts : 0;
+        const refresh = summary.ci?.gated && retries < 3 ? now() + 60_000 * 2 ** retries : Infinity;
+        enriched.set(pr.url, { signature, summary, refresh, attempts: retries + 1, status: unchanged ? hit.status : undefined });
         return summary;
       } catch {
         // Missing permission, a head race or a graph outage must not hide a
         // failure or review from the coordinator, or poison another PR's pass.
         enriched.delete(pr.url);
-        if (now() >= graphPausedUntil) graphRetry.set(pr.url, now() + 60_000);
+        // Per-PR exponential backoff, in addition to any shared rate-limit
+        // reset. A successful enrichment clears this PR's delay.
+        const delay = Math.min(15 * 60_000, retry ? 2 * retry.delay : 60_000);
+        graphRetry.set(pr.url, { delay, until: now() + delay });
         // A failed rollup spent this pass's fourth call. Report failed check-runs
         // immediately; the next pass reads both REST endpoints during backoff.
         return checksOf(runs, undefined) === "failing" ? basic() : {};
@@ -987,7 +994,9 @@ export class WorkTracker {
       const { boat, glance } = owner;
       tracked.add(boat.id + ":" + pr.url);
       const events = ciEvents(pr, now);
-      if (events.some((e) => e.kind === "failed")) handled.add(pr.url);
+      const failed = events.some((e) => e.kind === "failed");
+      if (failed) handled.add(pr.url);
+      const waitingForRun = failed && (pr.ci?.gated || pr.ci?.jobs.some((j) => j.state === "running"));
       if (this.held(boat)) continue;
       if (pr.state === "open" && !events.some((e) => e.kind === "passed" || e.kind === "failed" || e.kind === "slow")) {
         const key = `${pr.url}:${pr.head}:undecided`;
@@ -1008,16 +1017,18 @@ export class WorkTracker {
           const tail = kind === "failed" && check?.step ? await this.github.tail?.(pr.repo, check).catch(() => undefined) : undefined;
           add(boat, pr, group, ciMessage(pr, event, tail));
         }
+        let actionable = item.ciSent?.["finished:" + key] ?? sent;
         if (kind === "failed" && check?.run && !check.runPending && item.ciSent?.["waiting:" + key] !== undefined &&
             this.store.claimCi(item.id, "finished:" + key)) {
+          actionable = now; // The worker can only retry now.
           const text = ciMessage(pr, { kind: "rerun", check });
           if (!batches.get(boat)?.some((m) => m.text === text)) add(boat, pr, group, text);
         }
         if (check) {
           if (check.needsPerson || glance?.status === "needs_you" || glance?.failed) attention(pr, group, `${boat.name} needs help with ${check.name}`);
-          else if (sent !== undefined && now - sent >= 10 * 60_000) attention(pr, group, `${boat.name}: ${check.name} still ${kind} on the same commit after 10 minutes; check on the boat`);
+          else if (!waitingForRun && actionable !== undefined && now - actionable >= 10 * 60_000) attention(pr, group, `${boat.name}: ${check.name} still ${kind} on the same commit after 10 minutes; check on the boat`);
         }
-        if (kind === "passed" && !pr.draft && (!pr.automerge || ["REVIEW_REQUIRED", "CHANGES_REQUESTED"].includes(pr.ci!.decision))) {
+        if (kind === "passed" && !pr.draft && (!pr.automerge || pr.ci?.mergeBlocked || ["REVIEW_REQUIRED", "CHANGES_REQUESTED"].includes(pr.ci!.decision))) {
           attention(pr, group, `checks passed; needs a person for review or merge (review: ${pr.ci?.decision})`);
         }
       }

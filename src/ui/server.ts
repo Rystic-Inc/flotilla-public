@@ -1413,6 +1413,7 @@ export async function serveUi(
       held: heldBoat,
     });
     const tracker = workTracker;
+    f.hooks.ciReady = () => !closing && workTracker === tracker && Boolean(f.hooks.ciNote);
     const every = opts.workSyncMs ?? WORK_SYNC_SECONDS * 1000;
     const tick = () => {
       if (closing || workTracker !== tracker) return;
@@ -2065,7 +2066,7 @@ export async function serveUi(
       }
       if (req.method === "GET" && path === "/api/boats") return send(res, 200, await boatsView());
       if (req.method === "GET" && path === "/api/options/push-ci") {
-        return send(res, 200, { ready: Boolean(workTracker && fleet?.hooks.ciNote), home: config.home, pushCi: config.pushCi });
+        return send(res, 200, { ready: fleet?.hooks.ciReady?.() ?? false, home: config.home, pushCi: config.pushCi });
       }
       if (req.method === "POST" && path === "/api/options/push-ci") {
         const { enabled, boat, coordinator } = await readJson(req);

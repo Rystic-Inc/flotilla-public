@@ -806,12 +806,16 @@ flotilla options --push-ci off --boat lane
 ```
 
 Either selector is enough. Use `--remote` for the home box or `--local` for the
-page on this machine. No restart is needed. A cloud coordinator gets its worker
-settings too; if unreachable, repeat the command when it is ready. Use the same
-version of Flotilla for the page and launchers. The worker's `flotilla.pushCi`
-label records whether it got the rule at launch. **Running workers keep that
-choice** in both directions, even across page restarts. The page warns if its
-settings differ. A direct local launch with the option on checks for the page.
+page on this machine. No restart is needed. Use the same version of Flotilla
+for the page and launchers. Launch through the running page (including
+`--remote launch`) or the local CLI, which checks the page first. A selector
+alone does not prove delivery is available. Launchers that cannot verify the
+page, including a cloud coordinator's own launcher and standalone MCP, warn
+and leave CI delivery **off**. Those workers keep the repository's CI rules.
+
+The worker's `flotilla.pushCi` label records whether it got the rule at launch.
+**Running workers keep that choice** in both directions, even across page
+restarts. The page warns if its settings differ.
 
 A worker pushes, opens its PR and ends its turn instead of polling for checks.
 No registration command is needed. For a `--task` boat without a local work
@@ -826,15 +830,20 @@ for a dropped steer. The boat fixes a required failure immediately. For Actions
 it gets the job and run ids and up to 40 lines of the failed step, when available.
 For an unrelated failure it ends its turn until told the run finished, then uses
 `gh run rerun <run-id> --failed`, never an empty commit. A failed retry is news
-again. `PASSING` means CI only, not approval. On a review notification the boat
-reads the threads and follows the repository's rules for comments and conflicts.
+again. `PASSING` means CI only, not approval. A green PR blocked on review or
+merge permissions still passes CI and the coordinator gets a request for a
+person on non-drafts. Empty check suites do not hold up a pass, but missing
+required checks do. On a review notification the boat reads the threads and
+follows the repository's rules for comments and conflicts.
 
 The page warns once at 30 minutes of actual running time, not time queued.
 After 45 minutes without a result or without tracking a PR link from an idle
 boat, it alerts the boat and coordinator. The coordinator still gets reviews
 and PR endings, work needing a person, failed delivery and failures or slow
-checks still outstanding ten minutes after delivery. If the richer GitHub
-query fails, the usual REST checks and coordinator notifications continue.
+checks still outstanding ten minutes after delivery. On a failing head the
+ten-minute alert waits while a run is in progress. A run-finished notice gives
+the worker ten minutes to retry. If the richer GitHub query fails, retries
+back off to 15 minutes while REST checks and coordinator notifications continue.
 The page logs deliveries as `work items: CI`; log tails do not go in work.json.
 
 ### The work tree
