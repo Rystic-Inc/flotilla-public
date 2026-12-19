@@ -182,3 +182,12 @@ test("the tree says so when it has nothing to draw, and how to show hidden work"
   assert.match(page, /Untick Hide met goals to see met goals\./);
   assert.match(page, /Tick Show finished work to see finished work\./);
 });
+
+test("the board links to the work tree, the live tree links back, and a saved tree has no board link", async () => {
+  const p = await pages({ box: "zach-home" });
+  assert.match(p.board, /<a class="pagelink" id="treeLink" href="\/tree"/);
+  assert.match(p.tree, /<a class="pagelink" id="boardLink" href="\/"/);
+  const saved = treeHtml(buildTree({ coordinators: [], boats: [], items: [] } as any));
+  assert.doesNotMatch(saved, /id="boardLink"/);
+  assert.doesNotMatch(saved, /<!-- boardlink -->/);
+});

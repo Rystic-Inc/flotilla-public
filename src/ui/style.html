@@ -42,6 +42,8 @@ td.n { font-family: var(--mono); text-align: right; white-space: nowrap; }
 pre.css { font-family: var(--mono); font-size: var(--t-data); line-height: 1.5; border: 1px solid var(--ink); padding: 14px; overflow-x: auto; margin: 0; max-height: 640px; }
 button.copy { align-self: flex-start; min-height: 44px; padding: 10px 16px; }
 header > .lockup { align-self: flex-start; margin-bottom: 8px; }
+header { position: relative; }
+header > .theme { position: absolute; top: 0; right: 0; }
 .logos { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 16px; align-items: start; }
 .logo { border: 1px solid var(--ink); padding: 14px 12px; display: flex; flex-direction: column; gap: 14px; }
 .logo .rank { font-family: var(--mono); font-size: var(--t-data); color: var(--soft); }
@@ -62,12 +64,13 @@ header > .lockup { align-self: flex-start; margin-bottom: 8px; }
     <h1>Flotilla style sheet</h1>
     <div class="nums" id="nums"><span><b>5</b>colours</span><span><b>2</b>font stacks</span><span><b>9</b>box states</span><span><b id="lines">–</b>lines of CSS</span></div>
     <p class="updated">The style of every Flotilla screen: the work tree's, as extracted from <code>src/ui/tree.html</code> at 8a5b893, with Zach's corrections of 2026-12-10 and the rules for the board, dialogs, setup and sign-in. Every page is served with one CSS file, <code>src/ui/style.css</code>; this sheet is set in it.</p>
+    <!-- theme -->
   </header>
 
   <section>
     <h2>The rules</h2>
     <ol>
-      <li>Light only. No dark palette.</li>
+      <li>Light and dark are one palette, reversed: dark swaps paper and ink. A page follows the system until its switch is used; the choice is then kept.</li>
       <li>Three tokens do the work: paper, ink and soft. A hairline grey separates rows.</li>
       <li>Black fill means you: what you said, what waits on you, and the one button that acts for you.</li>
       <li>Red is the only hue, and it only warns: a spend meter near or at its limit, and Stop.</li>
@@ -88,13 +91,13 @@ header > .lockup { align-self: flex-start; margin-bottom: 8px; }
   <section>
     <h2>Colour tokens</h2>
     <div class="grid">
-      <div class="sw"><i style="background:var(--paper)"></i><div><b>--paper</b> <code>#ffffff</code><br>Ground, inverse text, unfilled boxes</div></div>
-      <div class="sw"><i style="background:var(--ink)"></i><div><b>--ink</b> <code>#000000</code><br>Text, strokes, edges, filled boxes, the black button</div></div>
-      <div class="sw"><i style="background:var(--soft)"></i><div><b>--soft</b> <code>#555555</code><br>Labels, counts, "by" lines, empty boxes</div></div>
-      <div class="sw"><i style="background:var(--rule)"></i><div><b>--rule</b> <code>#d9d9d9</code><br>The hairline between rows, nothing else</div></div>
-      <div class="sw"><i style="background:var(--warn)"></i><div><b>--warn</b> <code>#c0392b</code><br>The only hue: a spend meter near or at its limit, and Stop</div></div>
+      <div class="sw"><i style="background:var(--paper)"></i><div><b>--paper</b> <code>#f7f4ef</code> · dark <code>#000000</code><br>Ground, inverse text, unfilled boxes</div></div>
+      <div class="sw"><i style="background:var(--ink)"></i><div><b>--ink</b> <code>#000000</code> · dark <code>#f7f4ef</code><br>Text, strokes, edges, filled boxes, the black button</div></div>
+      <div class="sw"><i style="background:var(--soft)"></i><div><b>--soft</b> <code>#555555</code> · dark <code>#aaaaaa</code><br>Labels, counts, "by" lines, empty boxes</div></div>
+      <div class="sw"><i style="background:var(--rule)"></i><div><b>--rule</b> <code>#d9d9d9</code> · dark <code>#262626</code><br>The hairline between rows, nothing else</div></div>
+      <div class="sw"><i style="background:var(--warn)"></i><div><b>--warn</b> <code>#c0392b</code> · dark <code>#e5533f</code><br>The only hue: a spend meter near or at its limit, and Stop</div></div>
     </div>
-    <p class="lede">Light only: <code>color-scheme: light</code> is forced even under <code>data-theme="dark"</code>. Emphasis comes from fill, stroke weight, dashes, caps and opacity; red only warns.</p>
+    <p class="lede">Dark is the same five tokens reversed, under <code>data-theme="dark"</code> on the root; the switch at the top right of every screen sets it, and until it is used a page follows the system. Emphasis comes from fill, stroke weight, dashes, caps and opacity; red only warns.</p>
   </section>
 
   <section>

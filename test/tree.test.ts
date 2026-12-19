@@ -633,3 +633,18 @@ test("a boat working on after its item is done hovers as what it said last", () 
   const row = items(tree).find((i) => i.r === "running")!;
   assert.equal(row.t, "b1, after Checkout page\nWatching the release run");
 });
+
+test("a retired coordinator, its items and its boats are left off the tree and counted as hidden", () => {
+  const old = { id: "c2", name: "Bea", busy: false, goal: { text: "Old goal", met: true, setAt: 400, metAt: 900 }, retired: true, createdAt: 0 };
+  const tree = buildTree({
+    coordinators: [old, coord],
+    boats: [{ name: "old-boat", state: "running", coordinator: "c2" } as TreeBoat],
+    items: [item({ title: "Current work", state: "now" }), item({ title: "Old work", coordinator: "c2", state: "done" })],
+  });
+  assert.deepEqual(tree.owners.map((o) => o.label), ["Ada"]);
+  assert.equal(tree.meta.h1, "Checkout live");
+  assert.ok(!treeText(tree).includes("Old work"));
+  assert.ok(!treeText(tree).includes("old-boat"));
+  assert.deepEqual(tree.meta.counts.at(-1), { n: "1", label: "retired coordinator hidden" });
+  assert.equal(tree.meta.counts.find((c) => c.label === "items done")?.n, "0/1");
+});

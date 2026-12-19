@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { BoatClient, dropSteerEchoes, normalizeEvent, parseStreamLine, unwrapSteer, type AgentEvent } from "../src/boat.ts";
 import { defaultConfig } from "../src/config.ts";
 import { parseEnvFile, resolveSecret } from "../src/env.ts";
-import { readFileSync } from "node:fs";
 import { parseCatalog } from "../src/catalog.ts";
 import { Fleet, INSTALL_AGY, boatConfig, houseRules, toInfo } from "../src/fleet.ts";
 import { cloudHomeConfig } from "../src/cloud.ts";
@@ -143,6 +146,76 @@ test("launch routes model keys through Boat's AI proxy, applies the default allo
   assert.equal(info.network, "allow");
 });
 
+/** Run just the compaction script that a plain worker gets before its first prompt. */
+async function configureWorker(home: string, agent: string, model?: string, tokens?: number) {
+  const { fake, fleet: f } = fleet();
+  if (tokens !== undefined) f.config.autoCompactTokens = tokens;
+  await f.launch({ name: "worker", agent, model, task: "start" });
+  const setup = fake.calls.findIndex((c) => c.path.endsWith("/commands") && c.body.command.includes("FLOTILLA_COMPACT"));
+  assert.ok(setup >= 0 && setup < fake.calls.findIndex((c) => c.path.endsWith("/prompt")));
+  execFileSync("bash", ["-euc", fake.calls[setup].body.command], { cwd: home, env: { PATH: process.env.PATH, HOME: home } });
+}
+
+test("Codex compaction updates top-level keys without touching tables or duplicating lines", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-codex-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, ".codex"));
+  const file = join(home, ".codex/config.toml");
+  const tables = '[mcp_servers.flotilla]\ncommand = "flotilla"\n[profiles.test]\nmodel_auto_compact_token_limit = 123\n';
+  writeFileSync(file, 'model = "gpt-6.3-astra"\nmodel_auto_compact_token_limit=900000\n' + tables);
+  const check = (tokens: number, percent: number) => {
+    const text = readFileSync(file, "utf8");
+    assert.ok(text.endsWith(tables));
+    const parsed = JSON.parse(execFileSync("python3", ["-c", "import json, sys, tomllib; print(json.dumps(tomllib.loads(sys.stdin.read())))"], { input: text, encoding: "utf8" }));
+    assert.equal(parsed.model, "gpt-6.3-astra");
+    assert.equal(parsed.model_auto_compact_token_limit, tokens);
+    assert.equal(parsed.model_post_turn_compact_threshold_percent, percent);
+    return text;
+  };
+  await configureWorker(home, "codex", "gpt-6.3-astra");
+  const once = check(400_000, 38);
+  await configureWorker(home, "codex", "gpt-6.3-astra");
+  assert.equal(readFileSync(file, "utf8"), once);
+  await configureWorker(home, "codex", "gpt-6.3-astra", 300_000);
+  check(300_000, 29);
+  await configureWorker(home, "codex", "gpt-6.3-astra", 2_000_000);
+  check(2_000_000, 100);
+});
+
+test("Codex gets only a token limit when the model's window is unknown", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-codex-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  await configureWorker(home, "codex", "unknown-model");
+  assert.equal(readFileSync(join(home, ".codex/config.toml"), "utf8").trim(), "model_auto_compact_token_limit = 400000");
+});
+
+test("Claude workers merge the compact window and cache lifetimes into existing settings", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-claude-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, ".claude"));
+  const file = join(home, ".claude/settings.json");
+  writeFileSync(file, JSON.stringify({ theme: "dark", env: { KEEP: "yes", CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000" } }));
+  await configureWorker(home, "claude", undefined, 250_000);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+    theme: "dark",
+    env: {
+      KEEP: "yes",
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "250000",
+      CLAUDE_CODE_PROMPT_CACHE_TTL: "1h",
+      CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "1h",
+    },
+  });
+});
+
+test("zero disables compaction and cache setup, including on launches from a cloud home or another boat", async () => {
+  const { fake, fleet: f } = fleet();
+  f.config.autoCompactTokens = 0;
+  for (const agent of ["claude", "codex"]) await f.launch({ name: agent, agent });
+  assert.equal(fake.calls.some((c) => c.path.endsWith("/commands")), false);
+  assert.equal(cloudHomeConfig(f.config, { proxiedEnvs: {} }).autoCompactTokens, 0);
+  assert.equal(boatConfig(f.config, []).autoCompactTokens, 0);
+});
+
 test("launch refuses an account whose secret is missing, before creating anything", async () => {
   const { fake, fleet: f } = fleet();
   await assert.rejects(f.launch({ name: "g", agent: "neon" }), /account google: GEMINI_API_KEY is not set/);
@@ -156,13 +229,43 @@ test("launch refuses a second boat of the same name and a bad name", async () =>
   await assert.rejects(f.launch({ name: "Bad Name", agent: "codex" }), /lower-case/);
 });
 
+test("worker rules and the first prompt say how to wait on each harness", async () => {
+  for (const agent of ["codex", "claude", "neon-signin"]) {
+    const { fake, fleet: f } = fleet();
+    const task = "[coordinator] Check the build.";
+    await f.launch({ name: "worker", agent, task });
+    const create = fake.calls.find((c) => c.method === "POST" && c.path === "/sandboxes")!.body;
+    const prompt = fake.calls.find((c) => c.path.endsWith("/prompt"))!.body.prompt as string;
+    assert.ok(prompt.startsWith(task + "\n\n[flotilla] "));
+    const rule = prompt.slice((task + "\n\n[flotilla] ").length);
+    for (const path of ["AGENTS.md", "CLAUDE.md"]) {
+      assert.ok(create.files.find((x: any) => x.path === path).content.includes(rule));
+    }
+    assert.match(rule, /one blocking command/);
+    assert.match(rule, /never poll/);
+    assert.match(rule, /failure line.*first gate.*no output/);
+    assert.match(rule, /25 minutes.*look once.*block again/);
+    if (agent === "codex") assert.match(rule, /yield_time_ms/);
+    else if (agent === "claude") assert.match(rule, /Monitor/);
+    else assert.doesNotMatch(rule, /Monitor|yield_time_ms/);
+
+    // The feed and relay delivery checks still see the original message, not a steer.
+    const event = normalizeEvent({ type: "prompt", data: { prompt } });
+    assert.ok(event.kind === "prompt");
+    assert.equal(event.text, task);
+    assert.ok(!event.restatesSteer);
+  }
+});
+
 test("the first prompt starts a conversation and later ones continue it", async () => {
   const { fake, fleet: f } = fleet();
   await f.launch({ name: "alpha", agent: "codex", model: "gpt-5.4-mini" });
   await f.prompt("alpha", "one");
   await f.prompt("alpha", "two");
   const prompts = fake.calls.filter((c) => c.path.endsWith("/prompt")).map((c) => c.body);
-  assert.deepEqual(prompts[0], { prompt: "one", provider: "codex", model: "gpt-5.4-mini", new: true });
+  const { prompt, ...options } = prompts[0];
+  assert.match(prompt, /^one\n\n\[flotilla\] .*yield_time_ms/);
+  assert.deepEqual(options, { provider: "codex", model: "gpt-5.4-mini", new: true });
   assert.deepEqual(prompts[1], { prompt: "two", provider: "codex", model: "gpt-5.4-mini", conversationId: "c-new" });
 });
 
@@ -325,7 +428,7 @@ test("an Antigravity boat gets the CLI installed before its first prompt, and ot
   assert.deepEqual(fake.calls.find((c) => c.path === "/sandboxes")!.body.env, { FLOTILLA_BOAT: "n", FLOTILLA_DEPTH: "1" });
   assert.equal(fake.calls.find((c) => c.path.endsWith("/prompt"))!.body.provider, "antigravity");
   await f.launch({ name: "c", agent: "claude" });
-  assert.equal(fake.calls.filter((c) => c.path.endsWith("/commands")).length, 1);
+  assert.equal(fake.calls.filter((c) => c.body?.command === INSTALL_AGY).length, 1);
 });
 
 test("boat.allowAntigravityInstall in the config installs the Antigravity CLI, and reaches cloud home and launching boats", async () => {
@@ -402,7 +505,7 @@ test("a coordinator steers its own boats and those with none, and only reads ano
   assert.deepEqual(((await tool("fleet_list").run(f, { all: true }, me)) as any[]).map((b) => [b.name, b.coordinator]), [["loose", "none"], ["mine", "you"], ["theirs", "c2"]]);
   assert.equal(((await tool("fleet_list").run(f, {})) as any[]).length, 3, "a terminal sees every boat");
 
-  for (const [name, args] of [["fleet_tell", { text: "x" }], ["fleet_prompt", { text: "x" }], ["fleet_interrupt", {}], ["fleet_exec", { command: "ls" }], ["fleet_stop", {}]] as const) {
+  for (const [name, args] of [["fleet_tell", { text: "x" }], ["fleet_prompt", { text: "x" }], ["fleet_interrupt", {}], ["fleet_exec", { command: "ls" }], ["fleet_extend", {}], ["fleet_stop", {}]] as const) {
     await assert.rejects(tool(name).run(f, { name: "theirs", ...args }, me), /theirs is another coordinator's boat \(c2\)/, name);
   }
   assert.match(String(await tool("fleet_read").run(f, { name: "theirs" }, me)), /asked/);
@@ -668,6 +771,17 @@ test("fleet_launch with no accounts, or an empty list, gets the model's account 
   }
 });
 
+test("a pack's model account is used when the launch names none, not added to the one the launch runs on", async () => {
+  const { fleet: f } = fleet(undefined, { GH: "ghp_x" });
+  f.config.accounts.github = { vendor: "github", env: { GH_TOKEN: { fromEnv: "GH" } } };
+  f.config.packs.work = { repos: ["org/repo"], accounts: ["anthropic", "github"] };
+  f.config.defaultPack = "work";
+  const codex = await f.check({ name: "on-openai", agent: "codex" });
+  assert.deepEqual([...codex.accounts].sort(), ["github", "openai"]);
+  const claude = await f.check({ name: "on-anthropic", agent: "claude" });
+  assert.deepEqual([...claude.accounts].sort(), ["anthropic", "github"]);
+});
+
 test("a boat a home box lets launch gets no networkWrite: its launch-scoped key cannot set a network, so its boats use their environment's", () => {
   const { fleet: f } = fleet();
   const home = cloudHomeConfig(f.config, { proxiedEnvs: { anthropic: { environment: "flotilla-anthropic" } }, networkWrite: true });
@@ -697,12 +811,12 @@ test("a boat launched on an item with an open pull request is put on it, to push
   assert.match(rules, /git push origin HEAD:slugify/);
   assert.match(rules, /Do not open another pull request/);
   const prompt = fake.calls.filter((c) => c.path.endsWith("/prompt")).at(-1)!.body.prompt as string;
-  assert.match(prompt, /^This boat continues an existing pull request[\s\S]*\n\nYour task:\nAnswer the review\.$/);
+  assert.match(prompt, /^This boat continues an existing pull request[\s\S]*\n\nYour task:\nAnswer the review\.\n\n\[flotilla\] .*Monitor/);
   assert.deepEqual(f.work.get(item.id)!.boats, ["fix"]);
 
   const fresh = (await tool.run(f, { name: "redo", agent: "claude", item: item.id, pull_request: "new", task: "Start over." }, { coordinator: "c1" })) as any;
   assert.equal(fresh.pull_request, undefined);
-  assert.equal(fake.calls.filter((c) => c.path.endsWith("/prompt")).at(-1)!.body.prompt, "Start over.");
+  assert.match(fake.calls.filter((c) => c.path.endsWith("/prompt")).at(-1)!.body.prompt, /^Start over\.\n\n\[flotilla\] .*Monitor/);
 
   await assert.rejects(tool.run(f, { name: "late", agent: "claude", item: item.id, pull_request: "4" }, { coordinator: "c1" }), /pull request #4 is closed: a boat can be put only on an open one/);
   await assert.rejects(tool.run(f, { name: "lost", agent: "claude", item: item.id, pull_request: "#12" }, { coordinator: "c1" }), /has no pull request #12; its pull requests are #4 \(closed\), #9 \(open\)/);

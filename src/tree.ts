@@ -21,6 +21,8 @@ export interface TreeCoordinator {
   goal?: { text: string; met?: boolean; setAt?: number; metAt?: number } | null;
   /** Who started it (`CoordinatorInfo.person`); unset on one from before that. */
   person?: string;
+  /** The person retired it (`flotilla retire`): the tree leaves it, its items and its boats out. */
+  retired?: boolean;
   createdAt?: number;
 }
 
@@ -311,7 +313,17 @@ const STATE_ORDER: Record<WorkState, number> = { done: 0, now: 1, waiting: 2, yo
 /** Builds the tree. Secrets in titles, notes and reasons are redacted. */
 export function buildTree(raw: TreeInput): Tree {
   // Redacted before anything is cut to a column's width: a cut secret no longer matches what redaction looks for.
-  const input = redactDeep(raw);
+  const redacted = redactDeep(raw);
+  // A retired coordinator, its work items and its boats are left out; the counts say how many coordinators that is.
+  const retired = new Set(redacted.coordinators.filter((c) => c.retired).map((c) => c.id));
+  const input: TreeInput = retired.size
+    ? {
+        ...redacted,
+        coordinators: redacted.coordinators.filter((c) => !retired.has(c.id)),
+        items: redacted.items.filter((i) => !(i.coordinator && retired.has(i.coordinator))),
+        boats: redacted.boats.filter((b) => !(b.coordinator && retired.has(b.coordinator))),
+      }
+    : redacted;
   const person = input.person?.trim() || "You";
   const boats = input.boats.filter((b) => b.role !== "coordinator");
   const coords = [...input.coordinators].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
@@ -575,6 +587,7 @@ export function buildTree(raw: TreeInput): Tree {
       { n: String(counts.running), label: "chats running" },
       { n: String(openPrs.size), label: "pull requests open" },
       { n: String(counts.you), label: "waiting on you" },
+      ...(retired.size ? [{ n: String(retired.size), label: `retired coordinator${retired.size === 1 ? "" : "s"} hidden` }] : []),
     ],
     at: iso(newest),
     ...(input.box ? { box: input.box } : {}),
@@ -679,13 +692,16 @@ export function treeText(tree: Tree): string {
 const escapeHtml = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 const PAGE = new URL("./ui/tree.html", import.meta.url);
+/** The live page's link back to the board; a baked file and a read-only tree link have no board to go to. */
+export const BOARD_LINK = `<a class="pagelink" id="boardLink" href="/" title="The board: launch boats, talk to coordinators, setup">← Board</a>`;
 
 /**
- * The page's HTML; with a tree, that tree is baked in, so the file opens with no server. Its title is the one the
+ * The page's HTML; with a tree, that tree is baked in, so the file opens with no server. `boardLink` adds the link
+ * back to the board, for the live page served to a signed-in person. Its title is the one the
  * page sets once it has the tree: after the name of the home box the tree is from (the tree's, else `box`).
  */
-export function treeHtml(tree?: Tree, box?: string): string {
-  const styled = withStyle(readFileSync(PAGE, "utf8"));
+export function treeHtml(tree?: Tree, box?: string, opts: { boardLink?: boolean } = {}): string {
+  const styled = withStyle(readFileSync(PAGE, "utf8")).replace("<!-- boardlink -->", () => (opts.boardLink && !tree ? BOARD_LINK : ""));
   if (!tree) return withTitle(styled, treeTitle(undefined, box));
   tree = redactDeep(tree);
   const page = withTitle(styled, treeTitle(tree.meta.h1, tree.meta.box ?? box));

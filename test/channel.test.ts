@@ -620,6 +620,43 @@ test("the channel says when the coordinator has finished its work", async () => 
   assert.equal(idle, 1, "once, after the queue is empty");
 });
 
+test("the local coordinator passes compaction and cache defaults to the SDK without overriding the process", async (t) => {
+  const defaults = {
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW: "400000",
+    CLAUDE_CODE_PROMPT_CACHE_TTL: "1h",
+    CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "1h",
+  };
+  const keys = Object.keys(defaults);
+  for (const key of keys) {
+    const saved = process.env[key];
+    delete process.env[key];
+    t.after(() => {
+      if (saved === undefined) delete process.env[key];
+      else process.env[key] = saved;
+    });
+  }
+  const config = defaultConfig();
+  config.coordinator = { apiKey: { fromCommand: "echo k" } };
+  const turn = async () => {
+    let captured: Record<string, string> | undefined;
+    const fakeQuery = (async function* ({ options }: { options: { env: NodeJS.ProcessEnv } }) {
+      captured = Object.fromEntries(keys.filter((k) => k in options.env).map((k) => [k, options.env[k]!]));
+      yield { type: "result", subtype: "success", modelUsage: {} };
+    }) as any;
+    for await (const _ of new Coordinator({ config } as Fleet, [], fakeQuery).send("hi")) void _;
+    return captured;
+  };
+  assert.deepEqual(await turn(), defaults);
+  config.autoCompactTokens = 0;
+  assert.deepEqual(await turn(), {});
+  config.autoCompactTokens = 250_000;
+  process.env.CLAUDE_CODE_PROMPT_CACHE_TTL = "5m";
+  assert.deepEqual(await turn(), { ...defaults, CLAUDE_CODE_AUTO_COMPACT_WINDOW: "250000", CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" });
+  process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = "300000";
+  process.env.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL = "5m";
+  assert.deepEqual(await turn(), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "300000", CLAUDE_CODE_PROMPT_CACHE_TTL: "5m", CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "5m" });
+});
+
 test("a coordinator is told when the person chose permissive launches, so it does not argue with the choice", async () => {
   const prompts: string[] = [];
   const fakeQuery = ((arg: { prompt: AsyncIterable<any>; options: { systemPrompt: string } }) =>
@@ -698,4 +735,46 @@ test("ask says where the person's message is in the chat and whether it joined t
   await settle();
   const kinds = channel.history.filter((e) => e.seq > 9).map((e) => e.kind);
   assert.deepEqual(kinds, ["text", "done", "busy", "busy", "text", "done", "busy"], "the message's own turn starts after the running one ends");
+});
+
+test("the person's pause holds relay messages, check-ins and news until they resume; their own messages still reach it", async () => {
+  const c = fakeCoordinator();
+  const channel = new CoordinatorChannel(c.send);
+  channel.hold(true);
+  assert.equal(channel.isHeld, true);
+  channel.relay(msg("alpha", "tests pass"));
+  assert.equal(channel.checkIn("look over the fleet"), false);
+  assert.equal(channel.news("a pull request merged", "a pull request merged"), false);
+  await settle();
+  assert.equal(c.prompts.length, 0, "nothing woke it");
+  // The boat's message is in the chat for the person to read, and waits.
+  assert.deepEqual(channel.history.map((e) => e.kind), ["note", "relay"]);
+  // The person's own message runs a turn, and does not lift the pause or hand over what waits.
+  channel.ask("what is saved so far?");
+  await settle();
+  assert.deepEqual(c.prompts, ["what is saved so far?"]);
+  assert.equal(channel.isHeld, true);
+  // Resumed: what waited starts a turn.
+  channel.hold(false);
+  await settle();
+  assert.equal(c.prompts.length, 2);
+  assert.match(c.prompts[1], /<boat_message from="alpha">\ntests pass\n<\/boat_message>/);
+  assert.equal(channel.checkIn("look over the fleet"), true);
+});
+
+test("a pause set while a turn runs keeps boats' messages out of that turn", async () => {
+  const c = fakeCoordinator();
+  const steered: string[] = [];
+  const channel = new CoordinatorChannel(c.send, Date.now, [], { steerDelayMs: 1 });
+  channel.steer = (text) => (steered.push(text), true);
+  c.holdNext();
+  channel.ask("ship it");
+  await settle();
+  channel.hold(true);
+  channel.relay(msg("alpha", "pushed"));
+  await settle();
+  assert.deepEqual(steered, [], "not handed to the running turn");
+  c.release();
+  await settle();
+  assert.equal(c.prompts.length, 1, "and it starts no turn of its own");
 });

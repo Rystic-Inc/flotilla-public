@@ -79,6 +79,7 @@ flotilla launch --model neon --task "…" --wait      # Gemini 4 Neon: the Antig
 flotilla launch api --agent claude --account claude-plan --task "Clone … and make the tests pass."
 flotilla tell api "Skip the flaky suite."            # into the running turn, or a new one
 flotilla read api                                    # what the agent has done
+flotilla extend api --hours 3                        # it now ends 3 hours from now (default 1 hour)
 flotilla stop api
 flotilla models                                      # what each agent can run on your accounts
 ```
@@ -175,6 +176,24 @@ file only you can read when no keyring is available. The config,
   Opus 5.5 and Codex on GPT-6.2 Astra, both at `xhigh`:
   `"defaults": { "claude": { "model": "opus-5-5", "effort": "xhigh" } }`.
   The page offers these first, and what you pick or pass wins.
+- **`autoCompactTokens`**: the context size to aim for before compacting a
+  conversation on new boats and coordinators (default `400000`). Set this
+  top-level field to `0` to skip both compaction and cache defaults. Changing
+  it does not reconfigure running boats. If the connection breaks or Boat
+  returns a server error while setting up compaction, Flotilla tries that
+  step once more before the first prompt. A failed setup warns but does
+  not stop the launch.
+
+Flotilla requests that window and a one-hour prompt cache for Claude Code
+and its subagents. The local coordinator keeps any values you set in its
+environment.
+
+Flotilla writes a token limit for Codex, but Boat's command-line limit takes
+precedence. **The Codex turn-end compaction threshold applies only to models
+in Flotilla's context window table.** Currently that table lists only
+`gpt-6.3-astra`, which gets a threshold of 38% by default. Flotilla's built-in
+Codex default, `gpt-6.2-astra`, is not in the table yet, so it gets only the
+token limit that Boat overrides. Other harnesses are unchanged.
 
 Which models exist, and which kind of account each needs, comes from Boat's
 live list (`https://boat.dev/api/provider-models`), saved on this machine for
@@ -243,6 +262,13 @@ the pack's repositories (see `canLaunch` below).
 A new boat is Boat's `large` size (8 vCPU, 16 GB) unless `--type`, the page's
 **New boat → More options**, or `boat.type` in the config says otherwise. Larger sizes use Boat
 time faster.
+
+Every worker boat's rules and first prompt tell it to do useful work while a
+process runs. If there is none, it waits with one blocking command (or Monitor
+in Claude Code), not by polling every few seconds. Codex sets the shell tool's
+`yield_time_ms` to cover the wait. The wait ends when the process finishes,
+reports a failure (the first gate to fail counts), or goes quiet for a stretch.
+After 25 minutes the boat looks once and blocks again if it still needs to.
 
 A **starter workspace** (called a `pack` in the config and CLI) is what every
 boat of a kind starts with: repositories to clone, setup commands, non-secret
@@ -400,6 +426,12 @@ moves to an hour from then, up to `boat.maxLifetimeSeconds` after it started
 (12 hours by default; `0` turns this off). The page's log says each time. A boat
 whose item waits on you, is finished or has not started keeps the end it has.
 
+To give a boat more time by hand, `flotilla extend <name> [--hours <n> | --minutes <n>]`
+moves its end to that long from now (an hour by default) and prints the new end.
+It keeps to the same `boat.maxLifetimeSeconds` ceiling and says when that cut the
+time asked for; a boat already at its ceiling is refused. With `--remote` (or
+`flotilla cloud use remote`) the home boat extends it.
+
 The config holds no secrets, only where each one is, so a team can pass one
 around. What stays local is the prefix, anything kept in a machine's secret
 store, and a Claude login's config directory.
@@ -500,7 +532,12 @@ Rystic UI, network hosts, or boat setup are added.
 A coordinator is a Claude agent whose only tools are the fleet's and the
 relay's. Besides the page, `flotilla ask <coordinator> "…"` writes to one from a terminal
 and prints its reply until the turn ends, and `flotilla chat <coordinator>` reads its
-chat; both use the home boat's page when one is configured, else this machine's. The page runs as many as you like side by side, one tab each, and each
+chat. `flotilla coordinator new` makes one from a terminal and prints its id,
+its name and the `flotilla ask` to give it its goal: local by default (it runs in
+the page's own process), or `--mode cloud` with `--model`, `--effort`, `--type`,
+`--ttl` and `--account` for one on its own boat; `flotilla coordinator ls` lists
+them, and `--json` prints either as the page has it. All of these use the home
+boat's page when one is configured, else this machine's. The page runs as many as you like side by side, one tab each, and each
 has its own conversation, its own account and its own boats. **+ New ▾** opens
 the menu to start either a **Local coordinator** (runs in this process on your
 machine) or a **Cloud coordinator** (runs in its own Boat sandbox); it takes its
@@ -771,6 +808,9 @@ changed flashes. The rules for every box are in
 - `flotilla tree --html > tree.html` writes the same page with the tree in it. It opens
   with no server, shows finished work, and ends with the tree as plain text.
 - `flotilla tree` prints that text. Add `--remote` to read the cloud page's tree.
+- `flotilla retire <coordinator>...` leaves finished coordinators, their work items and
+  their boats off the tree; the counts say how many are hidden. Nothing is deleted:
+  `flotilla coordinator ls` still lists them, and `flotilla unretire <coordinator>` draws them again.
 
 Secrets are redacted in all of them, as everywhere in flotilla.
 
@@ -855,7 +895,13 @@ today's figure.
   do not argue with it.
 - **No snapshots after stop.** Boats are created with `snapshots: false` and
   deleted rather than stopped. Give them short lifetimes (`--ttl`, default two
-  hours).
+  hours). Because of this, never stop a boat to hold its work
+  (`flotilla stop`, or `boat stop` with the Boat CLI): its disk and its
+  agent's conversation are erased, and it cannot be resumed. To hold work
+  without losing it, pause its coordinator: `flotilla pause <coordinator>`
+  interrupts the running turns, lets only your own messages reach the
+  coordinator, and keeps its boats on (past `boat.maxLifetimeSeconds`, and
+  costing machine time) until `flotilla resume <coordinator>`.
 - **Local UI protection.** The page and its API listen on loopback and refuse
   cross-site requests or requests without the page's own `x-flotilla: 1`
   header, since a launch spends money.

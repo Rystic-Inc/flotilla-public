@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { join } from "node:path";
 import { createSdkMcpServer, query, tool, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { Config } from "./config.ts";
+import { claudeCompactEnv } from "./compaction.ts";
 import { expandHome, loadEnv, resolveSecret, type SecretRef } from "./env.ts";
 import { COORDINATOR_HARNESS, growth } from "./usage/ledger.ts";
 import type { ModelUsage } from "./usage/reader.ts";
@@ -412,6 +413,10 @@ export interface CoordinatorInfo {
   person?: string;
   /** Present when this coordinator runs in a cloud Boat sandbox instead of locally. */
   cloud?: CoordinatorCloud;
+  /** When the person paused it (`flotilla pause`): nothing but their own messages wakes it, and its boats are kept on, until they resume it. */
+  heldAt?: number;
+  /** When the person retired it (`flotilla retire`): the work tree no longer draws it or its work items; nothing else changes. */
+  retiredAt?: number;
   createdAt: number;
 }
 
@@ -784,7 +789,7 @@ export class Coordinator implements CoordinatorBackend {
     try {
       const config = this.fleet.config.coordinator ?? {};
       const auth = coordinatorAuth(this.fleet.config, this.account);
-      const env: Record<string, string | undefined> = { ...process.env };
+      const env: Record<string, string | undefined> = { ...claudeCompactEnv(this.fleet.config), ...process.env };
       if (auth.boatProxy) {
         // On a cloud home boat, Boat's AI credentials proxy injects placeholder credentials
         // and ANTHROPIC_BASE_URL into the sandbox environment; pass them through untouched.

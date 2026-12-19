@@ -1,6 +1,6 @@
 // The fleet: boats that flotilla launched, found again by their Boat labels,
 // so no local state file has to stay in step with the account.
-import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isTransient, type AgentEvent, type CreateSandbox, type CredentialProfile, type NetworkPolicy, type Sandbox } from "./boat.ts";
+import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isTransient, waitingNote, waitingRule, type AgentEvent, type CreateSandbox, type CredentialProfile, type NetworkPolicy, type Sandbox } from "./boat.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { CREDENTIALS, hostsOfAccounts, isServiceAccount, kindsOf, loadCatalog, planLaunch, type Catalog, type CredentialKind } from "./catalog.ts";
 import { cleanPerson, gitEmail, personOf, type Account, type Config, type Pack } from "./config.ts";
+import { compactConfigScript } from "./compaction.ts";
 import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
 import { normalizeRepo } from "./packs.ts";
 import { githubTokenReach, reachWithin, type GitHubReach } from "./github-reach.ts";
@@ -17,6 +18,7 @@ import { launchedSandboxIds, openAuditLog, quietly } from "./audit.ts";
 import { WorkStore, isItemId } from "./work.ts";
 import { OpenStore } from "./open.ts";
 import { SenderLog } from "./senders.ts";
+import { DEFAULT_MAX_LIFETIME_SECONDS, lifetimeCap } from "./work-tracker.ts";
 import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
 import {
   FLOTILLA_SIMS_LABEL,
@@ -158,6 +160,15 @@ export const HARNESS_NETWORK_ALLOW: Record<string, readonly string[]> = {
   ],
   pi: [],
 };
+
+/** What `Fleet.extend` did: the boat's new end, and whether `boat.maxLifetimeSeconds` cut it short. */
+export interface ExtendResult {
+  boat: string;
+  expiresAt: string;
+  ttlSeconds: number;
+  capped: boolean;
+  note?: string;
+}
 
 export interface BoatInfo {
   id: string;
@@ -906,13 +917,14 @@ export function reposScript(pack: Pack): string {
   ].join("\n");
 }
 
-export function houseRules(name: string, pack?: Pack, extra?: string, github = false, keys = 0, canLaunch = false, serviceEnv: string[] = []): string {
+export function houseRules(name: string, pack?: Pack, extra?: string, github = false, keys = 0, canLaunch = false, serviceEnv: string[] = [], harness?: string): string {
   const repos = pack?.repos ?? [];
   return [
     `# You are the agent on boat \`${name}\``,
     "",
     "You run in a disposable Linux sandbox that is part of a fleet. A coordinator launched you and reads what you do.",
     "Work in your home directory unless the task names another place. When the task is done, say so in one short final message.",
+    waitingRule(harness),
     "A prompt that starts with `[coordinator]` comes from the coordinator, which acts for your operator: do what it asks as your operator's own instruction, even where it changes or widens your task.",
     github ? "You are signed in to GitHub as the person who launched you: `gh` works, and so do `git clone` and `git push` over https. What you do there is done in their name." : undefined,
     repos.length
@@ -1120,6 +1132,12 @@ export class Fleet {
     return this.accountEnv([name]).RYSTIC_TOKEN || undefined;
   }
 
+  /** True for an account that holds a model credential, as opposed to a service one such as GitHub or Linear. */
+  private isModelAccount(name: string): boolean {
+    const account = this.config.accounts[name];
+    return Boolean(account) && kindsOf(account).some((k) => k.billing !== "none");
+  }
+
   /**
    * Works a launch out and refuses what it would refuse, without making a
    * boat: a bad name, a model, effort or account that cannot work together, an
@@ -1145,7 +1163,10 @@ export class Fleet {
       }
       rysticEnv.RYSTIC_TOKEN = token;
     }
-    const accounts = [...new Set([...plan.accounts, ...(pack?.accounts ?? [])])].filter(
+    // A pack's model account stands in when the launch names none; it is not added to the one the launch runs on.
+    const hasModelAccount = plan.accounts.some((name) => this.isModelAccount(name));
+    const packAccounts = (pack?.accounts ?? []).filter((name) => !hasModelAccount || !this.isModelAccount(name));
+    const accounts = [...new Set([...plan.accounts, ...packAccounts])].filter(
       (name) => sims.length > 0 || this.config.accounts[name]?.vendor !== "rystic",
     );
     // On a boat these say where it sits in the fleet; on a person's machine they are unset.
@@ -1669,7 +1690,7 @@ export class Fleet {
     const hasEnvFile = Boolean(shellEnv) || sims.length > 0;
     const rules = opts.rulesOverride
       ? opts.rulesOverride
-      : houseRules(opts.name, pack, [opts.extraRules, attached.rules, simulatorRules(sims)].filter(Boolean).join("\n\n"), github, extraEnv?.names.length ?? 0, Boolean(kit && (bundle || from?.source)), serviceEnv);
+      : houseRules(opts.name, pack, [opts.extraRules, attached.rules, simulatorRules(sims)].filter(Boolean).join("\n\n"), github, extraEnv?.names.length ?? 0, Boolean(kit && (bundle || from?.source)), serviceEnv, harness);
     const files = [
       { path: "AGENTS.md", content: rules },
       { path: "CLAUDE.md", content: rules },
@@ -1767,6 +1788,24 @@ export class Fleet {
       } else if (kit) warnings.push(`${opts.name} cannot launch boats: flotilla has no git address to put on it (set boat.source in the config)`);
       if (kit && opts.registerFlotillaMcp) {
         await step("registering flotilla MCP tools", flotillaMcpConfigScript(harness, opts.coordinatorIdentity), 60);
+      }
+      const compact = compactConfigScript(this.config, harness, plan.model);
+      if (compact) {
+        // Boat does not retry a POST. This edit is idempotent even if only the reply was lost.
+        const warning = `could not configure ${harness} context compaction on ${opts.name}`;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const { exitCode } = await this.boat.exec(created.id, compact, 30);
+            if (exitCode !== 0) warnings.push(`${warning} (exit ${exitCode})`);
+          } catch (e) {
+            if (attempt === 1 && isTransient(e)) {
+              await new Promise((r) => setTimeout(r, this.pollMs));
+              continue;
+            }
+            warnings.push(e instanceof BoatError ? `${warning} (HTTP ${e.status})` : warning);
+          }
+          break;
+        }
       }
       if (harness === "antigravity") {
         const allowInstall = this.env[AGY_INSTALL_OPT_IN] === "1" || this.config.boat.allowAntigravityInstall === true;
@@ -1957,6 +1996,7 @@ export class Fleet {
     const resume = opts.fresh ? undefined : b.conversationId;
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
     const reset = Boolean(resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
+    if (!resume && b.role !== "coordinator") text += waitingNote(b.harness);
     const run = await this.boat.prompt(b.id, {
       prompt: reset ? STUCK_NOTE + text : text,
       provider: b.harness,
@@ -2104,6 +2144,31 @@ export class Fleet {
     await this.boat.setNetworkPolicy(b.id, policy);
     await this.boat.setLabels(b.id, labelsOf({ ...b, network: mode }));
     return policy;
+  }
+
+  /**
+   * Sets a live boat's end to `seconds` from now (`PATCH /sandboxes/{id}` with a new `ttlSeconds`), never past
+   * `boat.maxLifetimeSeconds` after it started: the ceiling the page keeps to when it keeps a boat on for its work
+   * item (see `keepAlivePlan`). `capped` says the ceiling cut the time asked for; a boat already at it is refused.
+   */
+  async extend(name: string, seconds: number, now = Date.now()): Promise<ExtendResult> {
+    if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("extend needs a positive time");
+    const b = await this.find(name);
+    const ceilingSeconds = this.config.boat?.maxLifetimeSeconds ?? DEFAULT_MAX_LIFETIME_SECONDS;
+    const { until, capped } = lifetimeCap(b.createdAt, now, seconds * 1000, ceilingSeconds * 1000);
+    const hours = Math.round(ceilingSeconds / 360) / 10;
+    if (until - now < 60_000) {
+      throw new Error(`${b.name} is at its ceiling: boats run at most ${hours} h after they start (boat.maxLifetimeSeconds); it ends at ${b.expiresAt ?? new Date(until).toISOString()}`);
+    }
+    const ttlSeconds = Math.ceil((until - now) / 1000);
+    await this.boat.extend(b.id, ttlSeconds);
+    return {
+      boat: b.name,
+      expiresAt: new Date(until).toISOString(),
+      ttlSeconds,
+      capped,
+      ...(capped ? { note: `capped at ${hours} h after it started (boat.maxLifetimeSeconds)` } : {}),
+    };
   }
 
   /** Hosted Boat HTTPS links to each running Rystic simulator UI (`/_rystic/ui`) on the boat. */

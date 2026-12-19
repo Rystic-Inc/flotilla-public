@@ -34,8 +34,43 @@ export interface RemoteCoordinator {
   name: string;
   goal: { text: string; met?: boolean; setAt: number; metAt?: number } | null;
   busy: boolean;
+  /** True while the person's pause holds (`flotilla pause`). */
+  paused?: boolean;
+  /** True once the person retired it (`flotilla retire`): the work tree leaves it out. */
+  retired?: boolean;
   account: string | null;
 }
+
+/** One of a paused coordinator's boats, as `flotilla pause` left it. */
+export interface RemoteHeldBoat {
+  name: string;
+  interrupted: boolean;
+  keptUntil?: string;
+  error?: string;
+}
+
+/** What `POST /api/coordinators` takes: a local coordinator runs in the page's process; a cloud one on its own boat. */
+export interface RemoteCoordinatorRequest {
+  mode: "local" | "cloud";
+  name?: string;
+  /** A local coordinator's one account. */
+  account?: string;
+  /** A cloud coordinator's accounts, and the boat it runs on. */
+  accounts?: string[];
+  agent?: string;
+  harness?: string;
+  model?: string;
+  effort?: string;
+  type?: string;
+  ttl_minutes?: number;
+}
+
+/** The coordinator `POST /api/coordinators` made, as the page lists it; a cloud one says its boat and whether it is still starting. */
+export type RemoteCreatedCoordinator = RemoteCoordinator & {
+  mode?: "local" | "cloud";
+  starting?: boolean;
+  cloud?: { boat: string; harness: string; model?: string; effort?: string; type: string; ttlMinutes: number };
+};
 
 export interface RemoteLaunchResult {
   boat: string;
@@ -215,6 +250,12 @@ export class RemoteClient {
     return this.call("GET", "/api/coordinators");
   }
 
+  /** Makes a coordinator on the page; a cloud one's boat goes on starting after this returns. */
+  async createCoordinator(req: RemoteCoordinatorRequest): Promise<{ created: RemoteCreatedCoordinator; warnings?: string[] }> {
+    const { created, warnings } = await this.call<{ created: RemoteCreatedCoordinator; warnings?: string[] }>("POST", "/api/coordinators", req);
+    return { created, ...(warnings?.length ? { warnings } : {}) };
+  }
+
   /** The coordinator a person names: by its id, else by its name (any case); an error naming them all when none or several match. */
   async findCoordinator(ref: string): Promise<RemoteCoordinator> {
     const { coordinators } = await this.coordinators();
@@ -235,6 +276,21 @@ export class RemoteClient {
       text,
       ...(images?.length ? { images } : {}),
     });
+  }
+
+  /** Pauses a coordinator and its boats where they stand: nothing is stopped, so nothing is lost. */
+  pauseCoordinator(id: string): Promise<RemoteCoordinator & { boats: RemoteHeldBoat[] }> {
+    return this.call("POST", `/api/coordinators/${encodeURIComponent(id)}/pause`, {});
+  }
+
+  /** Lifts a coordinator's pause; `resumed` is false when it was not paused. */
+  resumeCoordinator(id: string): Promise<RemoteCoordinator & { resumed: boolean }> {
+    return this.call("POST", `/api/coordinators/${encodeURIComponent(id)}/resume`, {});
+  }
+
+  /** Retires a coordinator (the tree leaves it and its items out) or brings it back; `changed` is false when it already was. */
+  retireCoordinator(id: string, retire: boolean): Promise<RemoteCoordinator & { changed: boolean }> {
+    return this.call("POST", `/api/coordinators/${encodeURIComponent(id)}/${retire ? "retire" : "unretire"}`, {});
   }
 
   /** A coordinator's chat so far (after `since`), and whether a turn is running. */
@@ -361,6 +417,10 @@ export class RemoteClient {
 
   stop(name: string): Promise<{ stopped: string }> {
     return this.call("POST", `/api/boats/${encodeURIComponent(name)}/stop`, {});
+  }
+
+  extend(name: string, minutes?: number): Promise<{ boat: string; expiresAt: string; ttlSeconds: number; capped: boolean; note?: string }> {
+    return this.call("POST", `/api/boats/${encodeURIComponent(name)}/extend`, minutes !== undefined ? { minutes } : {});
   }
 
   setNetwork(name: string, mode: "allow" | "open" | "deny", allow: string[] = []): Promise<{ boat: string; network: unknown }> {

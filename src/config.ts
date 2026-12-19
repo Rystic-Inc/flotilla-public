@@ -232,6 +232,8 @@ export interface Config {
   defaultPack?: string;
   /** By harness: the model a boat gets when none is named, and the effort when the model takes it. */
   defaults?: Record<string, { model?: string; effort?: string }>;
+  /** Context target for boats and coordinators (default 400,000 tokens). 0 skips this and Claude's 1-hour cache defaults. */
+  autoCompactTokens?: number;
   relay?: RelayConfig;
   /** Dollars per million tokens by model id, over the built-in list prices. */
   prices?: Record<string, Price>;

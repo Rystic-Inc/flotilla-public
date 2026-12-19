@@ -99,6 +99,7 @@ function stubFleet(configOverride?: Partial<Config>) {
       boats.delete(name);
     },
     setNetwork: async (_name: string, mode: string) => ({ mode }),
+    extend: async (name: string, seconds: number) => ({ boat: name, expiresAt: new Date(Date.now() + seconds * 1000).toISOString(), ttlSeconds: seconds, capped: false }),
     simulatorUis: async () => [],
     release: async () => [],
   } as unknown as Fleet;
@@ -125,7 +126,7 @@ test("remote auth rejects unauthenticated requests, accepts bearer & HttpOnly se
   const port = new URL(ui.url).port;
   try {
     // Slack footer advertises the public origin without leaking the token.
-    assert.equal(notifier.footer, `Open the page: ${publicOrigin}`);
+    assert.equal(notifier.footer, `Work tree: ${publicOrigin}/tree · Board: ${publicOrigin}`);
     assert.equal(notifier.footer?.includes(token), false);
 
     // Host and Origin checks allow the configured publicOrigin while rejecting arbitrary hosts/origins.
@@ -390,6 +391,11 @@ test("RemoteClient and remote CLI resolution drive a protected cloud instance en
 
     const waited = await client.wait("api", "p_1");
     assert.equal(waited.status, "finished");
+
+    const extended = await client.extend("api", 90);
+    assert.equal(extended.boat, "api");
+    assert.equal(extended.ttlSeconds, 5400);
+    assert.equal((await client.extend("api")).ttlSeconds, 3600, "an hour when not told");
 
     const stopped = await client.stop("api");
     assert.equal(stopped.stopped, "api");

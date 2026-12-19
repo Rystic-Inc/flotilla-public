@@ -7,7 +7,7 @@ import { CONFIG_PATH, defaultConfig, saveConfig } from "./config.ts";
 import { expandHome } from "./env.ts";
 import { Fleet, ownedHere } from "./fleet.ts";
 import { NPX_COMMAND } from "./setup.ts";
-import { describeEvent, fleetToolsFor, toText } from "./tools.ts";
+import { EXTEND_DEFAULT_MINUTES, describeEvent, fleetToolsFor, toText } from "./tools.ts";
 
 const HELP = `flotilla: coding agents in Boat sandboxes
 
@@ -39,12 +39,25 @@ Boats
   flotilla interrupt <name>
   flotilla exec <name> "<command>"
   flotilla network <name> <allow|open|deny> [--allow-host <host>]...  change a boat's outbound network policy
-  flotilla stop <name> | --all                         remove a boat (with --remote, the home boat removes its own)
+  flotilla extend <name> [--hours <n> | --minutes <n>] [--json]  give a boat more time: it now ends that long from now
+      (default 1 hour), never past boat.maxLifetimeSeconds after it started (12 hours by default); says when that caps it
+  flotilla stop <name> | --all                         remove a boat for good: its disk is not kept (with --remote, the home boat removes its own).
+      To hold work without losing it, use flotilla pause <coordinator> instead.
 
 Coordinators
+  flotilla coordinator new [--mode local|cloud] [--name <n>] [--account <a>] [--json]
+      make a coordinator and print its id and name, and how to write to it (\`flotilla ask <name> "…"\`), which gives it its goal.
+      local (the default) runs in the page's own process; --mode cloud runs it on its own boat and also takes
+      [--agent <a> | --harness <h>] [--model <m>] [--effort <e>] [--type small|default|large|xlarge] [--ttl <minutes>] [--account <a>]...
+  flotilla coordinator ls [--json]                      the page's coordinators: id, name, working or idle, goal
   flotilla ask <coordinator> "<text>" [--no-wait]       write to a coordinator (id or name), print its replies until the turn ends
   flotilla chat <coordinator> [--last <n>]              read a coordinator's chat (its last n turns, default 3), and follow a running turn to its end
-      Both use the home boat's page when one is configured (--local: this machine's page).
+  flotilla pause <coordinator> [--json]                 hold a coordinator and its boats where they stand: running turns are interrupted, only your own
+      messages reach it, and its boats are kept on (past boat.maxLifetimeSeconds) until you resume it. Nothing is stopped, so nothing is lost.
+  flotilla resume <coordinator> [--json]                lift the pause: the coordinator reads what waited
+  flotilla retire <coordinator>... [--json]             leave finished coordinators and their work items off the work tree; nothing is deleted
+  flotilla unretire <coordinator>... [--json]           draw them on the work tree again
+      All of these use the home boat's page when one is configured (--local: this machine's page).
 
 Work items (the plan, and each boat's branch and pull request after the boat is gone)
   flotilla work [ls] [--coordinator <id>] [--state left|now|you|done] [--json]
@@ -110,7 +123,7 @@ Cloud
       Coordinator turns the restart cuts short carry on once the page is back.
   flotilla cloud use <remote|local|name>                choose whether CLI commands target cloud by default, or which home boat
       this machine points at (one \`cloud up <name>\` brought up; each home boat's tokens are kept under its own name).
-      Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, sims, options, usage, tree, work, open.
+      Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, extend, sims, options, usage, tree, work, open.
       With a home boat configured, up, ui and launch start nothing on this machine unless --local is passed;
       up --remote (or ui --remote) opens the home boat's page.
 
@@ -125,6 +138,21 @@ More
   flotilla install [dir]                                link \`flotilla\` into ~/.local/bin
   flotilla init [--prefix <p>] [--env-file <path>]... [--force]   write a fresh ${CONFIG_PATH}
 `;
+
+/** `flotilla extend`'s --hours or --minutes, in minutes; unset when neither is given (the default then applies). */
+function extendMinutes(values: { hours?: string; minutes?: string }): number | undefined {
+  if (values.hours !== undefined && values.minutes !== undefined) fail("extend takes --hours or --minutes, not both");
+  const raw = values.hours ?? values.minutes;
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) fail(`--${values.hours !== undefined ? "hours" : "minutes"} must be a positive number`);
+  return values.hours !== undefined ? n * 60 : n;
+}
+
+/** What `flotilla extend` prints: the boat and its new end, and why it is shorter than asked when it is. */
+function extendLine(r: { boat: string; expiresAt: string; note?: string }): string {
+  return `${r.boat} now ends at ${r.expiresAt}${r.note ? ` (${r.note})` : ""}\n`;
+}
 
 function fail(message: string): never {
   process.stderr.write(`flotilla: ${message}\n`);
@@ -180,6 +208,8 @@ async function main(argv: string[]): Promise<void> {
       type: { type: "string" },
       "max-boats": { type: "string" },
       ttl: { type: "string" },
+      hours: { type: "string" },
+      minutes: { type: "string" },
       task: { type: "string" },
       wait: { type: "boolean" },
       fresh: { type: "boolean" },
@@ -233,6 +263,8 @@ async function main(argv: string[]): Promise<void> {
       ref: { type: "string" },
       "public-url": { type: "string" },
       "auth-token-file": { type: "string" },
+      mode: { type: "string" },
+      name: { type: "string" },
     },
   });
 
@@ -490,6 +522,74 @@ async function main(argv: string[]): Promise<void> {
     return cloudCommand(cloudFleet, positionals, values, openBrowser);
   }
 
+  if (command === "coordinator" || command === "coordinators") {
+    const { RemoteClient } = await import("./remote.ts");
+    const { chatTarget, coordinatorRequest, listCoordinators, newCoordinator, unreachable } = await import("./home-cli.ts");
+    const sub = positionals[0] ?? (command === "coordinators" ? "ls" : undefined);
+    if (sub !== "new" && sub !== "ls") fail("coordinator needs new or ls: flotilla coordinator new [--mode local|cloud] | flotilla coordinator ls");
+    let req;
+    if (sub === "new") {
+      try {
+        req = coordinatorRequest(values);
+      } catch (e) {
+        fail((e as Error).message);
+      }
+    }
+    const target = chatTarget(config, {
+      remote: Boolean(values.remote || leadingRemote),
+      local: Boolean(values.local || leadingLocal),
+      ...(values.port !== undefined ? { port: Number(values.port) } : {}),
+    });
+    const client = new RemoteClient(target);
+    try {
+      if (req) await newCoordinator(client, req, { json: Boolean(values.json) });
+      else await listCoordinators(client, { json: Boolean(values.json) });
+    } catch (e) {
+      if ((e as Error).message === "fetch failed") fail(unreachable(target, (e as Error).cause ?? e).message);
+      fail((e as Error).message);
+    }
+    return;
+  }
+
+  if (command === "pause" || command === "resume") {
+    const { RemoteClient } = await import("./remote.ts");
+    const { chatTarget, pauseCoordinator, resumeCoordinator, unreachable } = await import("./home-cli.ts");
+    const ref = positionals[0] ?? fail(`${command} needs a coordinator, by its id or name (\`flotilla coordinator ls\` lists them)`);
+    const target = chatTarget(config, {
+      remote: Boolean(values.remote || leadingRemote),
+      local: Boolean(values.local || leadingLocal),
+      ...(values.port !== undefined ? { port: Number(values.port) } : {}),
+    });
+    const client = new RemoteClient(target);
+    try {
+      if (command === "pause") await pauseCoordinator(client, ref, { json: Boolean(values.json) });
+      else await resumeCoordinator(client, ref, { json: Boolean(values.json) });
+    } catch (e) {
+      if ((e as Error).message === "fetch failed") fail(unreachable(target, (e as Error).cause ?? e).message);
+      fail((e as Error).message);
+    }
+    return;
+  }
+
+  if (command === "retire" || command === "unretire") {
+    const { RemoteClient } = await import("./remote.ts");
+    const { chatTarget, retireCoordinator, unreachable } = await import("./home-cli.ts");
+    if (!positionals.length) fail(`${command} needs a coordinator, by its id or name (\`flotilla coordinator ls\` lists them)`);
+    const target = chatTarget(config, {
+      remote: Boolean(values.remote || leadingRemote),
+      local: Boolean(values.local || leadingLocal),
+      ...(values.port !== undefined ? { port: Number(values.port) } : {}),
+    });
+    const client = new RemoteClient(target);
+    try {
+      for (const ref of positionals) await retireCoordinator(client, ref, command === "retire", { json: Boolean(values.json) });
+    } catch (e) {
+      if ((e as Error).message === "fetch failed") fail(unreachable(target, (e as Error).cause ?? e).message);
+      fail((e as Error).message);
+    }
+    return;
+  }
+
   if (command === "ask" || command === "chat") {
     const { RemoteClient } = await import("./remote.ts");
     const { askCoordinator, chatTarget, showChat, unreachable } = await import("./home-cli.ts");
@@ -523,7 +623,7 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
 
-  const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "network", "sims", "options", "usage", "tree"]);
+  const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "network", "extend", "sims", "options", "usage", "tree"]);
   const { resolveRemoteTarget, RemoteClient, localStartRefusal } = await import("./remote.ts");
   const remoteTarget = REMOTE_COMMANDS.has(command)
     ? resolveRemoteTarget(config, { remote: Boolean(values.remote || leadingRemote), local: Boolean(values.local || leadingLocal) })
@@ -613,6 +713,10 @@ async function main(argv: string[]): Promise<void> {
         if (mode !== "allow" && mode !== "open" && mode !== "deny") fail("network mode must be allow, open or deny");
         return out(await remote.setNetwork(target, mode, values["allow-host"]));
       }
+      case "extend": {
+        const r = await remote.extend(need("a boat name", name), extendMinutes(values));
+        return values.json ? out(r) : void process.stdout.write(extendLine(r));
+      }
       case "sims": {
         const uis = await remote.simulatorUis(need("a name", name));
         if (values.json) return out(uis);
@@ -661,6 +765,7 @@ async function main(argv: string[]): Promise<void> {
       name: s.info.name,
       goal: (s.info as { goal?: { text: string; met?: boolean; setAt?: number; metAt?: number } }).goal ?? null,
       ...(s.info.person ? { person: s.info.person } : {}),
+      ...(s.info.retiredAt ? { retired: true } : {}),
       createdAt: s.info.createdAt,
     }));
     const { OpenStore } = await import("./open.ts");
@@ -744,6 +849,10 @@ async function main(argv: string[]): Promise<void> {
       if (mode !== "allow" && mode !== "open" && mode !== "deny") fail("network mode must be allow, open or deny");
       const policy = await fleet.setNetwork(target, mode, values["allow-host"]);
       return out({ boat: target, network: policy });
+    }
+    case "extend": {
+      const r = await fleet.extend(need("a boat name", name), Math.round((extendMinutes(values) ?? EXTEND_DEFAULT_MINUTES) * 60));
+      return values.json ? out(r) : void process.stdout.write(extendLine(r));
     }
     case "ls": {
       const boats = (await fleet.list()).filter((b) => !values.coordinator || b.coordinator === values.coordinator);

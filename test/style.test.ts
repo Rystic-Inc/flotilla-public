@@ -1,5 +1,5 @@
 // The style sheet (src/ui/style.css, drawn in itself at /style) is the one home of Flotilla's style, and every
-// screen keeps to its rules (RYS-10322): light only; paper, ink and soft, a hairline rule, and red only to warn; no
+// screen keeps to its rules (RYS-10322): light and dark, one palette reversed, with a switch on every page; paper, ink and soft, a hairline rule, and red only to warn; no
 // shadows; only goals rounded; black for what is yours; selection a double rule; status in the tree's boxes; a page's
 // own CSS uses the sheet's tokens and holds no colour of its own; and the tree draws a failed row with the Failed box,
 // as corrected on 2026-12-10.
@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { test } from "node:test";
 import { defaultConfig } from "../src/config.ts";
-import { STYLE_MARK, withStyle } from "../src/style.ts";
+import { STYLE_MARK, THEME_KEY, THEME_MARK, themeScript, themeSwitchHtml, withStyle } from "../src/style.ts";
 import { buildTree, treeHtml } from "../src/tree.ts";
 import { serveUi } from "../src/ui/server.ts";
 import type { WorkItem } from "../src/work.ts";
@@ -33,11 +33,11 @@ test("every page asks for the style sheet, and is served with it in its head", a
   for (const [name, html] of Object.entries(PAGES)) {
     assert.ok(html.includes(STYLE_MARK), `${name} has no ${STYLE_MARK}`);
     const out = withStyle(html);
-    assert.ok(out.includes("--paper: #ffffff;") && !out.includes(STYLE_MARK), `${name} is served without the style sheet`);
+    assert.ok(out.includes("--paper: #f7f4ef;") && !out.includes(STYLE_MARK), `${name} is served without the style sheet`);
     // The sheet comes before the page's own style, so the page's layout can build on it.
     assert.ok(out.indexOf("--paper:") < out.indexOf(ownCss(html).slice(0, 40)), `${name}: the style sheet is not first`);
   }
-  assert.ok(treeHtml().includes("--paper: #ffffff;"), "the tree page, live or saved, carries the style sheet");
+  assert.ok(treeHtml().includes("--paper: #f7f4ef;"), "the tree page, live or saved, carries the style sheet");
   // The specimen shows the CSS the pages are served with, read from the page itself, so the two cannot drift.
   assert.match(withStyle(SPECIMEN), /<style id="style-sheet">/);
   assert.match(SPECIMEN, /const sheet = document\.getElementById\("style-sheet"\)[^\n]*\n\s*const css = sheet \? sheet\.textContent/);
@@ -49,7 +49,7 @@ test("every page asks for the style sheet, and is served with it in its head", a
     assert.equal(res.status, 401);
     const page = await res.text();
     assert.match(page, /<title>Flotilla — Sign in<\/title>/);
-    assert.ok(page.includes("--paper: #ffffff;"), "the sign-in page is served with the style sheet");
+    assert.ok(page.includes("--paper: #f7f4ef;"), "the sign-in page is served with the style sheet");
     assert.match(page, /<button class="primary" type="submit">Sign in<\/button>/, "Sign in is a primary (black) button");
   } finally {
     await ui.close();
@@ -70,25 +70,65 @@ test("every page asks for the style sheet, and is served with it in its head", a
   }
 });
 
-test("light only: no dark palette anywhere", () => {
-  // The sheet forces light even under a dark theme, as the reference does; nothing else names one.
-  const FORCED = ':root[data-theme="dark"] { color-scheme: light; }';
-  assert.ok(SHEET.includes(FORCED));
-  const sheets = { ...Object.fromEntries(Object.entries(PAGES).map(([name, html]) => [name, ownCss(html)])), "style.css": SHEET.replace(FORCED, "") };
-  for (const [name, css] of Object.entries(sheets)) {
-    assert.doesNotMatch(noComments(css), /prefers-color-scheme|color-scheme:\s*dark|data-theme="dark"/, name);
-  }
+test("light and dark: one dark palette, in the sheet only, and a switch on every page", () => {
+  // Dark is the five colour tokens again under data-theme="dark", and nothing else: no page has a palette or a theme of its own.
+  const css = noComments(SHEET);
+  const dark = /:root\[data-theme="dark"\] \{([^}]*)\}/.exec(css);
+  assert.ok(dark, "the sheet has no dark palette");
+  assert.deepEqual([...dark[1].matchAll(/--([a-z-]+):\s*(#[0-9a-f]{6});/g)].map((m) => [m[1], m[2]]), [["paper", "#000000"], ["ink", "#f7f4ef"], ["soft", "#aaaaaa"], ["rule", "#262626"], ["warn", "#e5533f"]]);
+  assert.match(dark[1], /color-scheme: dark;/);
   assert.match(SHEET, /:root \{[^}]*color-scheme: light;/);
-  for (const [name, html] of Object.entries(PAGES)) assert.doesNotMatch(html, /dataset\.theme|setAttribute\("data-theme"/, `${name} sets a theme`);
+  assert.doesNotMatch(css, /prefers-color-scheme/, "the theme's script, not the sheet, follows the system");
+  for (const [name, html] of Object.entries(PAGES)) {
+    assert.doesNotMatch(noComments(ownCss(html)), /prefers-color-scheme|color-scheme|data-theme/, `${name} has a theme of its own`);
+    assert.doesNotMatch(html, /dataset\.theme|setAttribute\("data-theme"|localStorage[^\n]*theme/, `${name} sets a theme itself`);
+    // Each page asks for the switch once, and is served with it and with the script that works it, before the page's own style.
+    assert.equal(html.split(THEME_MARK).length - 1, 1, `${name} asks for the theme switch once`);
+    const out = withStyle(html);
+    assert.ok(!out.includes(THEME_MARK) && out.split(themeSwitchHtml()).length - 1 === 1, `${name} is served without the theme switch`);
+    assert.equal(out.split(themeScript()).length - 1, 1, `${name} is served without the theme's script`);
+    assert.ok(out.indexOf('<script id="theme-script">') < out.indexOf(ownCss(html).slice(0, 40)), `${name}: the theme is not set before the page draws`);
+  }
+  assert.ok(treeHtml().includes(themeSwitchHtml()), "a saved tree has the switch");
+
+  // The script: the kept choice, else the system's; a click on the switch turns dark on or off and keeps the choice.
+  const run = (kept: string | null, systemDark: boolean) => {
+    const store = new Map<string, string>(kept === null ? [] : [[THEME_KEY, kept]]);
+    const attrs = new Map<string, string>();
+    const handlers: Record<string, (e: unknown) => void> = {};
+    const button = { pressed: "", setAttribute: (_: string, v: string) => void (button.pressed = v), closest: () => button };
+    const document = {
+      documentElement: { setAttribute: (k: string, v: string) => void attrs.set(k, v), getAttribute: (k: string) => attrs.get(k) ?? null },
+      querySelectorAll: () => [button],
+      addEventListener: (type: string, fn: (e: unknown) => void) => void (handlers[type] = fn),
+    };
+    runInNewContext(/<script id="theme-script">([\s\S]*)<\/script>/.exec(themeScript())![1], {
+      document,
+      localStorage: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) },
+      matchMedia: () => ({ matches: systemDark, addEventListener: () => {} }),
+      addEventListener: () => {},
+    });
+    return { theme: () => attrs.get("data-theme"), click: () => handlers.click({ target: button }), store, button };
+  };
+  assert.equal(run(null, false).theme(), "light");
+  assert.equal(run(null, true).theme(), "dark", "with no choice kept, the system's theme");
+  assert.equal(run("light", true).theme(), "light", "a kept choice outranks the system");
+  assert.equal(run("dark", false).theme(), "dark");
+  assert.equal(run("purple", true).theme(), "dark", "anything else kept is no choice");
+  const page = run(null, false);
+  page.click();
+  assert.deepEqual([page.theme(), page.store.get(THEME_KEY), page.button.pressed], ["dark", "dark", "true"]);
+  page.click();
+  assert.deepEqual([page.theme(), page.store.get(THEME_KEY), page.button.pressed], ["light", "light", "false"]);
 });
 
 test("colours are the style sheet's five tokens, and no page holds one of its own", () => {
   const css = noComments(SHEET);
   const root = css.slice(css.indexOf(":root {"), css.indexOf("}", css.indexOf(":root {")) + 1);
   const tokens = [...root.matchAll(/--([a-z-]+):\s*(#[0-9a-f]{6});/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(tokens, [["paper", "#ffffff"], ["ink", "#000000"], ["soft", "#555555"], ["rule", "#d9d9d9"], ["warn", "#c0392b"]]);
-  // Outside :root the sheet names no colour, only tokens.
-  assert.doesNotMatch(css.replace(root, ""), COLOUR);
+  assert.deepEqual(tokens, [["paper", "#f7f4ef"], ["ink", "#000000"], ["soft", "#555555"], ["rule", "#d9d9d9"], ["warn", "#c0392b"]]);
+  // Outside :root and its dark copy the sheet names no colour, only tokens.
+  assert.doesNotMatch(css.replace(root, "").replace(/:root\[data-theme="dark"\] \{[^}]*\}/, ""), COLOUR);
   for (const [name, html] of Object.entries(PAGES)) assert.doesNotMatch(noComments(ownCss(html)), COLOUR, `${name} names a colour of its own`);
   // Inline styles and the scripts set no colour either.
   assert.doesNotMatch(INDEX, /style\.(?:color|background)|style="[^"]*(?:color|background)/);
