@@ -726,3 +726,12 @@ test("when Boat's AI proxy is off (or /ai-usage returns 403), unproxied boats fa
   const text = renderReport(report);
   assert.match(text, /\$2\.00 \(estimate\)/);
 });
+
+test("every model the default config launches has a list price", async () => {
+  const { defaultConfig } = await import("../src/config.ts");
+  const { priceFor } = await import("../src/usage/prices.ts");
+  const config = defaultConfig();
+  const models = [...Object.values(config.agents), ...Object.values(config.defaults ?? {})].map((p) => p.model).filter((m): m is string => !!m);
+  assert.ok(models.includes("gpt-6.3-astra"), "the codex default is the 6.3 Astra model");
+  for (const model of models) assert.ok(priceFor(model), `no list price for the default model ${model}`);
+});

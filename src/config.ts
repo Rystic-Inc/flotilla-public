@@ -293,7 +293,7 @@ export function defaultConfig(namePrefix = ""): Config {
     },
     agents: {
       claude: { harness: "claude", model: "opus-5-5", effort: "xhigh", accounts: ["anthropic"] },
-      codex: { harness: "codex", model: "gpt-6.2-astra", effort: "xhigh", accounts: ["openai"] },
+      codex: { harness: "codex", model: "gpt-6.3-astra", effort: "xhigh", accounts: ["openai"] },
       neon: { harness: "antigravity", model: "gemini-4-neon", accounts: ["google"] },
       // No key: sign in to Google on the boat first (`flotilla signin <name>`).
       "neon-signin": { harness: "antigravity", model: "gemini-4-neon", accounts: [] },
@@ -301,7 +301,7 @@ export function defaultConfig(namePrefix = ""): Config {
     packs: {},
     defaults: {
       claude: { model: "opus-5-5", effort: "xhigh" },
-      codex: { model: "gpt-6.2-astra", effort: "xhigh" },
+      codex: { model: "gpt-6.3-astra", effort: "xhigh" },
     },
   };
 }
