@@ -1540,6 +1540,7 @@ function renderUsage() {
   const fresh = u.total.input + u.total.cacheRead + u.total.cacheWrite, period = u.days === 1 ? "today" : u.days ? `in ${u.days} days` : "on record";
   const hasBoatMeters = (u.boatCost || 0) > 0 || (u.machineSeconds || 0) > 0 || u.hasProxied;
   const hasModel = u.total.requests > 0 || allTokens(u.total) > 0;
+  const billedBound = u.accounts.some((a) => !a.plan && a.lowerBound);
 
   const nums = el("div", "nums");
   if (hasBoatMeters) {
@@ -1549,7 +1550,7 @@ function renderUsage() {
     nums.append(fig(fmtDur(u.machineSeconds || 0), "machine time", `${fmtUsd(u.machineCost || 0)} of machine time`));
   }
   if (u.billedCost > 0 || u.hasEstimates || !hasBoatMeters) {
-    nums.append(fig(fmtUsd(u.billedCost), u.hasEstimates ? "model tokens, estimate" : "model tokens, list price", u.hasEstimates ? "Estimate, including on-boat logs; billed by your model provider" : "List-price estimate; billed by your model provider"));
+    nums.append(fig(fmtUsd(u.billedCost), billedBound ? "model tokens, lower bound" : u.hasEstimates ? "model tokens, estimate" : "model tokens, list price", u.hasEstimates ? "Estimate, including on-boat logs; billed by your model provider" : "List-price estimate; billed by your model provider"));
   }
   if (hasPlan) nums.append(fig(fmtTok(u.planTokens), "tokens on plans", `Not billed: ${fmtUsd(u.planCost)} at list price`));
   nums.append(fig(fmtTok(allTokens(u.total)), "tokens", fresh ? `${Math.round((100 * u.total.cacheRead) / fresh)}% of input from cache` : "none yet"));
@@ -1579,7 +1580,7 @@ function renderUsage() {
       return tr;
     });
     const foot = el("tr");
-    foot.append(el("td", null, "Total"), el("td"), usdCell(u.machineCost), usdCell(u.aiProxyCost), usdCell(u.boatCost), ...(hasModel ? [usdCell(u.total.cost)] : []));
+    foot.append(el("td", null, "Total"), el("td"), usdCell(u.machineCost), usdCell(u.aiProxyCost), usdCell(u.boatCost), ...(hasModel ? [costCell(u.total, false, false)] : []));
     out.push(table(heads, rows, u.byDay.length > 1 ? foot : null));
   }
 
@@ -1636,7 +1637,11 @@ function renderUsage() {
   }
 
   if (hasModel && u.total.costBreakdown) {
-    const note = (u.total.lowerBound ? " (lower bound: unsplit Codex usage at short rates)" : "") + (u.total.unpriced.length ? " + unpriced" : "");
+    const reasons = [];
+    if (u.total.priceLimits?.includes("claudeLifetime")) reasons.push("unknown Claude write lifetimes at 5m rates");
+    if (u.total.priceLimits?.includes("codexContext")) reasons.push("unsplit Codex usage at short rates");
+    if (u.total.priceLimits?.includes("haikuContext")) reasons.push("Haiku 5.5 at rates for prompts up to 100,000 tokens");
+    const note = (u.total.lowerBound ? ` (lower bound: ${reasons.join("; ")})` : "") + (u.total.unpriced.length ? " + unpriced" : "");
     out.push(el("p", "sub", `Total model estimate including plans: ${fmtUsd(u.total.cost)}${note} · ${modelSplit(u.total.costBreakdown)}`));
   }
   out.push(el("h3", "sect", "By account"));
@@ -1650,6 +1655,7 @@ function renderUsage() {
       tr.append(name, num(a.boats, String), ...numCells(a), costCell(a, a.plan, a.estimated)); return tr;
     });
     const foot = el("tr"); const billed = el("td", "n", fmtUsd(u.billedCost)); billed.title = "Accounts billed by the token; plans are left out.";
+    if (billedBound) billed.append(el("div", "sub", "lower bound"));
     foot.append(el("td", null, "Total"), el("td"), ...numCells(u.total), billed);
     out.push(table([["Account"], ["Boats", 1], ...NUMS], rows, u.accounts.length > 1 ? foot : null));
   }

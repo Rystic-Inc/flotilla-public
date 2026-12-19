@@ -901,14 +901,19 @@ today's figure.
   machine time and Boat proxy fees are separate.
 - **Claude Code** writes cost 1.25× the model's input price for five minutes
   and 2× for one hour. Flotilla uses the recorded lifetimes, not the requested
-  TTL. Writes without a lifetime are marked unknown and priced at five minutes.
+  TTL. Writes without a lifetime (including proxy meters and local coordinator
+  turns) use the five-minute rate and mark the affected totals **lower bound**.
+  Haiku 5.5 estimates are also lower bounds: the reader does not keep per-request
+  Claude prompt sizes, so it uses the rate for prompts up to 100,000 tokens.
   The `fable` alias means Claude Fable 5.2.
 - **Codex** transcripts separate requests above 272,000 input tokens (including
   cached tokens) from those at or below it. GPT-6.3 Astra and GPT-6.2 Sol use
   the corresponding Standard rate for the whole request, including output.
-  Writes use the default 30-minute rate. Older records and daily proxy meters
-  lack per-request sizes: affected estimates use short rates and are marked
-  **lower bound**. An override may supply `cacheWrite1h` or a `long` rate table
+  Writes use the default 30-minute rate. The ledger keeps one row per model
+  and harness, with long requests as a subset, so an older reader sees the
+  same running totals. Older records and daily proxy meters lack per-request
+  sizes: affected estimates use short rates and are marked **lower bound**.
+  An override may supply `cacheWrite1h` or a `long` rate table
   (`input`, `cacheRead`, `cacheWrite`, `output`); without these it stays flat.
 - **Plan limits** are shown for an account with `claudeConfigDir`: how much of
   the plan's 5-hour and 7-day windows is used, when each resets, and any extra

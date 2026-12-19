@@ -97,32 +97,54 @@ export interface CostBreakdown {
   output: number;
 }
 
-type PricedUsage = Omit<ModelUsage, "harness" | "requests">;
+type PricedUsage = Omit<ModelUsage, "harness" | "requests"> & Partial<Pick<ModelUsage, "harness" | "requests">>;
+export type PriceLimit = "claudeLifetime" | "codexContext" | "haikuContext";
 
-/** Price each row before combining models or tiers. Never infer a request's
- * tier from a day's tokens, or a write's lifetime from the launch settings. */
-export function estimate(u: PricedUsage, overrides?: Record<string, Price>) {
-  const price = priceFor(u.model, overrides);
+/** Normalize only for display and pricing. The ledger must keep the old
+ * counters for rollback, and proxy meters already give separate counts. */
+export function billableUsage<T extends PricedUsage>(u: T, proxied: boolean): T {
+  if (proxied) return u;
+  if (u.cacheWriteExtra) return { ...u, cacheWrite: u.cacheWrite + u.cacheWriteExtra };
+  if (u.harness !== "codex" || !u.cacheWrite) return u;
+  const long = u.longContext;
+  return {
+    ...u, input: Math.max(0, u.input - u.cacheWrite),
+    ...(long ? { longContext: { ...long, input: Math.max(0, long.input - long.cacheWrite) } } : {}),
+  };
+}
+
+/** Price disjoint counts. The long subset gets its own rates; the balance
+ * (known short requests plus any unclassified usage) gets the base rates. */
+export function estimate<T extends PricedUsage>(row: T, overrides?: Record<string, Price>, proxied = Boolean(row.credential)) {
+  const price = priceFor(row.model, overrides);
   if (!price) return undefined;
-  const p = u.contextTier === "long" && price.long ? price.long : price;
+  const u = billableUsage(row, proxied);
+  const charge = (key: keyof Rates) => {
+    const long = u.longContext?.[key] ?? 0;
+    return (u[key] - long) * price[key] + long * (price.long ?? price)[key];
+  };
   const five = u.cacheWrite5m ?? 0;
   const hour = u.cacheWrite1h ?? 0;
-  const rest = u.cacheWrite - five - hour;
-  const input = u.input * p.input;
-  const cacheRead = u.cacheRead * p.cacheRead;
-  const cacheWrite1h = hour * (price.cacheWrite1h ?? p.cacheWrite);
-  const cacheWrite = (five + rest) * p.cacheWrite + cacheWrite1h;
-  const output = u.output * p.output;
+  const unknown = vendorOf(u.model) === "anthropic" ? u.cacheWrite - five - hour : 0;
+  const input = charge("input");
+  const cacheRead = charge("cacheRead");
+  const cacheWrite1h = hour * (price.cacheWrite1h ?? price.cacheWrite);
+  const cacheWrite = charge("cacheWrite") - hour * price.cacheWrite + cacheWrite1h;
+  const output = charge("output");
   const costBreakdown: CostBreakdown = {
     input: input / 1e6, cacheRead: cacheRead / 1e6, output: output / 1e6,
-    cacheWrite: cacheWrite / 1e6, cacheWrite5m: five * p.cacheWrite / 1e6, cacheWrite1h: cacheWrite1h / 1e6,
-    cacheWriteUnknown: vendorOf(u.model) === "anthropic" ? rest * p.cacheWrite / 1e6 : 0,
+    cacheWrite: cacheWrite / 1e6, cacheWrite5m: five * price.cacheWrite / 1e6, cacheWrite1h: cacheWrite1h / 1e6,
+    cacheWriteUnknown: unknown * price.cacheWrite / 1e6,
   };
-  return {
-    cost: (input + cacheRead + cacheWrite + output) / 1e6,
-    costBreakdown,
-    lowerBound: Boolean(price.long && !u.contextTier && (u.input || u.cacheRead || u.cacheWrite || u.output)),
-  };
+  const priceLimits: PriceLimit[] = [];
+  if (unknown > 0) priceLimits.push("claudeLifetime");
+  if (u.input || u.cacheRead || u.cacheWrite || u.output) {
+    if (price.long && (u.tieredRequests === undefined || u.tieredRequests !== u.requests)) priceLimits.push("codexContext");
+    // No per-request Claude prompt lengths. Never apply the >100K rate
+    // based on a day's total, which can include many small requests.
+    if (price === DEFAULT_PRICES["claude-haiku-5-5"]) priceLimits.push("haikuContext");
+  }
+  return { usage: u, cost: (input + cacheRead + cacheWrite + output) / 1e6, costBreakdown, lowerBound: priceLimits.length > 0, priceLimits };
 }
 
 /** The estimate in dollars, or undefined when the model has no price. */

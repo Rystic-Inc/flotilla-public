@@ -340,8 +340,9 @@ export function renderReport(r: UsageReport): string {
     ...costDetails(r.total),
     `Billed by the token: ${dollars(r.billedCost)}${billedBound ? " (lower bound)" : ""}, estimated at list prices last updated ${r.pricesAsOf}. The vendor's invoice is the real figure.`,
   );
-  if (r.total.costBreakdown?.cacheWriteUnknown) lines.push("Claude writes of unknown lifetime are priced at the 5m rate.");
-  if (r.total.lowerBound) lines.push("Codex requests without a context split use short rates; affected estimates are a lower bound.");
+  if (r.total.costBreakdown?.cacheWriteUnknown) lines.push("Claude writes of unknown lifetime use the 5m rate; affected estimates are a lower bound.");
+  if (r.total.priceLimits?.includes("haikuContext")) lines.push("Haiku 5.5 uses the rate for prompts up to 100,000 tokens; affected estimates are a lower bound.");
+  if (r.total.priceLimits?.includes("codexContext")) lines.push("Codex requests without a context split use short rates; affected estimates are a lower bound.");
   if (r.simBoats > 0) {
     lines.push(`Rystic simulators (${r.simBoats} ${r.simBoats === 1 ? "boat" : "boats"}) are billed directly by Rystic (https://www.rystic.ai/account), not Boat.`);
   }

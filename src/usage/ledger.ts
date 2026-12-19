@@ -8,8 +8,8 @@ import { isPlan } from "../catalog.ts";
 import type { Config } from "../config.ts";
 import { expandHome } from "../env.ts";
 import { SIM_LABEL, parseSimLabel } from "../fleet.ts";
-import { estimate, vendorOf, type CostBreakdown } from "./prices.ts";
-import { isSubscriptionCredential, vendorOfCredential, type ModelUsage } from "./reader.ts";
+import { billableUsage, estimate, vendorOf, type CostBreakdown, type PriceLimit } from "./prices.ts";
+import { isSubscriptionCredential, vendorOfCredential, type ModelUsage, type UsageCounts } from "./reader.ts";
 
 export const LEDGER_PATH = expandHome(process.env.FLOTILLA_LEDGER ?? "~/.config/flotilla/usage.json");
 
@@ -74,8 +74,9 @@ export interface UsageSource {
 }
 
 const COUNTS = ["requests", "input", "cacheRead", "cacheWrite", "output"] as const;
-const LIFETIMES = ["cacheWrite5m", "cacheWrite1h"] as const;
-const keyOf = (u: ModelUsage) => `${u.harness}\n${u.model}\n${u.contextTier ?? ""}`;
+const LIFETIMES = ["cacheWrite5m", "cacheWrite1h", "cacheWriteExtra"] as const;
+const DETAILS = [...LIFETIMES, "tieredRequests"] as const;
+const keyOf = (u: ModelUsage) => `${u.harness}\n${u.model}`;
 const roundUsd = (n: number) => Math.round(n * 1e6) / 1e6;
 
 /** Extracts the simulator list from a boat object or sandbox display labels (`flotilla.sims`). */
@@ -113,41 +114,87 @@ function addInto(list: ModelUsage[], u: ModelUsage): void {
     return;
   }
   for (const k of COUNTS) m[k] += u[k];
-  for (const k of LIFETIMES) if (u[k] !== undefined) m[k] = (m[k] ?? 0) + u[k];
+  for (const k of DETAILS) if (u[k] !== undefined) m[k] = (m[k] ?? 0) + u[k];
+  if (u.longContext) {
+    const sum = { ...u.longContext };
+    for (const k of COUNTS) sum[k] += m.longContext?.[k] ?? 0;
+    m.longContext = sum;
+  }
+}
+
+/** The first preview stored two Codex rows and excluded writes from input.
+ * Fold those back into the original units on load, not in a separate migration. */
+function singleRows(rows: ModelUsage[]): ModelUsage[] {
+  if (!rows.some((u) => "contextTier" in u)) return rows;
+  const result: ModelUsage[] = [];
+  for (const row of rows) {
+    if (!("contextTier" in row)) {
+      addInto(result, row);
+      continue;
+    }
+    const { contextTier, ...u } = row;
+    u.input += u.cacheWrite;
+    u.tieredRequests = u.requests;
+    if (contextTier === "long") {
+      const { requests, input, cacheRead, cacheWrite, output } = u;
+      u.longContext = { requests, input, cacheRead, cacheWrite, output };
+    }
+    addInto(result, u);
+  }
+  return result;
+}
+
+/** The base release replaces usage without the optional fields, but keeps
+ * them on days. Recover them only if those days exactly cover this snapshot. */
+function baseline(old: UsageRecord, next: ModelUsage[]): ModelUsage[] {
+  return old.usage.map((u) => {
+    if (DETAILS.some((k) => u[k] !== undefined)) return u;
+    if (!next.some((n) => keyOf(u) === keyOf(n) && DETAILS.some((k) => n[k] !== undefined))) return u;
+    const past: ModelUsage[] = [];
+    for (const day of Object.values(old.days)) {
+      const row = day.find((r) => keyOf(r) === keyOf(u));
+      if (row) addInto(past, row);
+    }
+    return past.length && COUNTS.every((k) => past[0][k] === u[k]) ? past[0] : u;
+  });
+}
+
+/** An older reader left only aggregate counters in the running snapshot.
+ * One tier tells us the delta's tier too. With both tiers, only the net
+ * increase is known, so leave that interval unsplit and resume next sweep. */
+function contextGrowth(old: ModelUsage, u: ModelUsage, d: ModelUsage): void {
+  if (u.tieredRequests === undefined) return;
+  d.tieredRequests = d.requests;
+  if (!u.longContext) return;
+  const long: UsageCounts = { ...u.longContext };
+  if (old.requests && old.tieredRequests !== old.requests) {
+    if (long.requests !== u.requests) {
+      delete d.longContext;
+      delete d.tieredRequests;
+      return;
+    }
+    for (const k of COUNTS) long[k] = d[k];
+  } else {
+    for (const k of COUNTS) long[k] -= old.longContext?.[k] ?? 0;
+  }
+  if (long.requests) d.longContext = long;
+  else delete d.longContext;
 }
 
 /** What `next` has beyond `prev`. A count that went down means the records started over, so all of it is new. */
 export function growth(prev: ModelUsage[], next: ModelUsage[]): ModelUsage[] {
-  // Upgrade a running Codex boat without billing its entire transcript again.
-  // The old reader included writes in input. One tier in the new snapshot
-  // tells us the old tier too. With both tiers only the aggregate delta is
-  // knowable; keep that interval in old units, then use the new baseline.
-  const before = [...prev];
-  let readings = next;
-  for (const [i, old] of prev.entries()) {
-    if (old.harness !== "codex" || old.contextTier) continue;
-    const tiers = next.filter((u) => u.harness === old.harness && u.model === old.model && u.contextTier);
-    if (tiers.length === 1) {
-      before[i] = { ...old, input: Math.max(0, old.input - old.cacheWrite), contextTier: tiers[0].contextTier };
-    } else if (tiers.length > 1) {
-      const combined = { ...tiers[0] };
-      delete combined.contextTier;
-      for (const u of tiers.slice(1)) for (const k of COUNTS) combined[k] += u[k];
-      combined.input += combined.cacheWrite;
-      if (!COUNTS.some((k) => combined[k] < old[k])) readings = [...readings.filter((u) => !tiers.includes(u)), combined];
-    }
-  }
   const out: ModelUsage[] = [];
-  for (const u of readings) {
-    const old = before.find((x) => keyOf(x) === keyOf(u));
+  for (const u of next) {
+    const old = prev.find((x) => keyOf(x) === keyOf(u));
     const restarted = old !== undefined && COUNTS.some((k) => u[k] < old[k]);
     const d = { ...u };
     if (old && !restarted) {
       for (const k of COUNTS) d[k] = u[k] - old[k];
+      contextGrowth(old, u, d);
       for (const k of LIFETIMES) if (u[k] !== undefined) d[k] = u[k] - (old[k] ?? 0);
       // Lifetime information learned about old writes is not new usage.
       // If this delta cannot be allocated, keep only its total at the 5m rate.
-      if ((d.cacheWrite5m ?? 0) + (d.cacheWrite1h ?? 0) > d.cacheWrite || LIFETIMES.some((k) => (d[k] ?? 0) < 0)) {
+      if ((d.cacheWrite5m ?? 0) + (d.cacheWrite1h ?? 0) > d.cacheWrite + (d.cacheWriteExtra ?? 0) || LIFETIMES.some((k) => (d[k] ?? 0) < 0)) {
         for (const k of LIFETIMES) delete d[k];
       }
     }
@@ -179,7 +226,10 @@ export class Ledger {
     this.path = path;
     if (existsSync(path)) {
       for (const r of (JSON.parse(readFileSync(path, "utf8")).records ?? []) as UsageRecord[]) {
-        this.records.set(r.id, { ...r, days: r.days ?? { [dayOf(r.lastSeen)]: r.usage ?? [] } });
+        const usage = singleRows(r.usage ?? []);
+        const days = r.days ?? { [dayOf(r.lastSeen)]: usage };
+        for (const day of Object.keys(days)) days[day] = singleRows(days[day]);
+        this.records.set(r.id, { ...r, usage, days });
       }
     }
   }
@@ -221,7 +271,7 @@ export class Ledger {
   /** Takes a boat's on-boat running totals (proxy off); what they grew by since the last reading counts for today. */
   record(boat: UsageSource, totals: ModelUsage[], now = Date.now()): void {
     const old = this.records.get(boat.id);
-    this.put(boat, totals, growth(old?.usage ?? [], totals), now);
+    this.put(boat, totals, growth(old ? baseline(old, totals) : [], totals), now);
     const cur = this.records.get(boat.id)!;
     if (cur.proxied === undefined) {
       cur.proxied = false;
@@ -307,8 +357,9 @@ export interface Totals {
   /** Estimated model dollars at list price, over the models that have a price. */
   cost: number;
   costBreakdown: CostBreakdown;
-  /** At least one tier-priced model lacked per-request context sizes. */
+  /** Where incomplete pricing information forced use of the cheapest rate. */
   lowerBound: boolean;
+  priceLimits: PriceLimit[];
   /** Models with tokens but no price, so `cost` leaves them out. */
   unpriced: string[];
 }
@@ -410,7 +461,7 @@ export interface UsageSummary extends BoatCosts {
 }
 
 const zero = (): Totals => ({
-  requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0, unpriced: [], lowerBound: false,
+  requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0, unpriced: [], lowerBound: false, priceLimits: [],
   costBreakdown: { input: 0, cacheWrite: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheWriteUnknown: 0, cacheRead: 0, output: 0 },
 });
 const zeroBoat = (): BoatCosts => ({ machineSeconds: 0, machineCost: 0, aiProxyCost: 0, boatCost: 0 });
@@ -422,6 +473,7 @@ function addTo(t: Totals, u: ModelUsage, c: ReturnType<typeof estimate>): void {
     if (u.input + u.output + u.cacheRead + u.cacheWrite > 0 && !t.unpriced.includes(u.model)) t.unpriced.push(u.model);
   } else {
     t.cost += c.cost;
+    for (const reason of c.priceLimits) if (!t.priceLimits.includes(reason)) t.priceLimits.push(reason);
     t.lowerBound ||= c.lowerBound;
     for (const k of Object.keys(c.costBreakdown) as (keyof CostBreakdown)[]) t.costBreakdown[k] += c.costBreakdown[k];
   }
@@ -561,11 +613,8 @@ export function summarize(records: UsageRecord[], config: Pick<Config, "accounts
       }
 
       for (const row of aiRows) {
-        // Old transcript rows included writes in input as well. Proxy meters
-        // already give disjoint counts; never adjust their authoritative rows.
-        const u = !useBoatAi && row.harness === "codex" && !row.contextTier && row.cacheWrite
-          ? { ...row, input: Math.max(0, row.input - row.cacheWrite) } : row;
-        const cost = estimate(u, config.prices);
+        const cost = estimate(row, config.prices, useBoatAi);
+        const u = cost?.usage ?? billableUsage(row, useBoatAi);
         usedAnyModel = true;
         addTo(boat, u, cost);
         addTo(total, u, cost);
