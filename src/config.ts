@@ -234,6 +234,8 @@ export interface Config {
   defaults?: Record<string, { model?: string; effort?: string }>;
   /** Context target for boats and coordinators (default 400,000 tokens). 0 skips this and Claude's 1-hour cache defaults. */
   autoCompactTokens?: number;
+  /** Workers to wake with their own pull requests' CI results. Off unless named. */
+  pushCi?: { coordinators?: string[]; boats?: string[] };
   relay?: RelayConfig;
   /** Dollars per million tokens by model id, over the built-in list prices. */
   prices?: Record<string, Price>;
@@ -304,6 +306,15 @@ export function defaultConfig(namePrefix = ""): Config {
       codex: { model: "gpt-6.2-astra", effort: "xhigh" },
     },
   };
+}
+
+/** Use the same exact selectors at launch and in the page's work tracker. */
+export function pushCiFor(config: Config, boat: { name: string; coordinator?: string; role?: string }): boolean {
+  const ci = config.pushCi;
+  return boat.role !== "coordinator" && (
+    (Array.isArray(ci?.boats) && ci.boats.includes(boat.name)) ||
+    (Array.isArray(ci?.coordinators) && !!boat.coordinator && ci.coordinators.includes(boat.coordinator))
+  );
 }
 
 export function loadConfig(path = CONFIG_PATH): Config {

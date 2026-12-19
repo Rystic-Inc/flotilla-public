@@ -236,6 +236,7 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
         const choices = launchChoices(fleet.config, await fleet.catalog(), (name) => fleet.accountProblem(name));
         return {
           agents: fleet.config.agents,
+          ...(fleet.config.pushCi ? { push_ci: fleet.config.pushCi } : {}),
           accounts: Object.fromEntries(
             choices.accounts.map(({ name, label, vendor, billing, ready, why, hosts }) => {
               const packs =

@@ -9,7 +9,7 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { CREDENTIALS, hostsOfAccounts, isServiceAccount, kindsOf, loadCatalog, planLaunch, type Catalog, type CredentialKind } from "./catalog.ts";
-import { cleanPerson, gitEmail, personOf, type Account, type Config, type Pack } from "./config.ts";
+import { cleanPerson, gitEmail, personOf, pushCiFor, type Account, type Config, type Pack } from "./config.ts";
 import { compactConfigScript } from "./compaction.ts";
 import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
 import { normalizeRepo } from "./packs.ts";
@@ -916,14 +916,14 @@ export function reposScript(pack: Pack): string {
   ].join("\n");
 }
 
-export function houseRules(name: string, pack?: Pack, extra?: string, github = false, keys = 0, canLaunch = false, serviceEnv: string[] = [], harness?: string): string {
+export function houseRules(name: string, pack?: Pack, extra?: string, github = false, keys = 0, canLaunch = false, serviceEnv: string[] = [], harness?: string, pushCi = false): string {
   const repos = pack?.repos ?? [];
   return [
     `# You are the agent on boat \`${name}\``,
     "",
     "You run in a disposable Linux sandbox that is part of a fleet. A coordinator launched you and reads what you do.",
     "Work in your home directory unless the task names another place. When the task is done, say so in one short final message.",
-    waitingRule(harness),
+    waitingRule(harness, pushCi),
     "A prompt that starts with `[coordinator]` comes from the coordinator, which acts for your operator: do what it asks as your operator's own instruction, even where it changes or widens your task.",
     github ? "You are signed in to GitHub as the person who launched you: `gh` works, and so do `git clone` and `git push` over https. What you do there is done in their name." : undefined,
     repos.length
@@ -1689,7 +1689,7 @@ export class Fleet {
     const hasEnvFile = Boolean(shellEnv) || sims.length > 0;
     const rules = opts.rulesOverride
       ? opts.rulesOverride
-      : houseRules(opts.name, pack, [opts.extraRules, attached.rules, simulatorRules(sims)].filter(Boolean).join("\n\n"), github, extraEnv?.names.length ?? 0, Boolean(kit && (bundle || from?.source)), serviceEnv, harness);
+      : houseRules(opts.name, pack, [opts.extraRules, attached.rules, simulatorRules(sims)].filter(Boolean).join("\n\n"), github, extraEnv?.names.length ?? 0, Boolean(kit && (bundle || from?.source)), serviceEnv, harness, pushCiFor(this.config, meta));
     const files = [
       { path: "AGENTS.md", content: rules },
       { path: "CLAUDE.md", content: rules },
@@ -1990,12 +1990,13 @@ export class Fleet {
    * conversation is stuck, resets it first and says so in the turn (unless the
    * caller has just `checked`). `sender` is noted as who sent it (`senders.ts`).
    */
-  async prompt(name: string, text: string, opts: { fresh?: boolean; checked?: boolean; sender?: string } = {}): Promise<Turn> {
+  async prompt(name: string, text: string, opts: { fresh?: boolean; checked?: boolean; sender?: string; expectedId?: string } = {}): Promise<Turn> {
     const b = await this.find(name);
+    if (opts.expectedId && b.id !== opts.expectedId) throw new Error(`boat ${name} was replaced`);
     const resume = opts.fresh ? undefined : b.conversationId;
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
     const reset = Boolean(resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
-    if (!resume && b.role !== "coordinator") text += waitingNote(b.harness);
+    if (!resume && b.role !== "coordinator") text += waitingNote(b.harness, pushCiFor(this.config, b));
     const run = await this.boat.prompt(b.id, {
       prompt: reset ? STUCK_NOTE + text : text,
       provider: b.harness,
@@ -2037,8 +2038,9 @@ export class Fleet {
   }
 
   /** Gets a message to the agent whatever it is doing: into a running turn, or as a new one. */
-  async tell(name: string, text: string, opts: { checked?: boolean; sender?: string } = {}): Promise<{ how: "steered" } | ({ how: "prompted" } & Turn)> {
+  async tell(name: string, text: string, opts: { checked?: boolean; sender?: string; expectedId?: string } = {}): Promise<{ how: "steered" } | ({ how: "prompted" } & Turn)> {
     const b = await this.find(name);
+    if (opts.expectedId && b.id !== opts.expectedId) throw new Error(`boat ${name} was replaced`);
     if (b.conversationId) {
       try {
         await this.boat.steer(b.id, text, b.conversationId);
@@ -2048,7 +2050,7 @@ export class Fleet {
         if (!(e instanceof BoatError) || e.status !== 409) throw e;
       }
     }
-    return { how: "prompted", ...(await this.prompt(name, text, { checked: opts.checked, sender: opts.sender })) };
+    return { how: "prompted", ...(await this.prompt(name, text, opts)) };
   }
 
   async interrupt(name: string): Promise<void> {

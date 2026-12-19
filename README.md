@@ -790,6 +790,45 @@ flotilla work attach api w1a2b3c               # a boat launched without --item 
 
 With a home boat, add `--remote` (or run `flotilla cloud use remote`) and these read and change the home boat's items instead of this machine's.
 
+### Send CI results to the boat (opt-in)
+
+By default only the coordinator gets pull request news. To try direct delivery
+on one coordinator, take its **id** from `flotilla coordinator ls` and add this
+top-level setting to the page's `~/.config/flotilla/config.json`:
+
+```json
+"pushCi": { "coordinators": ["ab12"] }
+```
+
+For just one boat use `"pushCi": { "boats": ["lane"] }` (its Flotilla name,
+without the account prefix). Either list can match. Restart the page and check
+`flotilla options` for `push_ci`. Use the same setting where launches run: a
+cloud coordinator launches from its own copy of the config, not the page's.
+Start new workers after configuring the launcher. Keep the page running with
+a GitHub login that can read the repository, checks and Actions logs.
+
+A worker opens its PR, pushes fixes and ends its turn instead of polling for
+checks. This replaces just the CI wait in a repository's instructions, not
+its rules for comments or conflicts. No registration command is needed:
+for a `--task` boat without a local work item the page keeps one by sandbox id.
+It checks the branch and the commits made in the clone. Reading a PR link,
+fetching a branch or reusing a boat name does not make the boat its owner.
+
+On the usual work pass the page steers a running worker or starts a turn on
+an idle one. It sends each required failure as soon as GitHub reports it,
+without waiting for the run to end. For Actions it includes the run and job
+ids and, when available, the last 40 lines of the failed step (long lines
+clipped). The worker fixes and pushes, or reruns unrelated failed jobs with
+`gh run rerun <run-id> --failed`, never an empty commit. It also hears when
+a check has run 30 minutes, when all checks pass (with the review decision;
+the worker says `PASSING`), and when the PR merges or closes.
+
+The coordinator still gets reviews and PR endings. It hears about work needing
+a person, failed delivery, or an outstanding failure or slow check still on
+the same head ten minutes after delivery. Removing the setting and restarting
+turns delivery off. Finish or re-instruct workers already told not to poll.
+The page logs deliveries as `work items: CI`; log tails do not go in work.json.
+
 ### The work tree
 
 The tree draws the whole fleet in black and white: you, each goal, the coordinators that

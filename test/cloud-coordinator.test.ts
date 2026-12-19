@@ -864,3 +864,15 @@ test("a cloud coordinator's tool calls the dropped live stream missed are read b
     "the call the stream showed is not repeated",
   );
 });
+
+test("a cloud coordinator itself never gets the worker CI rule", async (t) => {
+  const fake = fakeCloudBoat();
+  const p = await openUi(fake);
+  t.after(() => p.ui.close());
+  p.fleet.config.pushCi = { boats: ["coord-test"] };
+  const coord = new CloudCoordinator(p.fleet, "test", { boat: "coord-test", harness: "claude" });
+  await coord.start();
+  for (const file of fake.createdRequests[0].files.filter((f: any) => f.path.endsWith(".md"))) assert.doesNotMatch(file.content, /wait-pr.sh|gh run rerun/);
+  for await (const _ of coord.send("Hello")) { /* drain the streamed turn */ }
+  assert.equal(fake.prompts[0].body.prompt, "Hello");
+});

@@ -3,6 +3,9 @@
 // boat is gone. The page runs one pass every few seconds; a boat is read for
 // its branch before `fleet stop` deletes it and on the usage sweep.
 import { execFile } from "node:child_process";
+import { pushCiFor } from "./config.ts";
+import { CI_QUERY, ciEvents, ciMessage, ciSnapshot, logTail, type CiAnswer, type CiCheck } from "./ci.ts";
+import { FLOTILLA } from "./senders.ts";
 import { quietly } from "./audit.ts";
 import { glanceFleet, type Glance } from "./checkin.ts";
 import type { BoatInfo, Fleet } from "./fleet.ts";
@@ -68,13 +71,14 @@ export function keepAlivePlan(
 
 /** What a pull request is, from GitHub. */
 export interface GitHubReader {
-  pull(repo: string, number: number): Promise<PullRequest | undefined>;
+  pull(repo: string, number: number, ci?: boolean): Promise<PullRequest | undefined>;
   /**
    * The newest pull request from this branch, open or not, opened at or after
    * `since` (ms) when given, and, when `commits` is given, whose head commit is
    * one of them: a branch name alone may be another boat's or another run's.
    */
-  pullForBranch(repo: string, branch: string, since?: number, commits?: ReadonlySet<string>): Promise<PullRequest | undefined>;
+  pullForBranch(repo: string, branch: string, since?: number, commits?: ReadonlySet<string>, ci?: boolean): Promise<PullRequest | undefined>;
+  tail?(repo: string, check: CiCheck): Promise<string | undefined>;
 }
 
 /** A git branch a boat's repository is on. */
@@ -305,69 +309,98 @@ export interface TokenSource {
 }
 
 /**
- * Asks GitHub's REST API, with a token when there is one (a public repository
- * needs none). Each answer is kept with its ETag and asked for again
- * conditionally, so an unchanged pull request costs no rate limit. When GitHub
- * says the limit is spent, reads stop until it resets.
+ * Keep REST metadata with its ETag. For workers receiving CI, one authenticated
+ * GraphQL rollup replaces two REST reads. All requests share the same rate-limit
+ * pause, including the one-off step log (never cached).
  */
 export function githubReader(token: TokenSource, fetchImpl: typeof fetch = fetch, now: () => number = Date.now): GitHubReader {
   const cache = new Map<string, { etag: string; body: unknown }>();
   let pausedUntil = 0;
-  const get = async (path: string): Promise<unknown> => {
+  const request = async (path: string, etag?: string, query?: object): Promise<Response> => {
     if (now() < pausedUntil) throw new Error(`GitHub's rate limit is spent until ${new Date(pausedUntil).toISOString()}`);
     const t = await token();
-    const hit = cache.get(path);
     const res = await fetchImpl(`https://api.github.com${path}`, {
+      ...(query ? { method: "POST", body: JSON.stringify(query) } : {}),
       headers: {
         accept: "application/vnd.github+json",
+        ...(query ? { "content-type": "application/json" } : {}),
+        ...(path.endsWith("/logs") ? { "x-github-api-version": "2026-03-10" } : {}),
         "user-agent": "flotilla",
         ...(t ? { authorization: `Bearer ${t}` } : {}),
-        ...(hit ? { "if-none-match": hit.etag } : {}),
+        ...(etag ? { "if-none-match": etag } : {}),
       },
       signal: AbortSignal.timeout(15_000),
     });
-    if (res.status === 304 && hit) return hit.body;
-    if (res.status === 404) return undefined;
     if (res.status === 401) token.forget?.();
     if ((res.status === 403 || res.status === 429) && (res.headers.get("x-ratelimit-remaining") === "0" || res.headers.has("retry-after"))) {
       const reset = Number(res.headers.get("x-ratelimit-reset")) * 1000;
       const retry = Number(res.headers.get("retry-after")) * 1000;
       pausedUntil = reset > now() ? reset : now() + (retry > 0 ? retry : 60_000);
     }
-    if (!res.ok) throw new Error(`GitHub ${path.split("?")[0]}: HTTP ${res.status}`);
+    if (!res.ok && res.status !== 304 && res.status !== 404) throw new Error(`GitHub ${path.split("?")[0]}: HTTP ${res.status}`);
+    return res;
+  };
+  const get = async (path: string): Promise<unknown> => {
+    const hit = cache.get(path);
+    const res = await request(path, hit?.etag);
+    if (res.status === 304 && hit) return hit.body;
+    if (res.status === 404) return undefined;
     const body = await res.json();
     const etag = res.headers.get("etag");
     if (etag) cache.set(path, { etag, body });
     return body;
   };
   // An open pull request's checks and reviews are read with it; a finished one's no longer matter.
-  const withChecks = async (repo: string, p: GhPull | undefined): Promise<PullRequest | undefined> => {
+  const withChecks = async (repo: string, p: GhPull | undefined, ci?: boolean): Promise<PullRequest | undefined> => {
     if (!p) return undefined;
     const pr = toPull(repo, p, now());
     if (pr.state !== "open") return pr;
-    const [runs, status, reviews] = await Promise.all([
-      p.head?.sha ? (get(`/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=100`).catch(() => undefined) as Promise<GhCheckRuns | undefined>) : undefined,
-      p.head?.sha ? (get(`/repos/${repo}/commits/${p.head.sha}/status`).catch(() => undefined) as Promise<GhStatus | undefined>) : undefined,
+    const readChecks = async (): Promise<Partial<PullRequest>> => {
+      if (!p.head?.sha) return {};
+      if (ci) {
+        const [owner, name] = repo.split("/");
+        const res = await request("/graphql", undefined, { query: CI_QUERY, variables: { owner, repo: name, number: p.number } });
+        const answer = await res.json() as CiAnswer;
+        // GraphQL can report a spent limit with HTTP 200.
+        if (answer.errors?.some((e) => e.type === "RATE_LIMITED" || /rate limit/i.test(e.message ?? ""))) {
+          const reset = Number(res.headers.get("x-ratelimit-reset")) * 1000;
+          pausedUntil = reset > now() ? reset : now() + 60_000;
+        }
+        return ciSnapshot(pr, answer);
+      }
+      const [runs, status] = await Promise.all([
+        get(`/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=100`).catch(() => undefined) as Promise<GhCheckRuns | undefined>,
+        get(`/repos/${repo}/commits/${p.head.sha}/status`).catch(() => undefined) as Promise<GhStatus | undefined>,
+      ]);
+      const checks = checksOf(runs, status);
+      const failing = checks === "failing" ? failingChecks(runs, status) : [];
+      return { ...(checks ? { checks } : {}), ...(failing.length ? { failing } : {}) };
+    };
+    const [summary, reviews] = await Promise.all([
+      readChecks(),
       get(`/repos/${repo}/pulls/${p.number}/reviews?per_page=100`).catch(() => undefined) as Promise<GhReview[] | undefined>,
     ]);
-    const checks = checksOf(runs, status);
-    const failing = checks === "failing" ? failingChecks(runs, status) : [];
     const review = Array.isArray(reviews)
       ? await newestReview(reviews, p.user?.login, (id) => get(`/repos/${repo}/pulls/${p.number}/reviews/${id}/comments?per_page=100`) as Promise<GhReviewComment[] | undefined>)
       : undefined;
-    return { ...pr, ...(checks ? { checks } : {}), ...(failing.length ? { failing } : {}), ...(review ? { review } : {}) };
+    return { ...pr, ...summary, ...(review ? { review } : {}) };
   };
   return {
-    async pull(repo, number) {
-      return withChecks(repo, (await get(`/repos/${repo}/pulls/${number}`)) as GhPull | undefined);
+    async tail(repo, { job, step }) {
+      if (!job || !step) return undefined;
+      const res = await request(`/repos/${repo}/actions/jobs/${job}/steps/${step}/logs`);
+      return res.ok ? logTail(res) : undefined;
     },
-    async pullForBranch(repo, branch, since, commits) {
+    async pull(repo, number, ci) {
+      return withChecks(repo, (await get(`/repos/${repo}/pulls/${number}`)) as GhPull | undefined, ci);
+    },
+    async pullForBranch(repo, branch, since, commits, ci) {
       const owner = repo.split("/")[0];
       const list = (await get(`/repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=5&head=${encodeURIComponent(`${owner}:${branch}`)}`)) as GhPull[] | undefined;
       // A branch name is reused across runs; a pull request opened before the item was planned is an earlier run's.
       // The same branch name may be another boat's, into another base: with the boat's commits, only one of them is its own.
       const p = list?.find((x) => (!since || !x.created_at || Date.parse(x.created_at) >= since) && (!commits || Boolean(x.head?.sha && commits.has(x.head.sha))));
-      return withChecks(repo, p);
+      return withChecks(repo, p, ci);
     },
   };
 }
@@ -504,6 +537,7 @@ export interface WorkTrackerOptions {
 export type PrNews = (
   | { what: "merged" | "closed"; pr: PullRequest }
   | { what: "failing"; pr: PullRequest; checks: string[] }
+  | { what: "attention"; pr: PullRequest; reason: string }
   | { what: "review"; pr: PullRequest; review: PrReview }
 ) & {
   /** The item's boats that still exist, and whether each has a turn running; unknown when not given. */
@@ -529,6 +563,8 @@ export class WorkTracker {
   /** The turn each boat was on when a read of its branches last finished. */
   private branchReadDone = new Map<string, string>();
   private reading = new Set<string>();
+  /** The next pass can look up branches just read mid-turn once, in place of keepBoat's lookup. */
+  private probe = new Set<string>();
   /** When each finished item was last asked about. */
   private doneCheckedAt = new Map<string, number>();
   /** The pull request links each boat's history named that its branches were read for. */
@@ -581,6 +617,7 @@ export class WorkTracker {
    */
   async keepBoat(name: string, boat?: BoatInfo): Promise<void> {
     boat ??= await this.fleet.find(name);
+    if (!boat.item && pushCiFor(this.fleet.config, boat)) boat = this.tracked([boat])[0];
     if (!boat.item || !this.store.get(boat.item)) return;
     // It is on Boat now, so once it is gone it is gone, not still being made.
     this.seen(boat.item, boat.name);
@@ -588,15 +625,22 @@ export class WorkTracker {
     const { branches, commits, heads } = await this.readGit(boat);
     if (!branches.length) return;
     const since = this.store.get(boat.item)!.createdAt;
+    const push = pushCiFor(this.fleet.config, boat);
     // Its own branches stay on the item, so a pull request it opened from one is found after it is gone; one
     // opened before the boat was made is not its.
     const made = boat.createdAt ? Date.parse(boat.createdAt) : NaN;
     const from = Number.isFinite(made) ? Math.max(since, made) : since;
     this.store.update(
       boat.item,
-      { boatBranches: branches.map((b) => ({ repo: b.repo, branch: b.branch, boat: boat!.name, since: from, ...(heads.get(branchKey(b))?.size ? { heads: [...heads.get(branchKey(b))!] } : {}) })) },
+      { boatBranches: branches.map((b) => ({ repo: b.repo, branch: b.branch, boat: boat!.name, ...(push ? { sandboxId: boat!.id } : {}), since: from, ...(heads.get(branchKey(b))?.size ? { heads: [...heads.get(branchKey(b))!] } : {}) })) },
       "flotilla",
     );
+    // The page will ask for these in its regular pass. A CI wake ending a turn must not
+    // make another GitHub request for each branch it already follows.
+    if (push && (this.tells || this.inflight)) {
+      this.probe.add(boat.id);
+      return;
+    }
     // A boat may push several branches and leave the earlier ones; each is looked up.
     const others = this.store.list().filter((i) => i.id !== boat.item);
     const found = await Promise.all(
@@ -636,10 +680,22 @@ export class WorkTracker {
     return readBoatGit(r.stdout);
   }
 
+  /** --task need not have an item. Keep one locally by immutable sandbox id, including
+   * when a cloud coordinator keeps the original item on its own machine. */
+  private tracked(boats: BoatInfo[]): BoatInfo[] {
+    if (!this.fleet.config.pushCi) return boats.filter((b) => b.item);
+    const local = this.store.list();
+    return boats.map((b) => {
+      if (!pushCiFor(this.fleet.config, b) || local.some((i) => i.id === b.item)) return b;
+      const item = local.find((i) => i.ciSandbox === b.id) ?? this.store.ciItem(b);
+      return { ...b, item: item.id };
+    }).filter((b) => b.item);
+  }
+
   /** Reads every live boat that is on an item for its branch: the usage sweep's schedule. */
   async sweep(): Promise<void> {
     if (this.disposed) return;
-    const boats = (await this.fleet.list()).filter((b) => b.item && b.role !== "coordinator");
+    const boats = this.tracked((await this.fleet.list()).filter((b) => b.role !== "coordinator"));
     await Promise.all(boats.map((b) => this.keepBoat(b.name, b).catch((e) => this.warn(`reading ${b.name}`, e))));
   }
 
@@ -654,7 +710,7 @@ export class WorkTracker {
     const now = this.now();
     const boats = (await this.fleet.list()).filter((b) => b.role !== "coordinator");
     const launching = new Set(this.launching());
-    const onItems = boats.filter((b) => b.item);
+    const onItems = this.tracked(boats);
     const listed = new Set(boats.map((b) => b.name));
     const glances = new Map<string, Glance>();
     if (onItems.length) for (const g of await this.glance(onItems)) glances.set(g.name, g);
@@ -677,7 +733,7 @@ export class WorkTracker {
     // Items are looked at side by side, so a slow boat or a slow GitHub holds back only its own.
     await Promise.all(items.map((item) => this.passItem(item, now, onItems, listed, launching, glances, claims).catch((e) => this.warn(`item ${item.id}`, e))));
     // A paused coordinator's boats are kept on too, on an item or not.
-    await this.keepAlive([...onItems, ...boats.filter((b) => !b.item && this.held(b))], now);
+    await this.keepAlive([...onItems, ...boats.filter((b) => !b.item && !pushCiFor(this.fleet.config, b) && this.held(b))], now);
   }
 
   /** How each boat on an item looked at the last pass, and when. */
@@ -752,10 +808,22 @@ export class WorkTracker {
       }
     }
     for (const b of mine) this.seen(item.id, b.name);
+    const direct = live.filter((l) => pushCiFor(this.fleet.config, l.boat));
+    const push = direct.length > 0;
+    if (push) {
+      // Discover a PR on the same pass as the first idle glance or a new link.
+      const reads = this.branchReads(item, direct);
+      if (reads.length) {
+        await Promise.all(reads);
+        item = this.store.get(item.id) ?? item;
+      }
+    }
     let prs = prsOfItem(item);
+    const observed = new Set<string>();
     try {
-      prs = await this.prsOf(item, live, claims);
+      prs = await this.prsOf(item, live, claims, push, observed);
     } catch (e) {
+      observed.clear();
       this.warn(`GitHub for ${item.id}`, e);
     }
     // A branch read may have added pull requests since the item was listed: what it found is kept beside what this pass read.
@@ -796,12 +864,18 @@ export class WorkTracker {
       derived?.why,
       { derived: moved || restate, restate },
     );
+    const handled = push ? await this.pushResults(after, live, now, observed) : undefined;
     // A boat still being launched onto the item will find what its pull request needs on its own.
-    this.tellNews(prsOfItem(current), after, live.map((l) => ({ name: l.boat.name, working: Boolean(l.glance?.working) || l.boat.state === "launching" })));
+    this.tellNews(prsOfItem(current), after, live.map((l) => ({ name: l.boat.name, working: Boolean(l.glance?.working) || l.boat.state === "launching" })), handled);
+    this.branchReads(after, live.filter((l) => !direct.includes(l)));
+  }
+
+  private branchReads(item: WorkItem, live: ItemEvidence["live"]): Promise<void>[] {
+    const reads: Promise<void>[] = [];
     // A turn that ended is a moment to read the boat's branches, for pull requests its history does not name; so is a pull
     // request its history names that the item does not have. A pull request joins the item only from the boat's own branch,
-    // never from a link alone: a boat names pull requests it only read. The next pass uses what the read finds.
-    const have = new Set(prsOfItem(after).map((p) => p.url));
+    // never from a link alone: a boat names pull requests it only read.
+    const have = new Set(prsOfItem(item).map((p) => p.url));
     for (const l of live) {
       const g = l.glance;
       if (!g || l.boat.state === "launching" || this.reading.has(l.boat.name)) continue;
@@ -814,13 +888,79 @@ export class WorkTracker {
       this.linksRead.set(l.boat.name, asked);
       this.reading.add(l.boat.name);
       const promptId = g.promptId;
-      void this.keepBoat(l.boat.name, l.boat)
+      reads.push(this.keepBoat(l.boat.name, l.boat)
         .catch((e) => this.warn(`reading ${l.boat.name}`, e))
         .finally(() => {
           this.reading.delete(l.boat.name);
           if (turnEnded && promptId) this.branchReadDone.set(l.boat.name, promptId);
-        });
+        }));
     }
+    return reads;
+  }
+
+  // A new head can race the end-of-turn branch read. Check the clone once for that head,
+  // without asking GitHub again. Never route by a URL in chat, a branch name or a boat name alone.
+  private verified = new Map<string, string>();
+  private async ciOwner(item: WorkItem, pr: PullRequest, live: ItemEvidence["live"]) {
+    const candidates = live.filter(({ boat }) =>
+      boat.id && pushCiFor(this.fleet.config, boat) && boat.coordinator === item.coordinator && KEEP_ALIVE_STATES.has(boat.state));
+    const matches = (b: BoatBranchRecord) => b.repo === pr.repo && b.branch === pr.branch && b.heads?.includes(pr.head!);
+    for (const l of candidates) {
+      if (item.boatBranches?.some((b) => b.sandboxId === l.boat.id && matches(b))) return l;
+    }
+    for (const l of candidates) {
+      const key = l.boat.id + ":" + pr.url;
+      if (this.verified.get(key) === pr.head) continue;
+      const git = await this.readGit(l.boat);
+      this.verified.set(key, pr.head!);
+      if (!git.heads.get(branchKey({ repo: pr.repo, branch: pr.branch! }))?.has(pr.head!)) continue;
+      this.store.update(item.id, { boatBranches: [{ repo: pr.repo, branch: pr.branch!, boat: l.boat.name, sandboxId: l.boat.id, heads: [pr.head!] }] }, "flotilla");
+      return l;
+    }
+  }
+
+  /** Return the failures being handled directly, so only those skip the usual coordinator wake. */
+  private async pushResults(item: WorkItem, live: ItemEvidence["live"], now: number, observed: Set<string>): Promise<Set<string>> {
+    const handled = new Set<string>();
+    for (const pr of prsOfItem(item)) {
+      if (!observed.has(pr.url)) {
+        // A stale read is not a new event or evidence that the owner disappeared.
+        handled.add(pr.url);
+        continue;
+      }
+      if (!pr.head || !pr.branch || this.disposed) continue;
+      const events = ciEvents(pr, now);
+      if (!events.length) continue;
+      const owner = await this.ciOwner(item, pr, live).catch((e) => this.warn(`checking ownership of ${pr.url}`, e));
+      if (!owner) continue;
+      const { boat, glance } = owner;
+      for (const event of events) {
+        const { kind, check } = event;
+        if (kind === "failed") handled.add(pr.url);
+        if (this.held(boat) || this.disposed) continue;
+        const group: string = `${pr.url}:${pr.head}:${kind}`;
+        const key = `${group}:${check?.name ?? ""}`;
+        const sent = item.ciSent?.[key];
+        const attention = (reason: string) => {
+          if (this.store.claimCi(item.id, "attention:" + group)) this.onPrNews(item, { what: "attention", pr, reason });
+        };
+        if (sent === undefined && this.store.claimCi(item.id, key)) {
+          const tail = kind === "failed" && check?.step ? await this.github.tail?.(pr.repo, check).catch(() => undefined) : undefined;
+          try {
+            const result = await this.fleet.tell(boat.name, ciMessage(pr, event, tail), { sender: FLOTILLA, expectedId: boat.id });
+            this.log(`work items: CI ${kind} ${pr.repo}#${pr.number} ${pr.head} -> ${boat.name} (${result.how})`);
+          } catch {
+            attention(`could not deliver CI ${kind} to ${boat.name}`);
+          }
+        }
+        if (check) {
+          if (check.needsPerson || glance?.status === "needs_you" || glance?.failed) attention(`${boat.name} needs help with ${check.name}`);
+          else if (sent !== undefined && now - sent >= 10 * 60_000) attention(`${boat.name}: ${check.name} still ${kind} on the same commit after 10 minutes; check on the boat`);
+        }
+        if (kind === "passed" && !pr.draft && (!pr.automerge || ["REVIEW_REQUIRED", "CHANGES_REQUESTED"].includes(pr.ci!.decision))) attention(`checks passed; needs a person for review or merge (review: ${pr.ci?.decision})`);
+      }
+    }
+    return handled;
   }
 
   /**
@@ -832,7 +972,7 @@ export class WorkTracker {
    * running, since that boat may be fixing them; checks the item already had failing on the same commit when
    * this tracker started are not told again. A tracker with no one to tell tells nothing and marks nothing.
    */
-  private tellNews(before: PullRequest[], after: WorkItem, boats: { name: string; working: boolean }[]): void {
+  private tellNews(before: PullRequest[], after: WorkItem, boats: { name: string; working: boolean }[], handled?: Set<string>): void {
     if (!this.tells) return;
     // `told` is unset only on an item from before it was kept whose pull requests have not changed since: nothing new has ended.
     const ended = prsOfItem(after)
@@ -867,8 +1007,17 @@ export class WorkTracker {
         this.failTold.delete(p.url);
         continue;
       }
+      if (handled?.has(p.url)) continue;
       const head = p.head ?? "";
       if (this.failTold.get(p.url) === head) continue;
+      // A worker was told, not its coordinator. If it has since gone away (even over a
+      // restart), hand back the outstanding failure unless we already escalated it.
+      const group = `${p.url}:${head}:failed`;
+      if (Object.keys(after.ciSent ?? {}).some((k) => k.startsWith(group + ":"))) {
+        this.failTold.set(p.url, head);
+        if (this.store.claimCi(after.id, "attention:" + group)) tell({ what: "failing", pr: p, checks: p.failing ?? [] });
+        continue;
+      }
       // Known failing from before this tracker started: told then.
       if (!this.failTold.has(p.url) && was?.checks === "failing" && (was.head ?? "") === head && !this.seenPr.has(p.url)) {
         this.failTold.set(p.url, head);
@@ -902,19 +1051,29 @@ export class WorkTracker {
    * boats pushed their own commits to (`boatBranches`) that none of its pull requests has come from yet, whose
    * head is one of the boat's own commits seen there. A pull request joins an item only from one of its boats'
    * own branches: one a boat's history merely names may be another's, and is never taken from the link (a read
-   * of the boat's branches looks for it instead). A branch is not looked up for a boat with a turn running (its
-   * branch is read when the turn ends), nor for a pull request another item has, nor when another item's boat
+   * of the boat's branches looks for it instead). Mid-turn only a new branch read triggers a lookup.
+   * A branch is not looked up for a pull request another item has, nor when another item's boat
    * pushed the same branch name later.
    */
-  private async prsOf(item: WorkItem, live: ItemEvidence["live"], claims: Claims): Promise<PullRequest[]> {
-    const known = await Promise.all(prsOfItem(item).map(async (p) => (p.state === "merged" ? p : ((await this.github.pull(p.repo, p.number)) ?? p))));
+  private async prsOf(item: WorkItem, live: ItemEvidence["live"], claims: Claims, push: boolean, observed: Set<string>): Promise<PullRequest[]> {
+    const known = await Promise.all(prsOfItem(item).map(async (p) => {
+      const fresh = p.state === "merged" ? p : await this.github.pull(p.repo, p.number, push);
+      if (fresh) observed.add(fresh.url);
+      return fresh ?? p;
+    }));
     const working = new Set(live.filter((l) => l.glance?.working).map((l) => l.boat.name));
+    const probes = new Set<string>();
+    for (const { boat } of live) if (this.probe.delete(boat.id)) probes.add(boat.id);
     const ask = (item.boatBranches ?? [])
-      .filter((b) => b.heads?.length && !working.has(b.boat) && !known.some((p) => p.repo === b.repo && p.branch === b.branch) && (claims.branchOf.get(branchKey(b)) ?? item.id) === item.id)
+      .filter((b) => b.heads?.length && ((b.sandboxId && probes.has(b.sandboxId)) || !working.has(b.boat)) && !known.some((p) => p.repo === b.repo && p.branch === b.branch) && (claims.branchOf.get(branchKey(b)) ?? item.id) === item.id)
       .slice(-MAX_LINKED);
     for (const b of ask) {
-      const p = await this.github.pullForBranch(b.repo, b.branch, b.since ?? item.createdAt, new Set(b.heads));
+      // An opted-in worker can be fixing an existing PR. Its own new tip proves
+      // ownership even when the PR predates this boat.
+      const since = push && b.sandboxId ? undefined : b.since ?? item.createdAt;
+      const p = await this.github.pullForBranch(b.repo, b.branch, since, new Set(b.heads), push);
       if (!p || known.some((x) => x.url === p.url) || (claims.heldBy.get(p.url) ?? item.id) !== item.id) continue;
+      observed.add(p.url);
       known.push(p);
     }
     return oldestFirst(known);

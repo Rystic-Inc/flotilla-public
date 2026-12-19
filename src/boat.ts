@@ -352,20 +352,21 @@ export interface ConversationInfo {
 }
 
 /** In a worker's house rules and again after its first task. */
-export function waitingRule(harness?: string): string {
+export function waitingRule(harness?: string, pushCi = false): string {
   const monitor = harness === "claude" ? " or Monitor" : "";
   const yieldTime = harness === "codex" ? " Set the shell tool's `yield_time_ms` to cover the wait." : "";
   return (
     `Do useful work while a process runs. Otherwise use one blocking command${monitor}; never poll every few seconds.${yieldTime} ` +
-    "Wait at most 25 minutes. Stop waiting when it finishes or fails, on a failure line, at the first gate to fail, or after a stretch with no output. On timeout, look once and block again."
+    "Wait at most 25 minutes. Stop waiting when it finishes or fails, on a failure line, at the first gate to fail, or after a stretch with no output. On timeout, look once and block again." +
+    (pushCi ? " For CI results only, this replaces repository wait-and-poll rules (including babysit-pr's wait-pr.sh). After a push, open the PR if needed and end your turn. Flotilla will wake you with results; do not poll GitHub for checks. Fix and push on the first failure, then end your turn again. If unrelated, run `gh run rerun <run-id> --failed` instead; never push an empty commit. Say PASSING when told all checks passed. Keep the repository's rules for review comments and conflicts." : "")
   );
 }
 
-export function waitingNote(harness: string): string {
-  return `\n\n[flotilla] ${waitingRule(harness)}`;
+export function waitingNote(harness: string, pushCi = false): string {
+  return `\n\n[flotilla] ${waitingRule(harness, pushCi)}`;
 }
 
-const WAIT_NOTES = ["codex", "claude", ""].map(waitingNote);
+const WAIT_NOTES = ["codex", "claude", ""].flatMap((h) => [waitingNote(h), waitingNote(h, true)]);
 
 const STEER_WRAPPER = /^This is a message from the user, the same person who gave you the original task\.[\s\S]*?The user's instruction: /;
 

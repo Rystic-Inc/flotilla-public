@@ -276,6 +276,8 @@ export function prNewsLine(item: Pick<WorkItem, "id" | "title">, news: PrNews): 
       return `${head} merged (${news.pr.url})`;
     case "closed":
       return `${head} closed without merging (${news.pr.url})`;
+    case "attention":
+      return `${head}: ${plain(news.reason, 200)} (${news.pr.url})`;
     case "failing":
       return `${head} has failing checks${news.checks.length ? `: ${news.checks.map((c) => plain(c)).join(", ")}` : ""} (${news.pr.url})${on}`;
     case "review": {

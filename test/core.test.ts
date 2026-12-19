@@ -860,3 +860,44 @@ test("fleet_launch_many launches each boat side by side, reports each one that f
   await assert.rejects(launchMany(Array.from({ length: LAUNCH_MANY_MAX + 1 }, (_, i) => ({ name: `n${i}` })), async () => 1), /at most 8/);
   assert.equal((await f.list()).length, 2);
 });
+
+test("only selected workers get push CI in their rules and first prompt; options show the rollout", async () => {
+  const { fake, fleet: f } = fleet();
+  const options = () => fleetTools.find((t) => t.name === "fleet_options")!.run(f, {}) as Promise<any>;
+  assert.equal((await options()).push_ci, undefined);
+  f.config.pushCi = { coordinators: ["harbor"], boats: ["solo"] };
+  assert.deepEqual((await options()).push_ci, f.config.pushCi);
+  for (const [name, coordinator, enabled] of [["solo", undefined, true], ["child", "harbor", true], ["other", "quay", false]] as const) {
+    await f.launch({ name, coordinator, task: "Build it", agent: "codex" });
+    const create = fake.calls.filter((c) => c.method === "POST" && c.path === "/sandboxes").at(-1)!.body;
+    const prompt = fake.calls.filter((c) => c.path.endsWith("/prompt")).at(-1)!.body.prompt;
+    for (const text of [create.files[0].content, create.files[1].content, prompt]) {
+      assert.equal(text.includes("gh run rerun <run-id> --failed"), enabled);
+      if (enabled) {
+        assert.match(text, /end your turn/i);
+        assert.match(text, /do not poll GitHub/i);
+        assert.match(text, /first failure/);
+        assert.match(text, /never push an empty commit/i);
+        assert.match(text, /PASSING/);
+        assert.match(text, /review comments and conflicts/i);
+        assert.match(text, /wait-pr.sh/);
+      }
+    }
+    const ev = normalizeEvent({ type: "prompt", data: { prompt } });
+    assert.ok(ev.kind === "prompt" && ev.text === "Build it");
+  }
+  assert.deepEqual(cloudHomeConfig(f.config, { proxiedEnvs: {} }).pushCi, f.config.pushCi);
+  assert.deepEqual(boatConfig(f.config, []).pushCi, f.config.pushCi);
+});
+
+test("pushed CI uses the owner's conversation: steer while working, prompt while idle, never a replacement sandbox", async () => {
+  const { fake, fleet: f } = fleet();
+  f.config.pushCi = { boats: ["solo"] };
+  const b = await f.launch({ name: "solo", agent: "codex", task: "Build it" });
+  const opts = { expectedId: b.id, sender: "Flotilla" };
+  assert.equal((await f.tell("solo", "failed", opts)).how, "steered");
+  fake.setSteerStatus(409);
+  assert.equal((await f.tell("solo", "passed", opts)).how, "prompted");
+  await assert.rejects(f.tell("solo", "wrong", { ...opts, expectedId: "bx_old" }), /replaced/);
+  assert.equal(fake.calls.filter((c) => c.path.endsWith("/prompt")).length, 2);
+});
