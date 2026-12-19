@@ -1477,6 +1477,15 @@ function usdCell(n, sub) {
   if (sub) td.append(el("div", "sub", sub));
   return td;
 }
+function modelSplit(c) {
+  const writes = [];
+  if (c.cacheWrite5m || c.cacheWrite1h) writes.push(`5m ${fmtUsd(c.cacheWrite5m)}`, `1h ${fmtUsd(c.cacheWrite1h)}`);
+  if (c.cacheWriteUnknown) writes.push(`unknown lifetime ${fmtUsd(c.cacheWriteUnknown)} at 5m`);
+  const other = c.cacheWrite - c.cacheWrite5m - c.cacheWrite1h - c.cacheWriteUnknown;
+  if (writes.length && other > 1e-9) writes.push(`other ${fmtUsd(other)}`);
+  const ttl = writes.length ? ` (${writes.join(", ")})` : "";
+  return `input ${fmtUsd(c.input)} · cache write ${fmtUsd(c.cacheWrite)}${ttl} · cache read ${fmtUsd(c.cacheRead)} · output ${fmtUsd(c.output)}`;
+}
 function costCell(t, plan, estimated) {
   const td = el("td", "n");
   if (plan) { td.append("in plan", el("div", "sub", `${fmtUsd(t.cost)} list${estimated ? " · est." : ""}`)); }
@@ -1484,6 +1493,7 @@ function costCell(t, plan, estimated) {
     td.append(fmtUsd(t.cost));
     if (estimated && (t.cost > 0 || t.requests > 0)) td.append(el("div", "sub", "estimate"));
   }
+  if (t.lowerBound) td.append(el("div", "sub", "lower bound"));
   if (t.unpriced.length) { td.append(el("div", "sub", "+ unpriced")); td.title = `No list price for ${t.unpriced.join(", ")}; add it under "prices" in the config.`; }
   return td;
 }
@@ -1600,6 +1610,7 @@ function renderUsage() {
       if (b.sims?.length) nm.append(" ", el("span", "tag", `sims: ${b.sims.join(", ")}`));
       if (b.estimated) nm.append(" ", el("span", "tag", "estimate"));
       name.append(nm, el("div", "sub", [local ? "coordinator, on this machine" : b.harness, b.models.join(", "), b.accounts.join(", "), b.parent ? `launched by ${b.parent}` : "", !local && whose ? `for ${whose}` : "", !local && !b.proxied && b.estimated ? "proxy off · on-boat estimate" : ""].filter(Boolean).join(" · ")));
+      if (b.costBreakdown && b.cost) name.append(el("div", "sub", modelSplit(b.costBreakdown)));
       state.append(el("span", "sq" + (local || b.live ? "" : " off")), " ", local ? "local" : b.live ? "live" : "stopped"); state.style.whiteSpace = "nowrap";
       const tok = el("td", "n", fmtTok(allTokens(b)));
       tok.title = `${b.requests.toLocaleString()} requests · in ${(b.input + b.cacheWrite).toLocaleString()} · cached ${b.cacheRead.toLocaleString()} · out ${b.output.toLocaleString()}`;
@@ -1617,12 +1628,17 @@ function renderUsage() {
       const nm = el("div", "nm", b.name);
       if (b.estimated) nm.append(" ", el("span", "tag", "estimate"));
       name.append(nm, el("div", "sub", [local ? "coordinator, on this machine" : b.harness, b.models.join(", "), b.accounts.join(", "), b.parent ? `launched by ${b.parent}` : "", !local && whose ? `for ${whose}` : ""].filter(Boolean).join(" · ")));
+      if (b.costBreakdown && b.cost) name.append(el("div", "sub", modelSplit(b.costBreakdown)));
       state.append(el("span", "sq" + (local || b.live ? "" : " off")), " ", local ? "local" : b.live ? "live" : "stopped"); state.style.whiteSpace = "nowrap";
       tr.append(name, state, ...numCells(b), costCell(b, b.plan, b.estimated)); return tr;
     });
     out.push(table([["Boat"], ["Status"], ...NUMS], rows));
   }
 
+  if (hasModel && u.total.costBreakdown) {
+    const note = (u.total.lowerBound ? " (lower bound: unsplit Codex usage at short rates)" : "") + (u.total.unpriced.length ? " + unpriced" : "");
+    out.push(el("p", "sub", `Total model estimate including plans: ${fmtUsd(u.total.cost)}${note} · ${modelSplit(u.total.costBreakdown)}`));
+  }
   out.push(el("h3", "sect", "By account"));
   if (!u.accounts.length) out.push(el("div", "empty", `No model usage recorded ${period}.`));
   else {
@@ -1640,7 +1656,7 @@ function renderUsage() {
 
   for (const x of u.unread) out.push(el("div", "sub", `Could not read ${x.name}: ${x.why}`));
   const fine = el("p", "fine");
-  fine.textContent = `Machine time and AI proxy charges come from Boat's own meters in UTC days and match your Boat bill. Where Boat's AI proxy is off (or for local coordinator turns), token counts are read on the boat and labeled as estimates; model token dollar figures are list-price estimates as of ${u.pricesAsOf} (billed by your model provider, not Boat).`;
+  fine.textContent = `Machine time and AI proxy charges come from Boat's own meters in UTC days and match your Boat bill. Where Boat's AI proxy is off (or for local coordinator turns), token counts are read on the boat and labeled as estimates; model token dollar figures use list prices last updated ${u.pricesAsOf} (billed by your model provider, not Boat).`;
   if (u.simBoats > 0) {
     const link = el("a", null, "Rystic account");
     link.href = "https://www.rystic.ai/account"; link.target = "_blank"; link.rel = "noopener";

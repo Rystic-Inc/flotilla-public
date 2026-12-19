@@ -3,14 +3,19 @@
 // proxy is off, and those numbers are labeled as estimates.
 import type { AiUsageRow } from "../boat.ts";
 
-/** Tokens one model used on one boat. `input` never includes cached tokens. */
+/** Tokens one model used on one boat. New transcript rows exclude reads and writes from input. */
 export interface ModelUsage {
   harness: string;
   model: string;
   requests: number;
   input: number;
   cacheRead: number;
+  /** All writes, including any known lifetime subsets below. */
   cacheWrite: number;
+  cacheWrite5m?: number;
+  cacheWrite1h?: number;
+  /** One row per Codex request tier. Absent for old snapshots and daily proxy meters. */
+  contextTier?: "short" | "long";
   output: number;
   /** Boat AI credential id when metered by Boat's proxy (e.g. `claude-subscription`, `anthropic-api-key`). */
   credential?: string;
@@ -29,13 +34,16 @@ from collections import defaultdict
 HOME = os.path.expanduser("~")
 rows = defaultdict(lambda: {"requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0})
 
-def add(harness, model, input=0, cache_read=0, cache_write=0, output=0):
-    r = rows[(harness, model or "unknown")]
+def add(harness, model, input=0, cache_read=0, cache_write=0, output=0, tier=""):
+    r = rows[(harness, model or "unknown", tier)]
+    if tier:
+        r["contextTier"] = tier
     r["requests"] += 1
     r["input"] += max(0, int(input or 0))
     r["cacheRead"] += max(0, int(cache_read or 0))
     r["cacheWrite"] += max(0, int(cache_write or 0))
     r["output"] += max(0, int(output or 0))
+    return r
 
 def lines(path):
     try:
@@ -60,9 +68,19 @@ for path in glob.glob(HOME + "/.claude/projects/**/*.jsonl", recursive=True):
         if key in seen:
             continue
         seen.add(key)
-        add("claude", m.get("model"), u.get("input_tokens"), u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens"), u.get("output_tokens"))
+        creation = u.get("cache_creation")
+        creation = creation if isinstance(creation, dict) else {}
+        five = max(0, int(creation.get("ephemeral_5m_input_tokens") or 0))
+        hour = max(0, int(creation.get("ephemeral_1h_input_tokens") or 0))
+        # The total includes both lifetimes. A remainder has no known TTL.
+        written = max(int(u.get("cache_creation_input_tokens") or 0), five + hour)
+        r = add("claude", m.get("model"), u.get("input_tokens"), u.get("cache_read_input_tokens"), written, u.get("output_tokens"))
+        if five or hour:
+            r["cacheWrite5m"] = r.get("cacheWrite5m", 0) + five
+            r["cacheWrite1h"] = r.get("cacheWrite1h", 0) + hour
 
-# Codex counts cached tokens inside input_tokens.
+# Classify the entire request before removing cache reads and writes from
+# input_tokens. Neither cache rate is a surcharge on top of normal input.
 seen = set()
 for path in glob.glob(HOME + "/.codex/sessions/**/rollout-*.jsonl", recursive=True):
     model = None
@@ -74,8 +92,11 @@ for path in glob.glob(HOME + "/.codex/sessions/**/rollout-*.jsonl", recursive=Tr
         if not isinstance(u, dict) or p.get("response_id") in seen:
             continue
         seen.add(p.get("response_id"))
+        total = int(u.get("input_tokens") or 0)
         cached = int(u.get("cached_input_tokens") or 0)
-        add("codex", model, int(u.get("input_tokens") or 0) - cached, cached, u.get("cache_write_input_tokens"), u.get("output_tokens"))
+        written = int(u.get("cache_write_input_tokens") or 0)
+        tier = "long" if total > 272000 else "short"
+        add("codex", model, total - cached - written, cached, written, u.get("output_tokens"), tier)
 
 # Antigravity names the model with its effort level on the end.
 for path in glob.glob(HOME + "/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl"):
@@ -91,7 +112,7 @@ for path in glob.glob(HOME + "/.pi/agent/sessions/**/*.jsonl", recursive=True):
         if isinstance(u, dict) and "input" in u:
             add("pi", m.get("model"), u.get("input"), u.get("cacheRead"), u.get("cacheWrite"), u.get("output"))
 
-print(json.dumps({"usage": [dict(harness=h, model=m, **r) for (h, m), r in sorted(rows.items())]}))
+print(json.dumps({"usage": [dict(harness=h, model=m, **r) for (h, m, tier), r in sorted(rows.items())]}))
 `;
 
 /** The shell command that runs the script on a boat. */

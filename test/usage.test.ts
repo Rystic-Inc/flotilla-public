@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { BoatClient, type Sandbox } from "../src/boat.ts";
 import { defaultConfig, type Config } from "../src/config.ts";
 import { COORDINATOR_LOGIN_TERMS_NOTE, COORDINATOR_NAMES, coordinatorAuth, coordinatorChoices, fromSdkUsage, turnUsage } from "../src/coordinator.ts";
@@ -24,6 +25,12 @@ const NOON = new Date(2026, 10, 28, 12).getTime();
 function writeLines(path: string, lines: unknown[]): void {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, lines.map((l) => (typeof l === "string" ? l : JSON.stringify(l))).join("\n") + "\n");
+}
+
+function readTranscripts(home: string): ModelUsage[] {
+  const r = spawnSync("python3", ["-"], { input: BOAT_USAGE_SCRIPT, env: { ...process.env, HOME: home }, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return parseUsageOutput(r.stdout);
 }
 
 test("the boat reader puts all four agents' records on one footing", () => {
@@ -49,12 +56,10 @@ test("the boat reader puts all four agents' records on one footing", () => {
   ]);
   writeLines(join(home, ".pi/agent/sessions/x/s.jsonl"), [{ message: { model: "gemini-3.5-flash-lite", usage: { input: 10, output: 3, cacheRead: 8, cacheWrite: 1 } } }]);
 
-  const r = spawnSync("python3", ["-"], { input: BOAT_USAGE_SCRIPT, env: { ...process.env, HOME: home }, encoding: "utf8" });
-  assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(parseUsageOutput(r.stdout), [
+  assert.deepEqual(readTranscripts(home), [
     use("antigravity", "gemini-4-hydrogen", 50, 5, 40),
     use("claude", "claude-haiku-5-5", 5, 9, 100, 30, 2),
-    use("codex", "gpt-5.4-mini", 100, 20, 900),
+    { ...use("codex", "gpt-5.4-mini", 100, 20, 900), contextTier: "short" },
     use("pi", "gemini-3.5-flash-lite", 10, 3, 8, 1),
   ]);
 });
@@ -205,6 +210,185 @@ function fakeFleet(config: Config = { ...defaultConfig(), accounts: accounts() }
 }
 
 const noLimits = async (account: string): Promise<PlanLimits> => ({ account, available: true, subscription: "max", windows: [{ label: "7-day window", percent: 41, resetsAt: null }], checkedAt: 0 });
+
+test("Claude keeps both cache write lifetimes, deduplicates messages and prices fable", () => {
+  const home = tmp();
+  const message = (id: string, usage: object) => ({ type: "assistant", message: { id, model: "fable", usage } });
+  const mixed = message("a", {
+    input_tokens: 1e6, cache_read_input_tokens: 1e6, output_tokens: 1e6, cache_creation_input_tokens: 2e6,
+    cache_creation: { ephemeral_5m_input_tokens: 1e6, ephemeral_1h_input_tokens: 1e6 },
+  });
+  writeLines(join(home, ".claude/projects/x/test.jsonl"), [
+    mixed, mixed, message("b", { cache_creation: { ephemeral_1h_input_tokens: 1e6 } }),
+  ]);
+  const rows = readTranscripts(home);
+  assert.deepEqual(rows, [{ ...use("claude", "fable", 1e6, 1e6, 1e6, 3e6, 2), cacheWrite5m: 1e6, cacheWrite1h: 2e6 }]);
+  assert.equal(canonicalModel("fable"), "claude-fable-5-2");
+  assert.equal(costOf(rows[0]), 90.2);
+});
+
+test("Codex tiers each whole request on inclusive input at 272000, without billing writes twice", () => {
+  const home = tmp();
+  const call = (response_id: string, input_tokens: number, cached_input_tokens: number, cache_write_input_tokens: number, output_tokens: number) =>
+    ({ type: "token_usage_record", payload: { response_id, usage: { input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens } } });
+  const long = call("c", 272001, 270000, 1000, 8000);
+  writeLines(join(home, ".codex/sessions/x/rollout-test.jsonl"), [
+    { type: "turn_context", payload: { model: "gpt-6.3-astra" } },
+    call("a", 1000, 0, 0, 1000), call("b", 272000, 200000, 20000, 3000), long, long,
+  ]);
+  const rows = readTranscripts(home);
+  assert.equal(rows.length, 2);
+  const short = rows.find((r) => r.contextTier === "short")!;
+  const over = rows.find((r) => r.contextTier === "long")!;
+  assert.deepEqual(short, { ...use("codex", "gpt-6.3-astra", 53000, 4000, 200000, 20000, 2), contextTier: "short" });
+  assert.deepEqual(over, { ...use("codex", "gpt-6.3-astra", 1001, 8000, 270000, 1000), contextTier: "long" });
+  assert.equal(costOf(short), 0.864);
+  assert.equal(costOf(over), 0.732016);
+});
+
+test("Sol prices short and long writes and output; a configured flat price still wins", () => {
+  const counts = use("codex", "gpt-6.2-sol", 1e6, 1e6, 1e6, 1e6, 20);
+  assert.equal(costOf({ ...counts, contextTier: "short" }), 14.6);
+  assert.equal(costOf({ ...counts, contextTier: "long" }), 24.2);
+  assert.equal(costOf({ ...counts, contextTier: "long" }, { "gpt-6.2-sol": { input: 1, cacheRead: 2, cacheWrite: 3, output: 4 } }), 10);
+});
+
+test("split readings survive growth, a repeated sweep, a UTC day change and reload", () => {
+  const path = join(tmp(), "usage.json");
+  const ledger = new Ledger(path);
+  const boat = { id: "bx_a", name: "boat", accounts: [], harness: "codex" };
+  const claude = (five: number, hour: number): ModelUsage => ({
+    ...use("claude", "opus", 0, 0, 0, five + hour, five + hour), cacheWrite5m: five, cacheWrite1h: hour,
+  });
+  const codex = (n: number, contextTier: "short" | "long"): ModelUsage => ({
+    ...use("codex", "gpt-6.3-astra", n * (contextTier === "long" ? 300000 : 1000), 2 * n, 3 * n, 4 * n, n), contextTier,
+  });
+  const first = [claude(3, 4), codex(1, "short"), codex(2, "long")];
+  ledger.record(boat, first, NOON - DAY);
+  ledger.record(boat, first, NOON);
+  ledger.record(boat, [claude(5, 6), codex(3, "short"), codex(2, "long")], NOON);
+  ledger.record(boat, [claude(6, 6), codex(4, "short"), codex(3, "long")], NOON);
+  const again = new Ledger(path);
+  assert.deepEqual(again.get(boat.id)?.days[dayOf(NOON - DAY)], first);
+  assert.deepEqual(again.get(boat.id)?.days[dayOf(NOON)], [claude(3, 2), codex(3, "short"), codex(1, "long")]);
+  const today = summarize(again.all(), { accounts: {} }, dayOf(NOON));
+  assert.equal(today.total.requests, 9);
+  assert.equal(today.total.input, 303000);
+  assert.equal(today.total.cacheWrite, 21);
+});
+
+test("old ledger prices writes as 5m and Codex as a lower bound without recharging the upgrade sweep", async () => {
+  const path = join(tmp(), "usage.json");
+  const boat = { id: "bx_old", name: "legacy", accounts: [], harness: "codex" };
+  const old = [use("claude", "opus", 0, 0, 0, 1e6), use("codex", "gpt-6.3-astra", 2e6, 1e6, 1e6, 1e6, 2)];
+  writeFileSync(path, JSON.stringify({ records: [{ ...boat, firstSeen: NOON, lastSeen: NOON, live: true, usage: old, days: { [dayOf(NOON)]: old } }] }));
+  const ledger = new Ledger(path);
+  const tracker = new UsageTracker(fakeFleet().fleet, ledger, noLimits);
+  const report = await tracker.report();
+  assert.equal(report.total.cost, 63.4);
+  assert.equal(report.total.costBreakdown.cacheWriteUnknown, 5);
+  assert.equal(report.total.lowerBound, true);
+  const text = renderReport(report);
+  assert.match(text, /legacy .*lower bound/i);
+  assert.match(text, /total model estimate.*lower bound/i);
+  assert.match(text, /unknown.*lifetime.*5m/i);
+  assert.match(text, /Codex.*short.*lower bound/i);
+
+  const current: ModelUsage[] = [
+    { ...old[0], cacheWrite5m: 0, cacheWrite1h: 1e6 },
+    { ...use("codex", "gpt-6.3-astra", 50000, 0), contextTier: "short" },
+    { ...use("codex", "gpt-6.3-astra", 950000, 1e6, 1e6, 1e6), contextTier: "long" },
+  ];
+  ledger.record(boat, current, NOON + DAY);
+  assert.equal(ledger.get(boat.id)?.days[dayOf(NOON + DAY)], undefined);
+  ledger.record(boat, [{ ...current[0], cacheWrite: 2e6, cacheWrite1h: 2e6, requests: 2 }, current[1], current[2]], NOON + DAY);
+  const later = summarize(ledger.all(), { accounts: {} }, dayOf(NOON + DAY));
+  assert.equal(later.total.cost, 8);
+  assert.equal(later.total.lowerBound, false);
+  assert.equal(later.total.costBreakdown.cacheWriteUnknown, 0);
+});
+
+test("the first split Codex reading keeps a known tier and only falls back for an ambiguous delta", () => {
+  const old = use("codex", "gpt-6.3-astra", 300000, 100, 0, 50000);
+  const long: ModelUsage = { ...old, input: 250000, contextTier: "long" };
+  const twice: ModelUsage = { ...long, input: 500000, output: 200, cacheWrite: 100000, requests: 2 };
+  assert.deepEqual(growth([old], [twice]), [long]);
+  const short: ModelUsage = { ...use("codex", old.model, 100, 10), contextTier: "short" };
+  assert.deepEqual(growth([old], [long, short]), [use("codex", old.model, 100, 10)]);
+  assert.deepEqual(growth([long, short], [twice, short]), [long]);
+  // A restarted transcript has no old usage to subtract.
+  assert.deepEqual(growth([old], [short]), [short]);
+});
+
+test("partial Claude lifetimes and proxy totals disclose only the missing splits", async () => {
+  const home = tmp();
+  writeLines(join(home, ".claude/projects/x/test.jsonl"), [
+    { type: "assistant", message: { id: "old", model: "opus", usage: { cache_creation_input_tokens: 1e6 } } },
+    { type: "assistant", message: { id: "new", model: "opus", usage: {
+      cache_creation_input_tokens: 2e6, cache_creation: { ephemeral_1h_input_tokens: 2e6 },
+    } } },
+  ]);
+  const ledger = new Ledger(join(tmp(), "usage.json"));
+  ledger.record({ id: "bx_a", name: "alpha", accounts: ["anthropic"], harness: "claude" }, readTranscripts(home), NOON);
+  ledger.recordBoatAi({ id: "bx_b", name: "proxy", accounts: ["openai"], harness: "codex" }, {
+    [dayOf(NOON)]: { dollars: 0.01, usage: [use("codex", "gpt-6.2-sol", 1e6, 0, 1e6, 1e6, 10)] },
+  });
+  const report = await new UsageTracker(fakeFleet().fleet, ledger, noLimits).report();
+  assert.equal(report.boatCost, 0.01, "the proxy bill stays separate from model estimates");
+  const alpha = report.boats.find((b) => b.name === "alpha")!;
+  assert.equal(alpha.cost, 21);
+  assert.equal(alpha.costBreakdown.cacheWrite1h, 16);
+  assert.equal(alpha.costBreakdown.cacheWriteUnknown, 5);
+  const proxy = report.boats.find((b) => b.name === "proxy")!;
+  assert.equal(proxy.lowerBound, true);
+  assert.equal(proxy.cost, 4.6);
+  assert.equal(report.total.lowerBound, true);
+  assert.equal(report.total.costBreakdown.cacheWriteUnknown, 5);
+  assert.match(renderReport(report), /Billed by the token: \$25\.60 \(lower bound\)/);
+});
+
+test("usage shows per-boat and total cost components including Claude 5m and 1h writes", async () => {
+  const f = fakeFleet();
+  f.add("alpha", "anthropic", [{ ...use("claude", "fable", 1e6, 1e6, 1e6, 3e6), cacheWrite5m: 1e6, cacheWrite1h: 2e6 }]);
+  f.add("beta", "openai", [{ ...use("codex", "gpt-6.3-astra", 1e6, 1e6, 1e6, 1e6), contextTier: "long" }]);
+  const tracker = new UsageTracker(f.fleet, new Ledger(join(tmp(), "usage.json")), noLimits);
+  await tracker.collect();
+  const report = await tracker.report();
+  assert.equal(report.total.cost, 187);
+  assert.deepEqual(report.total.costBreakdown, {
+    input: 24, cacheWrite: 62, cacheWrite5m: 10, cacheWrite1h: 32, cacheWriteUnknown: 0, cacheRead: 1, output: 100,
+  });
+  assert.deepEqual(report.byDay[0].costBreakdown, report.total.costBreakdown);
+  assert.deepEqual(report.byCoordinator[0].costBreakdown, report.total.costBreakdown);
+  const text = renderReport(report);
+  assert.match(text, /alpha .*\$90\.20.*\n +input \$8\.00 .*cache write \$42\.00 .*5m \$10\.00.*1h \$32\.00.*cache read \$0\.20.*output \$40\.00/);
+  assert.match(text, /beta .*\$96\.80.*\n +input \$16\.00 .*cache write \$20\.00 .*cache read \$0\.80.*output \$60\.00/);
+  assert.match(text, /Total model estimate.*\$187\.00.*\n +input \$24\.00 .*cache write \$62\.00 .*5m \$10\.00.*1h \$32\.00.*cache read \$1\.00.*output \$100\.00/);
+  assert.doesNotMatch(text, /lower bound|unknown lifetime|unpriced/);
+});
+
+test("the Usage tab shows lifetime dollars per boat and marks the total when a split is missing", async () => {
+  const f = fakeFleet({ ...defaultConfig(), accounts: {} });
+  f.add("alpha", "anthropic", [{ ...use("claude", "opus", 0, 0, 0, 3e6), cacheWrite5m: 1e6, cacheWrite1h: 1e6 }]);
+  f.add("beta", "openai", [use("codex", "gpt-6.3-astra", 2e6, 0, 0, 1e6)]);
+  const tracker = new UsageTracker(f.fleet, new Ledger(join(tmp(), "usage.json")), noLimits);
+  await tracker.collect();
+  const report = { ...await tracker.report(), tracked: true };
+  const html = readFileSync(new URL("../src/ui/index.html", import.meta.url), "utf8");
+  const script = html.slice(html.indexOf("// ---- Usage ----"), html.indexOf("function renderChip("));
+  const el = (_tag: string, _cls?: string, text = "") => ({
+    style: {}, textContent: text,
+    append(...children: unknown[]) { this.textContent += " " + children.join(" "); },
+    toString() { return this.textContent; },
+  });
+  let text = "";
+  runInNewContext(script + "\nusageData = report; renderUsage();", {
+    report, el, setupData: null, catalog: null,
+    $: () => ({ replaceChildren(...children: unknown[]) { text = children.join(" "); } }),
+  });
+  assert.match(text, /alpha .*cache write \$18\.00.*5m \$5\.00.*1h \$8\.00.*unknown lifetime \$5\.00/);
+  assert.match(text, /Total model estimate.*\$36\.00.*lower bound.*input \$8\.00.*cache write \$28\.00.*other \$10\.00/);
+});
 
 test("collecting reads every live boat, names the ones it could not read, and marks the gone", async () => {
   const f = fakeFleet();
