@@ -28,6 +28,7 @@ export const DEFAULT_PRICES: Record<string, Price> = {
   "claude-haiku-5-5": anthropic(0.1, 0.5),
   "claude-haiku-4-5": anthropic(1, 5),
   "gpt-6.2-sol": flat(2, 0.1, 10),
+  "gpt-6.3-astra": flat(8, 0.4, 40),
   "gpt-6.2-astra": flat(8, 0.4, 40),
   "gpt-6.1-sol": flat(2, 0.1, 10),
   "gpt-6-astra": flat(10, 1, 50),
