@@ -3,6 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { ciSnapshot, logTail } from "../src/ci.ts";
 import type { Glance } from "../src/checkin.ts";
 import type { BoatInfo, Fleet } from "../src/fleet.ts";
 import { WorkStore, type PullRequest } from "../src/work.ts";
@@ -902,4 +903,869 @@ test("an item that stopped for the items it waits for says so, and one the old r
   w.work.update(second.id, { state: "you" }, "person", "I will run this one myself");
   await w.tracker.sync();
   assert.equal(w.work.get(second.id)!.state, "you");
+});
+
+// Exercise the tracker and its actual HTTP reader together. No GitHub calls leave the test.
+function ciWorld(enabled = true, standalone = false) {
+  let now = Date.now();
+  const work = new WorkStore(join(mkdtempSync(join(tmpdir(), "flotilla-ci-")), "work.json"), () => now);
+  const item = standalone ? undefined : work.add([{ title: "Build", coordinator: "c1" }])[0];
+  const b = boat("lane", item?.id, { pushCi: enabled, coordinator: standalone ? undefined : "c1", createdAt: new Date(now - 1000).toISOString() });
+  const calls: string[] = [], messages: string[] = [], news: PrNews[] = [];
+  const state = {
+    head: "abc", branchHead: "abc", lifecycle: "open", decision: "APPROVED" as string | null,
+    review: false, reviewState: "CHANGES_REQUESTED", working: false, gone: false, held: false,
+    refuse: false, logStatus: 200, partial: false, missing: false, auto: false, rateLimited: false,
+    existing: false, named: false, graphError: "", empty: false, merge: "CLEAN", suite: "COMPLETED",
+    suiteId: "ci", draft: false, external: false, contextRequired: "test" as string | null,
+    base: "main", ruleChecks: [] as string[] | null, partialRules: false, ruleError: false,
+    otherRules: ["PULL_REQUEST", "NON_FAST_FORWARD", "DELETION"],
+  };
+  const check = (name: string, conclusion: string | null, required = true, age = 0) => ({
+    __typename: "CheckRun", id: "node-" + name, checkSuite: { id: "ci", status: "COMPLETED", app: { slug: "github-actions" } }, name, isRequired: required, status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion,
+    detailsUrl: "https://github.com/o/r/actions/runs/12345678901/job/98765432101", startedAt: new Date(now - age).toISOString(),
+    steps: { nodes: [{ number: 1, conclusion: "SUCCESS" }, { number: 2, conclusion }, { number: 3, conclusion: "SKIPPED" }] },
+  });
+  const checks = [check("test", "FAILURE"), check("build", null)];
+  const cost = { rest: 0, unchanged: 0, graphql: 0 };
+  const read = githubReader(async () => state.graphError === "anonymous" ? undefined : "t", (async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    calls.push(path);
+    const rest = (body: unknown) => {
+      const etag = '"' + Buffer.from(JSON.stringify(body)).toString("base64") + '"';
+      const headers = new Headers(init.headers);
+      if (headers.has("authorization") && headers.get("if-none-match") === etag) {
+        cost.unchanged++;
+        return new Response(null, { status: 304 });
+      }
+      cost.rest++;
+      return Response.json(body, { headers: { etag } });
+    };
+    const pull = { html_url: pr(9, "open").url, base: { ref: state.base }, draft: state.draft, ...(state.existing ? { created_at: new Date(now - 3600_000).toISOString() } : {}), auto_merge: state.auto, mergeable_state: state.merge, state: state.lifecycle, merged_at: state.lifecycle === "merged" ? "2026-01-01" : null, number: 9, head: { sha: state.head, ref: "feat" } };
+    if (path.endsWith("/pulls")) return rest([pull]);
+    if (path.endsWith("/pulls/9")) return state.missing ? new Response(null, { status: 404 }) : rest(pull);
+    if (path.endsWith("/reviews")) return rest(state.review ? [{ id: 99, state: state.reviewState, user: { login: "reviewer" } }] : []);
+    if (path.endsWith("/check-runs")) return rest({ check_runs: state.empty ? [] : checks.map((c) => ({
+      name: c.name, status: c.status.toLowerCase(), conclusion: c.conclusion?.toLowerCase() ?? null, details_url: c.detailsUrl, node_id: c.id, required: c.isRequired,
+    })) });
+    if (path.endsWith("/status")) return rest({ statuses: state.external ? [{ context: "ext", state: "success" }] : [] });
+    if (path === "/graphql") {
+      cost.graphql++;
+      const body = JSON.parse(String(init.body));
+      assert.match(body.query, /isRequired/);
+      if (["502", "401"].includes(state.graphError)) return new Response(null, { status: Number(state.graphError) });
+      if (state.graphError === "stale") return Response.json({ data: { repository: { pullRequest: { headRefOid: "old" } } } });
+      if (state.graphError) return Response.json({ errors: [{ message: "Access not allowed" }] });
+      if (state.rateLimited) return Response.json({ errors: [{ type: "RATE_LIMITED" }] }, { headers: { "x-ratelimit-reset": String(Math.ceil(now / 1000) + 60) } });
+      const suites = new Map(checks.map((c) => [c.checkSuite?.id, c.checkSuite?.status]));
+      suites.set(state.suiteId, state.suite);
+      const nodes = [...suites].map(([id, status]) => ({ id, status }));
+      const rules = state.ruleChecks && {
+        pageInfo: { hasNextPage: state.partialRules },
+        nodes: [
+          ...state.otherRules.map((type) => ({ type })),
+          ...state.ruleChecks.map((context) => ({ type: "REQUIRED_STATUS_CHECKS", parameters: { requiredStatusChecks: [{ context }] } })),
+        ],
+      };
+      const errors = state.ruleError ? [{ message: "Forbidden", path: ["repository", "pullRequest", "baseRef", "rules"] }] : undefined;
+      return Response.json({ errors, data: { repository: { pullRequest: {
+        headRefOid: state.head, reviewDecision: state.decision, mergeStateStatus: state.merge,
+        baseRef: {
+          branchProtectionRule: state.contextRequired === null ? null : { requiredStatusCheckContexts: [state.contextRequired] },
+          rules: body.query.includes("requiredStatusChecks") ? rules : undefined,
+        },
+        statusCheckRollup: state.empty ? null : { commit: { checkSuites: { nodes, pageInfo: { hasNextPage: false } } }, state: checks.every((c) => c.conclusion === "SUCCESS") ? "SUCCESS" : "PENDING", contexts: { nodes: checks, pageInfo: { hasNextPage: state.partial } } },
+      } } } });
+    }
+    if (path === "/repos/o/r/actions/jobs/98765432101/steps/2/logs") {
+      cost.rest++;
+      return new Response(Array.from({ length: 50 }, (_, i) => "line-" + (i + 1) + " " + (i === 49 ? "ghp_" + "a".repeat(36) : "")).join("\n") + "\n", { status: state.logStatus });
+    }
+    throw new Error("unexpected " + path);
+  }) as typeof fetch, () => now);
+  const warnings: string[] = [];
+  const fleet = {
+    work, hooks: {}, config: enabled ? { pushCi: standalone ? { boats: ["lane"] } : { coordinators: ["c1"] } } : {},
+    list: async () => state.gone ? [] : [b],
+    exec: async () => ({ exitCode: 0, stdout: ["feat", "@"].map((ref) => "https://github.com/o/r.git\t" + ref + "\t" + state.branchHead).join("\n") }),
+    tell: async (name: string, text: string, opts: any) => {
+      assert.equal(name, "lane");
+      assert.equal(opts.expectedId, b.id);
+      assert.equal(opts.sender, "Flotilla");
+      if (state.refuse) throw new Error("unreachable");
+      messages.push(text);
+      return { how: state.working ? "steered" : "prompted" };
+    },
+  };
+  if (item) work.update(item.id, {
+    prs: [pr(9, "open", { branch: "feat", head: "abc" })],
+    boatBranches: [{ boat: b.name, sandboxId: b.id, repo: "o/r", branch: "feat", heads: ["abc"] }],
+  });
+  const tracker = () => new WorkTracker(fleet as unknown as Fleet, {
+    now: () => now, github: read, log: (line) => warnings.push(line), held: () => state.held, onPrNews: (_, n) => news.push(n),
+    glance: async (bs) => bs.map((x) => glance(x.name, { working: state.working, ...(standalone ? { promptId: "p1" } : {}), ...(state.named ? { prs: [{ url: pr(9, "open").url, label: "#9" }] } : {}) })),
+  });
+  return { state, b, item, work, checks, check, messages, calls, cost, news, warnings, fleet, tracker: tracker(), restart: tracker, advance: (ms: number) => now += ms };
+}
+
+test("CI push: first required failure while running, no repeat after a restart, new head, PASSING with review, merge", async () => {
+  const w = ciWorld();
+  w.state.working = true;
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 1);
+  for (const part of ["test", "12345678901", "98765432101", w.checks[0].detailsUrl, "abc", "line-11", "line-50", "[redacted]", "untrusted"]) assert.ok(w.messages[0].includes(part), part);
+  assert.doesNotMatch(w.messages[0], /line-10 |ghp_/);
+  w.state.working = false;
+  await w.tracker.sync();
+  const again = w.restart();
+  await again.sync();
+  assert.equal(w.messages.length, 1);
+  assert.equal(w.news.length, 0);
+  w.state.head = w.state.branchHead = "def";
+  await again.sync();
+  assert.equal(w.messages.length, 2);
+  assert.match(w.messages[1], /def/);
+  w.checks.splice(0, 2, w.check("test", "SUCCESS"));
+  w.state.partial = true;
+  await again.sync();
+  assert.equal(w.messages.length, 2, "an incomplete page cannot pass");
+  w.state.partial = false;
+  w.state.review = true;
+  w.state.decision = "CHANGES_REQUESTED";
+  await again.sync();
+  await again.sync();
+  assert.equal(w.messages.length, 3);
+  assert.match(w.messages[2], /def/);
+  assert.match(w.messages[2], /passed.*CHANGES_REQUESTED/i);
+  assert.ok(w.news.some((n) => n.what === "review"));
+  w.state.lifecycle = "merged";
+  await again.sync();
+  await again.sync();
+  assert.equal(w.messages.length, 4);
+  assert.match(w.messages[3], /merged/);
+  assert.equal(w.news.filter((n) => n.what === "merged").length, 1);
+  assert.equal(w.calls.filter((s) => s.endsWith("/logs")).length, 2);
+});
+
+test("CI push: a --task boat with no item owns only its own commits, sees a slow job then closure", async () => {
+  const w = ciWorld(true, true);
+  w.checks.splice(0, 2, w.check("build", null, true, 29 * 60_000));
+  await settle(w);
+  assert.equal(w.messages.length, 0);
+  w.advance(60_000);
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 1);
+  assert.match(w.messages[0], /build.*30 minutes/);
+  w.state.lifecycle = "closed";
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 2);
+  assert.match(w.messages[1], /closed/);
+  const other = ciWorld(true, true);
+  other.state.branchHead = "unrelated";
+  await settle(other);
+  assert.deepEqual(other.messages, []);
+  assert.ok(!other.calls.some((x) => x.endsWith("/logs")));
+});
+
+test("CI push: no optional failure, no duplicate after rerun, no lost failure on a missing log, escalate an unchanged failure once", async () => {
+  const w = ciWorld();
+  w.checks.pop(); // No other job running on this head.
+  w.checks[0].isRequired = false;
+  await w.tracker.sync();
+  assert.deepEqual(w.messages, []);
+  w.checks[0].isRequired = true;
+  w.news.length = 0;
+  w.state.logStatus = 404;
+  await w.tracker.sync();
+  assert.match(w.messages[0], /unavailable/);
+  w.checks[0] = w.check("test", null);
+  await w.tracker.sync();
+  w.checks[0] = w.check("test", "FAILURE");
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 1);
+  assert.equal(w.calls.filter((x) => x.endsWith("/logs")).length, 1);
+  assert.equal(w.news.length, 0);
+  w.advance(10 * 60_000);
+  await w.tracker.sync();
+  await w.restart().sync();
+  assert.equal(w.news.length, 1);
+  assert.match(JSON.stringify(w.news[0]), /10 minutes/);
+});
+
+test("CI push: paused boats wait, undeliverable news goes to the coordinator, a reused name is not the owner", async () => {
+  const w = ciWorld();
+  w.state.held = true;
+  await w.tracker.sync();
+  assert.deepEqual(w.messages, []);
+  w.state.held = false;
+  w.state.refuse = true;
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.equal(w.news.length, 1);
+  const reused = ciWorld();
+  reused.b.id = "bx_replacement";
+  reused.state.branchHead = "unrelated";
+  await reused.tracker.sync();
+  assert.deepEqual(reused.messages, []);
+  assert.equal(reused.news.length, 1);
+});
+
+test("CI push: one hour of 15-second passes on the same open pull, off vs on, including a failure", async () => {
+  for (const enabled of [false, true]) {
+    const w = ciWorld(enabled);
+    for (let i = 0; i < 240; i++) {
+      await w.tracker.sync();
+      w.advance(15_000);
+    }
+    assert.equal(w.calls.length, enabled ? 961 : 960);
+    assert.equal(w.calls.filter((x) => x.endsWith("/logs")).length, enabled ? 1 : 0);
+    assert.equal(w.messages.length, enabled ? 2 : 0, "one failure and one slow job");
+    if (!enabled) assert.deepEqual(w.news.map((n) => n.what), ["failing"]);
+  }
+  const off = ciWorld(false, true);
+  await settle(off);
+  assert.equal(off.work.list().length + off.calls.length + off.messages.length, 0);
+});
+
+test("CI push: no log or rerun from a third party posing as Actions; slow optional checks still hold up all-green", async () => {
+  const w = ciWorld();
+  w.checks[0].checkSuite.app.slug = "something-else";
+  w.checks[1] = w.check("coverage", null, false, 35 * 60_000);
+  await w.tracker.sync();
+  assert.equal(w.calls.filter((s) => s.endsWith("/logs")).length, 0);
+  assert.doesNotMatch(w.messages[0], /gh run rerun/);
+  assert.match(w.messages[0], /coverage.*30 minutes/);
+});
+
+test("CI push: a fresh proof is needed after a missing pull, and required review wakes the coordinator even with auto-merge", async () => {
+  const w = ciWorld();
+  w.state.held = true;
+  await w.tracker.sync();
+  w.state.held = false;
+  w.state.missing = true;
+  await w.tracker.sync();
+  assert.deepEqual(w.messages, []);
+  w.state.missing = false;
+  w.state.auto = true;
+  w.state.merge = "BLOCKED";
+  w.state.decision = "REVIEW_REQUIRED";
+  w.checks.splice(0, 2, w.check("test", "SUCCESS"));
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.equal(w.news.filter((n) => n.what === "attention").length, 1);
+});
+
+test("CI push: a GraphQL rate limit in a 200 pauses GraphQL but not REST until the reset", async () => {
+  const w = ciWorld();
+  w.state.rateLimited = true;
+  await w.tracker.sync();
+  const first = w.calls.length;
+  await w.tracker.sync();
+  assert.ok(w.calls.length > first);
+  assert.equal(w.calls.filter((p) => p === "/graphql").length, 1);
+  w.advance(62_000);
+  w.state.rateLimited = false;
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 1);
+});
+
+test("CI push: after the worker vanishes an outstanding failure still reaches its coordinator across restart", async () => {
+  const w = ciWorld();
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 1);
+  w.state.gone = true;
+  const again = w.restart();
+  await again.sync();
+  await again.sync();
+  assert.equal(w.news.length, 1);
+});
+
+test("CI push: an existing PR with a fresh commit by the --task boat is its own even mid-turn", async () => {
+  const w = ciWorld(true, true);
+  w.state.existing = w.state.working = w.state.named = true;
+  await settle(w);
+  assert.equal(w.messages.length, 1);
+  assert.match(w.messages[0], /test.*failed/);
+  assert.equal(w.work.list().length, 0);
+});
+
+test("CI push: a link during a turn triggers one branch lookup, not a poll for each unowned branch", async () => {
+  const w = ciWorld(true, true);
+  w.state.branchHead = "unrelated";
+  w.state.working = w.state.named = true;
+  await settle(w);
+  for (let i = 0; i < 4; i++) await w.tracker.sync();
+  assert.equal(w.calls.length, 1);
+  assert.equal(w.messages.length, 0);
+});
+
+test("CI push: a missing read does not hand back a failure its owner is handling", async () => {
+  const w = ciWorld();
+  await w.tracker.sync();
+  w.state.missing = true;
+  await w.tracker.sync();
+  assert.equal(w.news.length, 0);
+});
+
+test("CI push: a second required check is its own event, not a second coordinator wake after the boat leaves", async () => {
+  const w = ciWorld();
+  await w.tracker.sync();
+  w.checks[1] = w.check("build", "FAILURE");
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 2);
+  w.state.gone = true;
+  await w.tracker.sync();
+  await w.restart().sync();
+  assert.equal(w.news.length, 1);
+});
+
+test("CI push: the first idle pass discovers the PR, with no second poll or command from the boat", async () => {
+  const w = ciWorld(true, true);
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 1);
+  assert.equal(w.calls.length, 5, "branch, check runs, rollup, reviews, log");
+  assert.ok(!JSON.stringify(w.work.list()).includes("line-50"));
+});
+
+test("CI push: the usual sweep can recover a missed branch read for an itemless lane without re-reading GitHub", async () => {
+  const w = ciWorld(true, true);
+  w.state.working = true;
+  await w.tracker.sync();
+  await w.tracker.sweep();
+  assert.equal(w.calls.length, 0);
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 1);
+  await w.tracker.sweep();
+  assert.equal(w.calls.length, 5);
+});
+
+test("CI push: GraphQL transport and field failures leave REST failure and review news intact", async () => {
+  for (const error of ["502", "401", "access", "anonymous"]) {
+    const w = ciWorld();
+    w.state.graphError = error;
+    await w.tracker.sync();
+    await w.tracker.sync();
+    assert.deepEqual(w.news.map((n) => n.what), ["failing"]);
+    assert.equal(w.messages.length, 0);
+    w.state.review = true;
+    await w.tracker.sync();
+    assert.equal(w.news.at(-1)?.what, "review");
+    assert.equal(w.messages.length, 1);
+    assert.match(w.messages[0], /review comments/);
+  }
+});
+
+test("CI push: early green does not claim the real pass before required contexts and suites finish", async () => {
+  const w = ciWorld();
+  w.checks.splice(0, 2, w.check("changes", "SUCCESS"));
+  w.state.merge = "BLOCKED";
+  await w.tracker.sync();
+  assert.equal(w.messages.length + w.news.length, 0);
+  w.state.merge = "CLEAN";
+  await w.tracker.sync();
+  assert.equal(w.messages.length + w.news.length, 0, "required test has not registered");
+  w.checks.push(w.check("test", "SUCCESS"));
+  w.state.suite = "IN_PROGRESS";
+  await w.tracker.sync();
+  assert.equal(w.messages.length + w.news.length, 0);
+  w.state.suite = "COMPLETED";
+  w.advance(61_000);
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 1);
+  assert.match(w.messages[0], /all checks passed/);
+});
+
+test("CI push: a newer green job supersedes a cancelled one in either order", () => {
+  const w = ciWorld();
+  const old = w.check("test", "CANCELLED", true, 60_000);
+  const latest = w.check("test", "SUCCESS");
+  latest.detailsUrl = old.detailsUrl.replace("98765432101", "98765432102");
+  for (const nodes of [[old, latest], [latest, old]]) {
+    const snapshot = ciSnapshot(pr(9, "open", { head: "abc" }), { data: { repository: { pullRequest: {
+      headRefOid: "abc", mergeStateStatus: "CLEAN",
+      statusCheckRollup: { state: "SUCCESS", commit: { checkSuites: { nodes: [{ id: "ci", status: "COMPLETED" }], pageInfo: { hasNextPage: false } } }, contexts: { nodes: nodes as any, pageInfo: { hasNextPage: false } } },
+    } } } });
+    assert.equal(snapshot.checks, "green");
+    assert.deepEqual(snapshot.ci?.jobs, []);
+  }
+});
+
+test("CI push: a flaky job waits for run completion and a new attempt on the same head may fail again", async () => {
+  const w = ciWorld();
+  w.checks[0].checkSuite.status = "IN_PROGRESS";
+  await w.tracker.sync();
+  assert.match(w.messages[0], /unrelated.*end your turn/i);
+  assert.doesNotMatch(w.messages[0], /gh run rerun/);
+  w.checks[0].checkSuite.status = "COMPLETED";
+  w.advance(61_000);
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.match(w.messages[1], /gh run rerun 12345678901 --failed/);
+  w.checks[0] = w.check("test", null);
+  await w.tracker.sync();
+  w.checks[0] = { ...w.check("test", "FAILURE"), id: "retry", detailsUrl: w.checks[0].detailsUrl.replace("98765432101", "98765432102") };
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 3);
+  assert.match(w.messages[2], /98765432102/);
+});
+
+test("CI push: null rollup, queued, optional-only failure and an untracked idle link cannot wait forever", async () => {
+  for (const cause of ["empty", "queued", "optional", "link"]) {
+    const w = ciWorld(true, cause === "link");
+    if (cause === "empty") w.state.empty = true;
+    if (cause === "queued") w.checks.splice(0, 2, { ...w.check("test", null), status: "QUEUED" });
+    if (cause === "optional") w.checks.splice(0, 2, w.check("test", "SUCCESS"), w.check("extra", "FAILURE", false));
+    if (cause === "link") { w.state.branchHead = "other"; w.state.named = true; }
+    await w.tracker.sync();
+    w.advance(60 * 60_000);
+    await w.tracker.sync();
+    await w.restart().sync();
+    assert.equal(w.messages.length, 1, cause);
+    assert.match(w.messages[0], /no result|not tracking/i);
+    assert.ok(w.news.some((n) => n.what === "attention"));
+  }
+});
+
+test("CI push: a burst is one delivery, review comments arrive separately even when reviewDecision did not change", async () => {
+  const w = ciWorld();
+  w.checks[1] = w.check("build", "FAILURE");
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 1);
+  assert.match(w.messages[0], /test.*failed/);
+  assert.match(w.messages[0], /build.*failed/);
+  w.state.review = true;
+  w.state.reviewState = "COMMENTED";
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 2);
+  assert.match(w.messages[1], /reviewer.*review comments/i);
+});
+
+test("CI push: running workers keep their launch choice and a config mismatch is visible", async () => {
+  const old = ciWorld();
+  delete old.b.pushCi;
+  await old.tracker.sync();
+  assert.equal(old.messages.length, 0);
+  assert.equal(old.news[0]?.what, "failing");
+  assert.match(old.warnings.join(" "), /launch/i);
+  const pinned = ciWorld();
+  delete pinned.fleet.config.pushCi;
+  await pinned.tracker.sync();
+  assert.equal(pinned.messages.length, 1);
+  assert.match(pinned.warnings.join(" "), /launch/i);
+});
+
+test("CI push: tracker-only records stay out of the plan and disappear with the sandbox", async () => {
+  const w = ciWorld(true, true);
+  await w.tracker.sync();
+  assert.deepEqual(w.work.list(), []);
+  assert.equal(w.work.list({ includeCi: true }).length, 1);
+  w.state.gone = true;
+  await w.tracker.sync();
+  assert.equal(w.work.list({ includeCi: true }).length, 0);
+});
+
+test("CI push: PEM redaction starts before the 40-line tail; queued external status has no running clock", async () => {
+  const line = "sensitivefragment";
+  const marker = "PRIVATE" + " KEY";
+  const tail = await logTail(new Response(["-----BEGIN " + marker + "-----", ...Array(60).fill(line), "-----END " + marker + "-----", "failure detail"].join("\n")));
+  assert.doesNotMatch(tail, /sensitivefragment/);
+  assert.match(tail, /failure detail/);
+  const w = ciWorld();
+  w.checks.splice(0, 2, { __typename: "StatusContext", state: "PENDING", createdAt: ago(3_600_000), context: "ext", isRequired: true } as any);
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 0);
+});
+
+test("CI push: ten unchanged PRs for one hour, billed REST vs conditional 304 and GraphQL points", async () => {
+  for (const enabled of [false, true]) {
+    const cost = { rest: 0, unchanged: 0, graphql: 0 };
+    const reader = githubReader(async () => "t", (async (url: string, init: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === "/graphql") {
+        cost.graphql++;
+        const { number } = JSON.parse(String(init.body)).variables;
+        return Response.json({ data: { rateLimit: { cost: 1 }, repository: { pullRequest: {
+          headRefOid: "h" + number, mergeStateStatus: "CLEAN", reviewDecision: "APPROVED",
+          statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [{ __typename: "CheckRun", name: "test", checkSuite: { id: "ci", status: "COMPLETED" }, isRequired: true, status: "COMPLETED", conclusion: "SUCCESS" }], pageInfo: { hasNextPage: false } },
+            commit: { checkSuites: { nodes: [{ id: "ci", status: "COMPLETED" }], pageInfo: { hasNextPage: false } } } },
+        } } } });
+      }
+      if (new Headers(init.headers).get("if-none-match") === '"unchanged"') {
+        cost.unchanged++;
+        return new Response(null, { status: 304 });
+      }
+      cost.rest++;
+      const number = Number(path.split("/").at(-1));
+      const body = path.endsWith("/reviews") ? [] : path.endsWith("/status") ? { statuses: [] }
+        : path.endsWith("/check-runs") ? { check_runs: [{ status: "completed", conclusion: "success", name: "test" }] }
+        : { html_url: pr(number, "open").url, state: "open", number, head: { ref: "feat", sha: "h" + number } };
+      return Response.json(body, { headers: { etag: '"unchanged"' } });
+    }) as typeof fetch);
+    for (let tick = 0; tick < 240; tick++) {
+      for (let number = 1; number <= 10; number++) assert.equal((await reader.pull("o/r", number, enabled))?.checks, "green");
+    }
+    assert.deepEqual(cost, enabled ? { rest: 40, unchanged: 9550, graphql: 10 } : { rest: 40, unchanged: 9560, graphql: 0 });
+  }
+});
+
+async function watchHour(w: ReturnType<typeof ciWorld>, beforeTick?: (tick: number) => void) {
+  for (let tick = 0; tick < 240; tick++) {
+    beforeTick?.(tick);
+    await w.tracker.sync();
+    w.advance(15_000);
+  }
+  assert.equal(w.cost.rest + w.cost.unchanged + w.cost.graphql, w.calls.length);
+}
+
+for (const decision of ["REVIEW_REQUIRED", null]) {
+  test(`CI push: BLOCKED with ${decision ?? "no review decision"} gives one CI pass and one human handoff`, async () => {
+    const w = ciWorld();
+    w.state.merge = "BLOCKED";
+    w.state.decision = decision;
+    w.state.auto = true;
+    w.checks.splice(0, 2, w.check("test", "SUCCESS"));
+    await watchHour(w);
+    assert.equal(w.messages.length, 1);
+    assert.match(w.messages[0], /all checks passed/);
+    assert.deepEqual(w.news.map((n) => n.what), ["attention"]);
+    assert.ok(w.news[0].what === "attention");
+    assert.match(w.news[0].reason, /checks passed; needs a person/);
+    assert.deepEqual(w.cost, { rest: 4, unchanged: 955, graphql: 1 });
+  });
+}
+
+test("CI push: a ruleset-only BLOCKED base waits for its missing check, then passes and hands off once", async () => {
+  const w = ciWorld();
+  w.state.merge = "BLOCKED";
+  w.state.decision = w.state.contextRequired = null;
+  w.state.ruleChecks = ["code"];
+  w.checks.splice(0, 2, w.check("paths", "SUCCESS", false));
+  w.state.suiteId = "workflow";
+  w.state.suite = "QUEUED";
+  await w.tracker.sync();
+  assert.equal(w.work.get(w.item!.id)?.pr?.checks, "pending");
+  assert.equal(w.messages.length + w.news.length, 0);
+  const code = w.check("code", "SUCCESS");
+  code.checkSuite.id = "workflow";
+  w.checks.push(code);
+  w.state.suite = "COMPLETED";
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 1);
+  assert.match(w.messages[0], /all checks passed/);
+  assert.equal(w.news.length, 1);
+  assert.ok(w.news[0].what === "attention");
+  assert.match(w.news[0].reason, /checks passed; needs a person/);
+  assert.deepEqual(w.cost, { rest: 5, unchanged: 5, graphql: 2 });
+});
+
+test("CI push: classic protection and all applicable rulesets must agree before passing", async () => {
+  const w = ciWorld();
+  w.state.merge = "BLOCKED";
+  w.state.decision = "REVIEW_REQUIRED";
+  w.state.ruleChecks = ["build", "code"];
+  w.checks.splice(0, 2, w.check("test", "SUCCESS"), w.check("build", "SUCCESS"), w.check("code", "SUCCESS", false));
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 0, "an optional namesake is not the required job");
+  w.checks[2].isRequired = true;
+  w.checks.shift();
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 0, "classic protection still requires test");
+  w.checks.push(w.check("test", "SUCCESS"));
+  await w.tracker.sync();
+  assert.match(w.messages[0], /all checks passed/);
+});
+
+test("CI push: unreadable rules on BLOCKED need a review decision and every suite registered", async () => {
+  for (const cause of ["no decision", "approved", "empty suite", "partial rules", "review", "field error"]) {
+    const w = ciWorld();
+    w.state.merge = "BLOCKED";
+    w.state.contextRequired = null;
+    w.state.ruleChecks = null;
+    w.state.decision = "REVIEW_REQUIRED";
+    w.checks.splice(0, 2, w.check("test", "SUCCESS"));
+    if (cause === "no decision") w.state.decision = null;
+    if (cause === "approved") w.state.decision = "APPROVED";
+    if (cause === "empty suite") { w.state.suite = "QUEUED"; w.state.suiteId = "unknown"; }
+    if (cause === "partial rules") { w.state.ruleChecks = []; w.state.partialRules = true; w.state.decision = null; }
+    if (cause === "field error") w.state.ruleError = true;
+    await w.tracker.sync();
+    await w.tracker.sync();
+    const pass = cause === "review" || cause === "field error";
+    assert.equal(w.work.get(w.item!.id)?.pr?.checks, pass ? "green" : "pending", cause);
+    assert.equal(w.messages.length, pass ? 1 : 0, cause);
+    assert.equal(w.news.length, pass ? 1 : 0, cause);
+    if (pass) assert.match(w.messages[0], /all checks passed/);
+  }
+});
+
+test("CI push: incomplete rules keep DRAFT, DIRTY and CLEAN pending until every suite registers", async () => {
+  for (const merge of ["DRAFT", "DIRTY", "CLEAN"]) {
+    for (const cause of ["field error", "second page"]) {
+      const w = ciWorld();
+      w.state.merge = merge;
+      w.state.draft = merge === "DRAFT";
+      w.state.ruleError = cause === "field error";
+      w.state.partialRules = cause === "second page";
+      w.checks.splice(0, 2, w.check("test", "SUCCESS"));
+      w.state.suiteId = "late";
+      w.state.suite = "QUEUED";
+      await w.tracker.sync();
+      assert.equal(w.work.get(w.item!.id)?.pr?.checks, "pending", merge + ": " + cause);
+      assert.equal(w.messages.length + w.news.length, 0);
+
+      const late = w.check("late", "SUCCESS");
+      late.checkSuite.id = "late";
+      w.checks.push(late);
+      w.state.suite = "COMPLETED";
+      await w.tracker.sync();
+      assert.equal(w.messages.length, 1);
+      assert.match(w.messages[0], /all checks passed/);
+    }
+  }
+});
+
+test("CI push: workflow, analysis and unknown rules keep BLOCKED pending with an empty suite", async () => {
+  for (const type of [
+    "WORKFLOWS", "REQUIRED_WORKFLOW_STATUS_CHECKS", "CODE_SCANNING", "CODE_QUALITY",
+    "LICENSE_COMPLIANCE_SCANNING", "SECRET_SCANNING", "REQUIRED_DEPLOYMENTS", "MERGE_QUEUE",
+    "CODE_COVERAGE", "UNKNOWN", "FUTURE_GATE",
+  ]) {
+    const w = ciWorld();
+    w.state.merge = "BLOCKED";
+    w.state.decision = "REVIEW_REQUIRED";
+    w.state.contextRequired = null;
+    w.state.otherRules.push(type);
+    w.checks.splice(0, 2, w.check("paths", "SUCCESS", false));
+    w.state.suiteId = "late";
+    w.state.suite = "QUEUED";
+    await w.tracker.sync();
+    assert.equal(w.work.get(w.item!.id)?.pr?.checks, "pending", type);
+    assert.equal(w.messages.length + w.news.length, 0, type);
+  }
+});
+
+test("CI push: a returned rule naming a check that never registers gets one 45-minute alarm", async () => {
+  const w = ciWorld();
+  w.state.contextRequired = null;
+  w.state.ruleChecks = ["missing"];
+  w.checks.splice(0, 2, w.check("paths", "SUCCESS", false));
+  await watchHour(w, (tick) => {
+    if (tick === 180) assert.equal(w.messages.length, 0);
+    if (tick === 181) assert.equal(w.messages.length, 1);
+  });
+  assert.equal(w.messages.length, 1);
+  assert.match(w.messages[0], /no result after 45 minutes/);
+  assert.deepEqual(w.news.map((n) => n.what), ["attention"]);
+  assert.equal(w.cost.graphql, 1);
+});
+
+test("CI push: retargeting the same head rechecks the base branch rules", async () => {
+  const w = ciWorld();
+  w.state.contextRequired = null;
+  w.state.merge = "BLOCKED";
+  w.state.ruleChecks = ["code"];
+  w.checks.splice(0, 2, w.check("test", "SUCCESS"));
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 0);
+  w.state.base = "release";
+  w.state.ruleChecks = ["test"];
+  await w.tracker.sync();
+  assert.match(w.messages[0], /all checks passed/);
+  assert.equal(w.cost.graphql, 2);
+});
+
+test("CI push: empty QUEUED suites on drafts and protected heads cost one rollup in an hour", async () => {
+  for (const draft of [true, false]) {
+    const w = ciWorld();
+    w.checks.splice(0, 2, w.check("test", "SUCCESS"));
+    w.state.draft = draft;
+    w.state.merge = draft ? "DRAFT" : "BLOCKED";
+    w.state.suite = "QUEUED";
+    w.state.suiteId = draft ? "unused-app" : "unused-actions";
+    await watchHour(w);
+    assert.deepEqual(w.cost, { rest: 4, unchanged: 955, graphql: 1 });
+    assert.equal(w.messages.length, 1);
+    assert.match(w.messages[0], /all checks passed/);
+    assert.equal(w.news.length, draft ? 0 : 1);
+  }
+});
+
+test("CI push: unchanged suite and merge gates stop after three retries; a changed check revives them", async () => {
+  for (const gate of ["QUEUED", "IN_PROGRESS", "UNKNOWN", "failed run"]) {
+    const w = ciWorld();
+    const failed = gate === "failed run";
+    w.checks.splice(0, 2, w.check("test", failed ? "FAILURE" : "SUCCESS"));
+    if (gate === "UNKNOWN") w.state.merge = gate;
+    else w.state.suite = w.checks[0].checkSuite.status = failed ? "IN_PROGRESS" : gate;
+    await watchHour(w);
+    assert.deepEqual(w.cost, { rest: failed ? 5 : 4, unchanged: 952, graphql: 4 }, gate);
+    assert.equal(w.messages.length, 1);
+    assert.match(w.messages[0], failed ? /failed/ : /no result/);
+    if (failed) assert.deepEqual(w.news, []);
+    w.state.suite = "COMPLETED";
+    w.state.merge = "CLEAN";
+    w.checks[0] = { ...w.check("test", "SUCCESS"), id: "retry" };
+    await w.tracker.sync();
+    assert.match(w.messages[1], /all checks passed/);
+  }
+});
+
+test("CI push: persistent GraphQL errors back off, REST continues, success resets the delay", async () => {
+  for (const error of ["502", "401", "access", "stale", "rate limit"]) {
+    const w = ciWorld();
+    w.checks.splice(0, 2, w.check("test", "SUCCESS"));
+    if (error === "rate limit") w.state.rateLimited = true;
+    else w.state.graphError = error;
+    await watchHour(w);
+    assert.deepEqual(w.cost, { rest: 4, unchanged: 949, graphql: 7 }, error);
+    assert.equal(w.calls.filter((p) => p.endsWith("/status")).length, 233);
+    w.state.rateLimited = false;
+    w.state.graphError = "";
+    w.advance(60_000);
+    await w.tracker.sync();
+    assert.match(w.messages.at(-1)!, /all checks passed/);
+    w.state.graphError = "502";
+    w.checks.push(w.check("extra", null));
+    await w.tracker.sync();
+    w.advance(60_000);
+    await w.tracker.sync();
+    assert.equal(w.cost.graphql, 10);
+  }
+});
+
+test("CI push: no ten-minute escalation while a failed head is still running", async () => {
+  const w = ciWorld();
+  await watchHour(w);
+  assert.equal(w.messages.length, 2, "failure and slow check still reach the worker");
+  assert.deepEqual(w.news, []);
+  w.checks[1] = w.check("build", "SUCCESS");
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.equal(w.news.length, 1);
+  assert.match(JSON.stringify(w.news), /10 minutes/);
+});
+
+test("CI push: two hours queued in another suite do not suppress the ten-minute failure alert", async () => {
+  for (const status of ["QUEUED", "IN_PROGRESS", "superseded"]) {
+    const w = ciWorld();
+    w.state.suiteId = w.checks[1].checkSuite.id = "offline-runner";
+    w.state.suite = w.checks[1].checkSuite.status = status === "superseded" ? "IN_PROGRESS" : status;
+    w.checks[1].status = "QUEUED";
+    w.checks[1].detailsUrl = w.checks[1].detailsUrl.replace("12345678901", "12345678902");
+    if (status === "superseded") {
+      w.checks[1].name = "test";
+      w.checks[1].detailsUrl = w.checks[1].detailsUrl.replace("98765432101", "98765432100");
+    }
+    await watchHour(w, (tick) => {
+      if (tick === 40) assert.equal(w.news.length, 0);
+      if (tick === 41) assert.equal(w.news.length, 1, status);
+    });
+    await watchHour(w);
+    assert.equal(w.messages.length, 1);
+    assert.equal(w.news.length, 1);
+    assert.ok(w.news[0].what === "attention");
+    assert.match(w.news[0].reason, /test still failed.*10 minutes/);
+    assert.deepEqual(w.cost, { rest: 5, unchanged: 1915, graphql: 1 });
+  }
+});
+
+test("CI push: a different active suite can finish without changing the failed head's check list", async () => {
+  const w = ciWorld();
+  w.checks[0].checkSuite.id = "finished";
+  w.checks[1] = w.check("build", "SUCCESS");
+  w.state.suite = w.checks[1].checkSuite.status = "IN_PROGRESS";
+  await w.tracker.sync();
+  w.advance(10 * 60_000);
+  await w.tracker.sync();
+  assert.deepEqual(w.news, []);
+  w.state.suite = w.checks[1].checkSuite.status = "COMPLETED";
+  w.advance(2 * 60_000);
+  await w.tracker.sync();
+  assert.equal(w.news.length, 1);
+});
+
+test("CI push: run-finished notice gives the worker ten minutes to retry before escalating", async () => {
+  const w = ciWorld();
+  w.checks[0].checkSuite.status = "IN_PROGRESS";
+  await w.tracker.sync();
+  w.advance(12 * 60_000);
+  await w.tracker.sync();
+  assert.deepEqual(w.news, []);
+  w.checks[0].checkSuite.status = "COMPLETED";
+  w.checks[1] = w.check("build", "SUCCESS");
+  await w.tracker.sync();
+  assert.match(w.messages[1], /run .* finished/);
+  assert.deepEqual(w.news, []);
+  w.advance(10 * 60_000);
+  await w.tracker.sync();
+  assert.equal(w.news.length, 1);
+});
+
+test("CI push: one PR-hour at rest, mid-run and with changing jobs pays for changes, not ticks", async () => {
+  for (const mode of ["green", "running", "changing", "missing", "partial", "queued job", "empty", "unstable", "external", "anonymous"]) {
+    const w = ciWorld();
+    w.checks.splice(0, 2, w.check("test", mode === "running" || mode === "changing" || mode === "queued job" ? null : "SUCCESS"));
+    if (mode === "missing") w.state.contextRequired = "deploy";
+    if (mode === "partial") w.state.partial = true;
+    if (mode === "queued job") w.checks[0].status = "QUEUED";
+    if (mode === "empty") w.state.empty = true;
+    if (mode === "unstable") w.state.merge = "UNSTABLE";
+    if (mode === "external") w.state.external = true;
+    if (mode === "anonymous") w.state.graphError = "anonymous";
+    await watchHour(w, (tick) => {
+      if (mode === "changing" && tick && tick % 20 === 0) {
+        w.checks[w.checks.length - 1] = w.check(w.checks.at(-1)!.name, "SUCCESS");
+        if (tick < 220) w.checks.push(w.check("job-" + tick, null));
+      }
+    });
+    const changes = mode === "changing" ? 11 : 0;
+    const graphql = mode === "anonymous" ? 0 : mode === "external" ? 2 : 1 + changes;
+    const rest = mode === "anonymous" ? 960 : 4 + changes;
+    assert.deepEqual(w.cost, { rest, unchanged: 960 - rest - graphql, graphql }, mode);
+    if (mode === "green") {
+      Object.assign(w.cost, { rest: 0, unchanged: 0, graphql: 0 });
+      w.calls.length = 0;
+      await watchHour(w);
+      assert.deepEqual(w.cost, { rest: 0, unchanged: 960, graphql: 0 });
+    }
+  }
+});
+
+test("CI push: an outage with no failing check still has a four-call budget and gives the coordinator the next status read", async () => {
+  const w = ciWorld();
+  w.state.graphError = "502";
+  w.checks.splice(0, 2, w.check("test", "SUCCESS"));
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.equal(w.calls.length, 8);
+  assert.ok(w.calls.includes("/repos/o/r/commits/abc/status"));
+  assert.equal(w.messages.length, 0);
+});
+
+test("CI push: a PEM header past the line cap across chunks still hides body lines", async () => {
+  const marker = "PRIVATE" + " KEY";
+  const chunks = ["x".repeat(1200) + "-----BEGIN ", marker + "-----\nbody-outside-window\n-----END " + marker + "-----\nordinary"];
+  const result = await logTail(new Response(new ReadableStream({
+    start(c) { for (const part of chunks) c.enqueue(new TextEncoder().encode(part)); c.close(); },
+  })));
+  assert.doesNotMatch(result, /body-outside-window/);
+  assert.match(result, /ordinary/);
+});
+
+test("CI push: a new workflow run is a new failure even on the same head and name", async () => {
+  const w = ciWorld();
+  await w.tracker.sync();
+  w.checks[0] = w.check("test", null);
+  await w.tracker.sync();
+  w.checks[0] = w.check("test", "FAILURE");
+  w.checks[0].detailsUrl = w.checks[0].detailsUrl.replace("12345678901", "12345678902");
+  await w.tracker.sync();
+  await w.tracker.sync();
+  assert.equal(w.messages.length, 2);
+  assert.match(w.messages[1], /12345678902/);
 });

@@ -864,3 +864,34 @@ test("a cloud coordinator's tool calls the dropped live stream missed are read b
     "the call the stream showed is not repeated",
   );
 });
+
+test("a cloud coordinator itself never gets the worker CI rule", async (t) => {
+  const fake = fakeCloudBoat();
+  const p = await openUi(fake);
+  t.after(() => p.ui.close());
+  p.fleet.config.pushCi = { boats: ["coord-test"] };
+  const coord = new CloudCoordinator(p.fleet, "test", { boat: "coord-test", harness: "claude" });
+  await coord.start();
+  for (const file of fake.createdRequests[0].files.filter((f: any) => f.path.endsWith(".md"))) assert.doesNotMatch(file.content, /wait-pr.sh|gh run rerun/);
+  for await (const _ of coord.send("Hello")) { /* drain the streamed turn */ }
+  assert.equal(fake.prompts[0].body.prompt, "Hello");
+});
+
+test("CI push: options updates a running cloud launcher's worker selectors without touching the coordinator's own rules", async (t) => {
+  const fake = fakeCloudBoat();
+  const p = await openUi(fake);
+  t.after(() => p.ui.close());
+  const { id, cloud } = (await p.post("/api/coordinators", { mode: "cloud", sync: true })).body.created;
+  const home = mkdtempSync(join(tmpdir(), "flotilla-live-ci-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  for (const enabled of [true, false]) {
+    const changed = await p.post("/api/options/push-ci", { enabled, coordinator: id });
+    assert.equal(changed.status, 200);
+    const last = fake.commands.at(-1)!;
+    assert.equal(last.id, cloud.sandboxId);
+    assert.match(last.command, /push-ci.json/);
+    execFileSync("bash", ["-ec", last.command], { env: { PATH: process.env.PATH, HOME: home } });
+    const policy = JSON.parse(readFileSync(join(home, ".flotilla/push-ci.json"), "utf8"));
+    assert.equal(Boolean(policy.coordinators?.includes(id)), enabled);
+  }
+});

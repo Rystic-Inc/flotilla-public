@@ -6,7 +6,7 @@ import { asActor } from "../audit.ts";
 import { NAME_RE, type BoatInfo, type Fleet } from "../fleet.ts";
 import { z } from "zod";
 import { senderOf, type FleetTool } from "../tools.ts";
-import { BoatError, isTransient, type AgentEvent } from "../boat.ts";
+import { BoatError, isTransient, pause, type AgentEvent } from "../boat.ts";
 import { rememberSecret } from "../redact.ts";
 import { FLOTILLA, joinSenders } from "../senders.ts";
 import type { RelayHub, RelayMessage } from "./hub.ts";
@@ -114,6 +114,8 @@ const span = (ms: number) => (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000)
 
 /** One relay delivery as it was first written, and how many times it has been sent again. */
 export interface Item {
+  /** A CI note, including a replay, must not go to a reused name. */
+  expectedId?: string;
   text: string;
   tries: number;
   /** Who it is from, as the boat's feed names them: the boats whose messages it carries, or Flotilla for its own note. */
@@ -273,13 +275,13 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
   };
 
   /** Sends the batch and Flotilla's notes, with what the last turn dropped put back in front of them; the last turn's record is cleared once this is out. */
-  const send = async (to: string, batch: RelayMessage[], ended: Settled, notes: string[] = []) => {
+  const send = async (to: string, batch: RelayMessage[], ended: Settled, notes: string[] = [], sandboxId?: string) => {
     const l = lane(to);
     const carried = ended.lost.flatMap((s) => s.items).map((i) => ({ ...i, tries: i.tries + 1 }));
     const resend = carried.filter((i) => i.tries <= RESEND_LIMIT);
     const given = carried.length - resend.length;
     const fresh = [
-      ...notes.map((text) => ({ text, tries: 0, from: FLOTILLA })),
+      ...notes.map((text) => ({ text, tries: 0, from: FLOTILLA, ...(sandboxId ? { expectedId: sandboxId } : {}) })),
       ...(batch.length ? [{ text: batch.length === 1 ? relayDelivery(batch[0]) : relayBatchDelivery(batch), tries: 0, from: froms(batch) }] : []),
     ];
     const items = [...resend, ...fresh];
@@ -290,7 +292,8 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
       trying(to, batch, text);
       // A new turn checks for itself whether the conversation is stuck, unless settle just did.
       const sender = joinSenders([...(resend.length || ended.stuck ? [FLOTILLA] : []), ...items.map((i) => i.from)].flatMap((f) => f?.split(", ") ?? []));
-      const r = await fleet.tell(to, text, { checked: ended.checked, sender });
+      const expectedId = items.find((i) => i.expectedId)?.expectedId;
+      const r = await fleet.tell(to, text, { checked: ended.checked, sender, ...(expectedId ? { expectedId } : {}) });
       if (batch.length) {
         finish(to, batch);
         persist();
@@ -559,6 +562,7 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
   /** Stops pacing and watching; what is still waiting, the rate limit's queue too, is handed over now rather than lost. */
   const stop = () => {
     stopped = true;
+    delete fleet.hooks.ciNote;
     for (const [to, l] of lanes) {
       clearTimeout(l.timer);
       clearTimeout(l.watch);
@@ -577,6 +581,21 @@ function makeDeliverer(fleet: Fleet, inbox: RelayMessage[], prefix: string, now:
   const start = (logTo: (line: string) => void) => {
     log = logTo;
     stopped = false;
+    // The same lane, spacing, turn watch, interrupt and bounded replay as mailbox
+    // deliveries. Report a refused initial send to the tracker for escalation.
+    fleet.hooks.ciNote = (to, id, text) => new Promise<void>((resolve, reject) => {
+      serially(to, async () => {
+        try {
+          const gap = lane(to).lastAt + timing.spacingMs - now();
+          if (gap > 0) await pause(gap);
+          if (stopped) throw new Error("bridge stopped");
+          await send(to, [], await settle(to), [text], id);
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
     for (const [to, l] of lanes) {
       if (l.held.length) release(to);
       if (l.waiting.length || l.notes.length) flush(to);

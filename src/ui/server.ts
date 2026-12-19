@@ -276,6 +276,8 @@ export function prNewsLine(item: Pick<WorkItem, "id" | "title">, news: PrNews): 
       return `${head} merged (${news.pr.url})`;
     case "closed":
       return `${head} closed without merging (${news.pr.url})`;
+    case "attention":
+      return `${head}: ${plain(news.reason, 200)} (${news.pr.url})`;
     case "failing":
       return `${head} has failing checks${news.checks.length ? `: ${news.checks.map((c) => plain(c)).join(", ")}` : ""} (${news.pr.url})${on}`;
     case "review": {
@@ -1411,6 +1413,7 @@ export async function serveUi(
       held: heldBoat,
     });
     const tracker = workTracker;
+    f.hooks.ciReady = () => !closing && workTracker === tracker && Boolean(f.hooks.ciNote);
     const every = opts.workSyncMs ?? WORK_SYNC_SECONDS * 1000;
     const tick = () => {
       if (closing || workTracker !== tracker) return;
@@ -2062,6 +2065,40 @@ export async function serveUi(
         return send(res, 200, { setup: await setupView(false) });
       }
       if (req.method === "GET" && path === "/api/boats") return send(res, 200, await boatsView());
+      if (req.method === "GET" && path === "/api/options/push-ci") {
+        return send(res, 200, { ready: fleet?.hooks.ciReady?.() ?? false, home: config.home, pushCi: config.pushCi });
+      }
+      if (req.method === "POST" && path === "/api/options/push-ci") {
+        const { enabled, boat, coordinator } = await readJson(req);
+        const target = boat ?? coordinator;
+        if (typeof enabled !== "boolean" || (boat !== undefined) === (coordinator !== undefined) || typeof target !== "string" || !BOAT_NAME_RE.test(target)) {
+          return send(res, 400, { error: "name one boat or coordinator and whether to enable CI delivery" });
+        }
+        const key = boat ? "boats" : "coordinators";
+        const ci = { ...config.pushCi };
+        const names = new Set(ci[key]);
+        if (enabled) names.add(target);
+        else names.delete(target);
+        if (names.size) ci[key] = [...names];
+        else delete ci[key];
+        const pushCi = Object.keys(ci).length ? ci : undefined;
+        save({ ...config, pushCi });
+        config.pushCi = pushCi;
+        // The coordinator runs its own long-lived MCP. Give it its policy for
+        // future workers too, atomically and without rewriting any credentials.
+        const missed: string[] = [];
+        for (const { info } of seats.values()) {
+          if (!info.cloud || (coordinator && info.id !== coordinator)) continue;
+          const policy = { boats: ci.boats, coordinators: ci.coordinators?.filter((id) => id === info.id) };
+          const data = Buffer.from(JSON.stringify(policy)).toString("base64");
+          const script = `set -e; mkdir -p ~/.flotilla; tmp=$(mktemp ~/.flotilla/ci.XXXXXX); echo '${data}' | base64 -d > "$tmp"; mv "$tmp" ~/.flotilla/push-ci.json`;
+          const id = info.cloud.sandboxId;
+          const result = id && fleet ? await fleet.boat.exec(id, script, 15).catch(() => undefined) : undefined;
+          if (result?.exitCode !== 0) missed.push(info.id);
+        }
+        const warning = missed.length ? ` Could not reach cloud launcher(s) ${missed.join(", ")}; repeat this command when ready.` : "";
+        return send(res, 200, { note: `CI delivery ${enabled ? "on" : "off"} for ${target} on new launches. Running boats keep their launch setting.${warning}` });
+      }
       if (req.method === "GET" && path === "/api/options") return send(res, 200, await run("fleet_options", {}));
       if (req.method === "GET" && path === "/api/catalog") return send(res, 200, await catalogView());
       if (req.method === "POST" && path === "/api/boats") {
