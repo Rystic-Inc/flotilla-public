@@ -53,6 +53,7 @@ const L = {
   depth: "flotilla.depth",
   coordinator: "flotilla.coordinator",
   role: "flotilla.role",
+  pushCi: "flotilla.pushCi",
   item: "flotilla.item",
   network: "flotilla.network",
   keyId: "flotilla.keyId",
@@ -188,6 +189,8 @@ export interface BoatInfo {
   coordinator?: string;
   /** Role of the sandbox when it is not a regular worker boat (e.g. `"coordinator"` for a cloud coordinator). */
   role?: string;
+  /** The worker received the CI rule at launch. Never inferred from a later config. */
+  pushCi?: boolean;
   /** The work item (src/work.ts) the boat is a run on; a boat a boat launched carries its launcher's. */
   item?: string;
   /** Outbound network mode the boat was launched with or updated to (`allow`, `open`, or `deny`). */
@@ -285,6 +288,8 @@ export interface BoatAttachment {
 }
 
 export interface FleetHooks {
+  /** The active bridge sends this as a watched Flotilla note. */
+  ciNote?(name: string, sandboxId: string, text: string): Promise<void>;
   onLaunch?(name: string): Promise<BoatAttachment>;
   /** Runs while the boat still exists. */
   beforeStop?(name: string): Promise<void>;
@@ -374,6 +379,7 @@ export function toInfo(s: Sandbox): BoatInfo {
     parent: l[L.parent] || undefined,
     depth: l[L.depth] ? Number(l[L.depth]) : undefined,
     coordinator: l[L.coordinator] || undefined,
+    ...(l[L.pushCi] === "1" ? { pushCi: true } : {}),
     ...(l[L.role] ? { role: l[L.role] } : {}),
     ...(l[L.item] ? { item: l[L.item] } : {}),
     network: net === "allow" || net === "open" || net === "deny" ? net : s.network?.mode === "allow" || s.network?.mode === "open" || s.network?.mode === "deny" ? s.network.mode : undefined,
@@ -398,6 +404,7 @@ function labelsOf(info: Omit<BoatInfo, "id" | "state">): Record<string, string> 
   if (info.parent) out[L.parent] = info.parent;
   if (info.depth) out[L.depth] = String(info.depth);
   if (info.coordinator) out[L.coordinator] = info.coordinator;
+  if (info.pushCi) out[L.pushCi] = "1";
   if (info.role) out[L.role] = info.role;
   if (info.item) out[L.item] = info.item;
   if (info.network) out[L.network] = info.network;
@@ -1067,6 +1074,16 @@ export class Fleet {
     return Boolean(this.env.FLOTILLA_BOAT);
   }
 
+  /** A cloud coordinator's MCP process outlives options changes. The page
+   * publishes only the worker selectors, never a second config with secrets. */
+  get workerCi(): Config["pushCi"] {
+    if (this.env.FLOTILLA_COORDINATOR && this.env.FLOTILLA_DEPTH === "0") {
+      const path = join(this.env.HOME || expandHome("~"), ".flotilla/push-ci.json");
+      if (existsSync(path)) return JSON.parse(readFileSync(path, "utf8"));
+    }
+    return this.config.pushCi;
+  }
+
   /** Why an account cannot be used right now, or undefined when its secrets are at hand. */
   accountProblem(name: string): string | undefined {
     try {
@@ -1625,7 +1642,10 @@ export class Fleet {
     const inlineBundle = bundle && bundle.content.length <= 200_000 ? bundle : undefined;
     const github = "GH_TOKEN" in directEnv;
 
+    const pushCi = !opts.rulesOverride && pushCiFor({ pushCi: this.workerCi }, { name: opts.name, coordinator, role: opts.role });
+    if (pushCi && !this.hooks.ciNote) warnings.push("CI delivery needs the Flotilla page running and tracking this fleet; this launcher cannot verify the page is running");
     const meta = {
+      ...(pushCi ? { pushCi: true } : {}),
       name: opts.name,
       agent: plan.agent,
       harness,
@@ -1689,7 +1709,7 @@ export class Fleet {
     const hasEnvFile = Boolean(shellEnv) || sims.length > 0;
     const rules = opts.rulesOverride
       ? opts.rulesOverride
-      : houseRules(opts.name, pack, [opts.extraRules, attached.rules, simulatorRules(sims)].filter(Boolean).join("\n\n"), github, extraEnv?.names.length ?? 0, Boolean(kit && (bundle || from?.source)), serviceEnv, harness, pushCiFor(this.config, meta));
+      : houseRules(opts.name, pack, [opts.extraRules, attached.rules, simulatorRules(sims)].filter(Boolean).join("\n\n"), github, extraEnv?.names.length ?? 0, Boolean(kit && (bundle || from?.source)), serviceEnv, harness, pushCi);
     const files = [
       { path: "AGENTS.md", content: rules },
       { path: "CLAUDE.md", content: rules },
@@ -1996,7 +2016,7 @@ export class Fleet {
     const resume = opts.fresh ? undefined : b.conversationId;
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
     const reset = Boolean(resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
-    if (!resume && b.role !== "coordinator") text += waitingNote(b.harness, pushCiFor(this.config, b));
+    if (!resume && b.role !== "coordinator") text += waitingNote(b.harness, b.pushCi);
     const run = await this.boat.prompt(b.id, {
       prompt: reset ? STUCK_NOTE + text : text,
       provider: b.harness,

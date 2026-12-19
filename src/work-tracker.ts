@@ -4,7 +4,7 @@
 // its branch before `fleet stop` deletes it and on the usage sweep.
 import { execFile } from "node:child_process";
 import { pushCiFor } from "./config.ts";
-import { CI_QUERY, ciEvents, ciMessage, ciSnapshot, logTail, type CiAnswer, type CiCheck } from "./ci.ts";
+import { CI_QUERY, latestByName, ciEvents, ciMessage, ciSnapshot, logTail, type CiAnswer, type CiCheck } from "./ci.ts";
 import { FLOTILLA } from "./senders.ts";
 import { quietly } from "./audit.ts";
 import { glanceFleet, type Glance } from "./checkin.ts";
@@ -193,6 +193,7 @@ type GhPull = {
   state: string;
   draft?: boolean;
   created_at?: string;
+  mergeable_state?: string;
   merged_at: string | null;
   closed_at: string | null;
   head?: { ref?: string; sha?: string };
@@ -223,14 +224,7 @@ const BAD_CONCLUSIONS = new Set(["failure", "timed_out", "cancelled", "action_re
  * cancelled because a newer one started) is judged by that newest run alone: one queued is not failing.
  */
 export function newestRuns(runs: GhCheckRuns | undefined): GhCheckRun[] {
-  const byName = new Map<string, GhCheckRun>();
-  (runs?.check_runs ?? []).forEach((r, i) => {
-    const key = r.name ?? `#${i}`;
-    const was = byName.get(key);
-    const newer = !was || (typeof r.id === "number" && typeof was.id === "number" ? r.id > was.id : (r.started_at ?? "") > (was.started_at ?? ""));
-    if (newer) byName.set(key, r);
-  });
-  return [...byName.values()];
+  return latestByName(runs?.check_runs ?? [], (r) => ({ name: r.name, id: r.id, started: r.started_at ?? undefined }));
 }
 
 /** One word for a commit's checks and statuses: failing if any failed, pending if any still run, green if all passed; none at all is undefined. Each check by its newest run. */
@@ -309,16 +303,20 @@ export interface TokenSource {
 }
 
 /**
- * Keep REST metadata with its ETag. For workers receiving CI, one authenticated
- * GraphQL rollup replaces two REST reads. All requests share the same rate-limit
- * pause, including the one-off step log (never cached).
+ * REST and GraphQL have separate budgets. REST ETags detect changes; a changed
+ * check list gets one rollup instead of the usual combined-status request.
  */
 export function githubReader(token: TokenSource, fetchImpl: typeof fetch = fetch, now: () => number = Date.now): GitHubReader {
   const cache = new Map<string, { etag: string; body: unknown }>();
   let pausedUntil = 0;
+  let graphPausedUntil = 0;
+  const graphRetry = new Map<string, number>();
+  const enriched = new Map<string, { signature: string; summary: Partial<PullRequest>; refresh: number; status?: string }>();
   const request = async (path: string, etag?: string, query?: object): Promise<Response> => {
-    if (now() < pausedUntil) throw new Error(`GitHub's rate limit is spent until ${new Date(pausedUntil).toISOString()}`);
+    if (query && now() < graphPausedUntil) throw new Error("GraphQL paused");
+    if (!query && now() < pausedUntil) throw new Error(`GitHub's rate limit is spent until ${new Date(pausedUntil).toISOString()}`);
     const t = await token();
+    if (query && !t) throw new Error("GraphQL needs a GitHub login");
     const res = await fetchImpl(`https://api.github.com${path}`, {
       ...(query ? { method: "POST", body: JSON.stringify(query) } : {}),
       headers: {
@@ -335,7 +333,9 @@ export function githubReader(token: TokenSource, fetchImpl: typeof fetch = fetch
     if ((res.status === 403 || res.status === 429) && (res.headers.get("x-ratelimit-remaining") === "0" || res.headers.has("retry-after"))) {
       const reset = Number(res.headers.get("x-ratelimit-reset")) * 1000;
       const retry = Number(res.headers.get("retry-after")) * 1000;
-      pausedUntil = reset > now() ? reset : now() + (retry > 0 ? retry : 60_000);
+      const until = reset > now() ? reset : now() + (retry > 0 ? retry : 60_000);
+      if (query) graphPausedUntil = until;
+      else pausedUntil = until;
     }
     if (!res.ok && res.status !== 304 && res.status !== 404) throw new Error(`GitHub ${path.split("?")[0]}: HTTP ${res.status}`);
     return res;
@@ -355,31 +355,61 @@ export function githubReader(token: TokenSource, fetchImpl: typeof fetch = fetch
     if (!p) return undefined;
     const pr = toPull(repo, p, now());
     if (pr.state !== "open") return pr;
+    const readReviews = get(`/repos/${repo}/pulls/${p.number}/reviews?per_page=100`).catch(() => undefined) as Promise<GhReview[] | undefined>;
     const readChecks = async (): Promise<Partial<PullRequest>> => {
       if (!p.head?.sha) return {};
-      if (ci) {
+      const commits = `/repos/${repo}/commits/${p.head.sha}`;
+      const readRuns = get(commits + "/check-runs?per_page=100").catch(() => undefined) as Promise<GhCheckRuns | undefined>;
+      const readStatus = () => get(commits + "/status").catch(() => undefined) as Promise<GhStatus | undefined>;
+      const [runs, status] = await Promise.all([readRuns, !ci ? readStatus() : undefined]);
+      const basic = (statuses?: GhStatus): Partial<PullRequest> => {
+        const checks = checksOf(runs, statuses);
+        const failing = checks === "failing" ? failingChecks(runs, statuses) : [];
+        return { ...(checks ? { checks } : {}), ...(failing.length ? { failing } : {}) };
+      };
+      if (!ci) return basic(status);
+      const signature = JSON.stringify([pr.head, p.mergeable_state, runs, (await readReviews)?.at(-1)?.id]);
+      const hit = enriched.get(pr.url);
+      if (now() < (graphRetry.get(pr.url) ?? 0) || now() < graphPausedUntil || !(await token())) return basic(await readStatus());
+      if (hit?.signature === signature && now() < hit.refresh) {
+        const statuses = await readStatus();
+        const current = JSON.stringify(statuses?.statuses ?? []);
+        if ((hit.status ?? "[]") !== current) {
+          hit.status = current;
+          // A status outside Actions changed. Use its REST verdict now, enrich on
+          // the next pass, never a fifth read or a pass from the stale rollup.
+          hit.refresh = 0;
+          return basic(statuses);
+        }
+        hit.status = current;
+        return hit.summary;
+      }
+      try {
         const [owner, name] = repo.split("/");
         const res = await request("/graphql", undefined, { query: CI_QUERY, variables: { owner, repo: name, number: p.number } });
         const answer = await res.json() as CiAnswer;
-        // GraphQL can report a spent limit with HTTP 200.
         if (answer.errors?.some((e) => e.type === "RATE_LIMITED" || /rate limit/i.test(e.message ?? ""))) {
           const reset = Number(res.headers.get("x-ratelimit-reset")) * 1000;
-          pausedUntil = reset > now() ? reset : now() + 60_000;
+          graphPausedUntil = reset > now() ? reset : now() + 60_000;
         }
-        return ciSnapshot(pr, answer);
+        const summary = ciSnapshot(pr, answer);
+        graphRetry.delete(pr.url);
+        // A suite can finish after the final check without changing the check list.
+        const waiting = summary.ci?.gated || summary.ci?.jobs.some((j) => j.runPending && j.state === "failed");
+        enriched.set(pr.url, { signature, summary, refresh: waiting ? now() + 60_000 : Infinity,
+          ...(hit?.signature === signature ? { status: hit.status } : {}) });
+        return summary;
+      } catch {
+        // Missing permission, a head race or a graph outage must not hide a
+        // failure or review from the coordinator, or poison another PR's pass.
+        enriched.delete(pr.url);
+        if (now() >= graphPausedUntil) graphRetry.set(pr.url, now() + 60_000);
+        // A failed rollup spent this pass's fourth call. Report failed check-runs
+        // immediately; the next pass reads both REST endpoints during backoff.
+        return checksOf(runs, undefined) === "failing" ? basic() : {};
       }
-      const [runs, status] = await Promise.all([
-        get(`/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=100`).catch(() => undefined) as Promise<GhCheckRuns | undefined>,
-        get(`/repos/${repo}/commits/${p.head.sha}/status`).catch(() => undefined) as Promise<GhStatus | undefined>,
-      ]);
-      const checks = checksOf(runs, status);
-      const failing = checks === "failing" ? failingChecks(runs, status) : [];
-      return { ...(checks ? { checks } : {}), ...(failing.length ? { failing } : {}) };
     };
-    const [summary, reviews] = await Promise.all([
-      readChecks(),
-      get(`/repos/${repo}/pulls/${p.number}/reviews?per_page=100`).catch(() => undefined) as Promise<GhReview[] | undefined>,
-    ]);
+    const [summary, reviews] = await Promise.all([readChecks(), readReviews]);
     const review = Array.isArray(reviews)
       ? await newestReview(reviews, p.user?.login, (id) => get(`/repos/${repo}/pulls/${p.number}/reviews/${id}/comments?per_page=100`) as Promise<GhReviewComment[] | undefined>)
       : undefined;
@@ -617,7 +647,7 @@ export class WorkTracker {
    */
   async keepBoat(name: string, boat?: BoatInfo): Promise<void> {
     boat ??= await this.fleet.find(name);
-    if (!boat.item && pushCiFor(this.fleet.config, boat)) boat = this.tracked([boat])[0];
+    if (!boat.item && boat.pushCi) boat = this.tracked([boat])[0];
     if (!boat.item || !this.store.get(boat.item)) return;
     // It is on Boat now, so once it is gone it is gone, not still being made.
     this.seen(boat.item, boat.name);
@@ -625,7 +655,7 @@ export class WorkTracker {
     const { branches, commits, heads } = await this.readGit(boat);
     if (!branches.length) return;
     const since = this.store.get(boat.item)!.createdAt;
-    const push = pushCiFor(this.fleet.config, boat);
+    const push = boat.pushCi;
     // Its own branches stay on the item, so a pull request it opened from one is found after it is gone; one
     // opened before the boat was made is not its.
     const made = boat.createdAt ? Date.parse(boat.createdAt) : NaN;
@@ -683,10 +713,15 @@ export class WorkTracker {
   /** --task need not have an item. Keep one locally by immutable sandbox id, including
    * when a cloud coordinator keeps the original item on its own machine. */
   private tracked(boats: BoatInfo[]): BoatInfo[] {
-    if (!this.fleet.config.pushCi) return boats.filter((b) => b.item);
-    const local = this.store.list();
+    for (const b of boats) {
+      if (Boolean(b.pushCi) !== pushCiFor(this.fleet.config, b)) {
+        this.warn(b.name, new Error(`CI setting differs from launch; keeping delivery ${b.pushCi ? "on" : "off"} for this sandbox`));
+      }
+    }
+    if (!boats.some((b) => b.pushCi)) return boats.filter((b) => b.item);
+    const local = this.store.list({ includeCi: true });
     return boats.map((b) => {
-      if (!pushCiFor(this.fleet.config, b) || local.some((i) => i.id === b.item)) return b;
+      if (!b.pushCi || local.some((i) => i.id === b.item)) return b;
       const item = local.find((i) => i.ciSandbox === b.id) ?? this.store.ciItem(b);
       return { ...b, item: item.id };
     }).filter((b) => b.item);
@@ -716,7 +751,7 @@ export class WorkTracker {
     if (onItems.length) for (const g of await this.glance(onItems)) glances.set(g.name, g);
     for (const [name, g] of glances) this.glanced.set(name, { glance: g, at: this.now() });
     for (const name of this.glanced.keys()) if (!listed.has(name)) this.glanced.delete(name);
-    const items = this.store.list();
+    const items = this.store.list({ includeCi: true });
     // Whose a pull request found by branch can be: the item that already has it, and the item whose boat pushed the branch.
     const claims: Claims = { heldBy: new Map(), branchOf: new Map() };
     // A branch two items' boats pushed (a name reused) is the item whose boat pushed it last.
@@ -732,8 +767,11 @@ export class WorkTracker {
     }
     // Items are looked at side by side, so a slow boat or a slow GitHub holds back only its own.
     await Promise.all(items.map((item) => this.passItem(item, now, onItems, listed, launching, glances, claims).catch((e) => this.warn(`item ${item.id}`, e))));
+    // Only tracker-private records are disposable. Never remove a real item.
+    const active = new Set(onItems.map((b) => b.item));
+    for (const item of items) if (item.ciSandbox && !active.has(item.id)) this.store.remove(item.id);
     // A paused coordinator's boats are kept on too, on an item or not.
-    await this.keepAlive([...onItems, ...boats.filter((b) => !b.item && !pushCiFor(this.fleet.config, b) && this.held(b))], now);
+    await this.keepAlive([...onItems, ...boats.filter((b) => !b.item && !b.pushCi && this.held(b))], now);
   }
 
   /** How each boat on an item looked at the last pass, and when. */
@@ -808,7 +846,7 @@ export class WorkTracker {
       }
     }
     for (const b of mine) this.seen(item.id, b.name);
-    const direct = live.filter((l) => pushCiFor(this.fleet.config, l.boat));
+    const direct = live.filter((l) => l.boat.pushCi);
     const push = direct.length > 0;
     if (push) {
       // Discover a PR on the same pass as the first idle glance or a new link.
@@ -903,7 +941,7 @@ export class WorkTracker {
   private verified = new Map<string, string>();
   private async ciOwner(item: WorkItem, pr: PullRequest, live: ItemEvidence["live"]) {
     const candidates = live.filter(({ boat }) =>
-      boat.id && pushCiFor(this.fleet.config, boat) && boat.coordinator === item.coordinator && KEEP_ALIVE_STATES.has(boat.state));
+      boat.id && boat.pushCi && boat.coordinator === item.coordinator && KEEP_ALIVE_STATES.has(boat.state));
     const matches = (b: BoatBranchRecord) => b.repo === pr.repo && b.branch === pr.branch && b.heads?.includes(pr.head!);
     for (const l of candidates) {
       if (item.boatBranches?.some((b) => b.sandboxId === l.boat.id && matches(b))) return l;
@@ -919,9 +957,24 @@ export class WorkTracker {
     }
   }
 
-  /** Return the failures being handled directly, so only those skip the usual coordinator wake. */
+  /** A worker can own several PRs. Give its turn one message, not one steer per shard. */
   private async pushResults(item: WorkItem, live: ItemEvidence["live"], now: number, observed: Set<string>): Promise<Set<string>> {
     const handled = new Set<string>();
+    const batches = new Map<BoatInfo, { text: string; pr: PullRequest; group: string }[]>();
+    const add = (boat: BoatInfo, pr: PullRequest, group: string, text: string) => {
+      const batch = batches.get(boat) ?? [];
+      batch.push({ text, pr, group });
+      batches.set(boat, batch);
+    };
+    const attention = (pr: PullRequest, group: string, reason: string) => {
+      if (this.store.claimCi(item.id, "attention:" + group)) this.onPrNews(item, { what: "attention", pr, reason });
+    };
+    const overdue = (key: string) => {
+      const since = item.ciSent?.[key];
+      if (since === undefined) this.store.claimCi(item.id, key);
+      return since !== undefined && now - since >= 45 * 60_000;
+    };
+    const tracked = new Set<string>();
     for (const pr of prsOfItem(item)) {
       if (!observed.has(pr.url)) {
         // A stale read is not a new event or evidence that the owner disappeared.
@@ -929,35 +982,72 @@ export class WorkTracker {
         continue;
       }
       if (!pr.head || !pr.branch || this.disposed) continue;
-      const events = ciEvents(pr, now);
-      if (!events.length) continue;
       const owner = await this.ciOwner(item, pr, live).catch((e) => this.warn(`checking ownership of ${pr.url}`, e));
       if (!owner) continue;
       const { boat, glance } = owner;
+      tracked.add(boat.id + ":" + pr.url);
+      const events = ciEvents(pr, now);
+      if (events.some((e) => e.kind === "failed")) handled.add(pr.url);
+      if (this.held(boat)) continue;
+      if (pr.state === "open" && !events.some((e) => e.kind === "passed" || e.kind === "failed" || e.kind === "slow")) {
+        const key = `${pr.url}:${pr.head}:undecided`;
+        if (overdue("since:" + key) && this.store.claimCi(item.id, key)) {
+          const reason = "no result after 45 minutes. Check once for missing, optional or queued checks; report what is blocked.";
+          add(boat, pr, key, `[flotilla CI] ${pr.url} at ${pr.head}: ${reason}`);
+          attention(pr, key, reason);
+        }
+      }
       for (const event of events) {
         const { kind, check } = event;
-        if (kind === "failed") handled.add(pr.url);
-        if (this.held(boat) || this.disposed) continue;
         const group: string = `${pr.url}:${pr.head}:${kind}`;
-        const key = `${group}:${check?.name ?? ""}`;
+        const key = kind === "review" ? `${pr.url}:review:${pr.review!.id}` :
+          `${group}:${check?.name ?? ""}:${check?.attempt ?? ""}:${check?.run ?? ""}:${check?.job ?? ""}`;
         const sent = item.ciSent?.[key];
-        const attention = (reason: string) => {
-          if (this.store.claimCi(item.id, "attention:" + group)) this.onPrNews(item, { what: "attention", pr, reason });
-        };
         if (sent === undefined && this.store.claimCi(item.id, key)) {
+          if (kind === "failed" && check?.runPending) this.store.claimCi(item.id, "waiting:" + key);
           const tail = kind === "failed" && check?.step ? await this.github.tail?.(pr.repo, check).catch(() => undefined) : undefined;
-          try {
-            const result = await this.fleet.tell(boat.name, ciMessage(pr, event, tail), { sender: FLOTILLA, expectedId: boat.id });
-            this.log(`work items: CI ${kind} ${pr.repo}#${pr.number} ${pr.head} -> ${boat.name} (${result.how})`);
-          } catch {
-            attention(`could not deliver CI ${kind} to ${boat.name}`);
-          }
+          add(boat, pr, group, ciMessage(pr, event, tail));
+        }
+        if (kind === "failed" && check?.run && !check.runPending && item.ciSent?.["waiting:" + key] !== undefined &&
+            this.store.claimCi(item.id, "finished:" + key)) {
+          const text = ciMessage(pr, { kind: "rerun", check });
+          if (!batches.get(boat)?.some((m) => m.text === text)) add(boat, pr, group, text);
         }
         if (check) {
-          if (check.needsPerson || glance?.status === "needs_you" || glance?.failed) attention(`${boat.name} needs help with ${check.name}`);
-          else if (sent !== undefined && now - sent >= 10 * 60_000) attention(`${boat.name}: ${check.name} still ${kind} on the same commit after 10 minutes; check on the boat`);
+          if (check.needsPerson || glance?.status === "needs_you" || glance?.failed) attention(pr, group, `${boat.name} needs help with ${check.name}`);
+          else if (sent !== undefined && now - sent >= 10 * 60_000) attention(pr, group, `${boat.name}: ${check.name} still ${kind} on the same commit after 10 minutes; check on the boat`);
         }
-        if (kind === "passed" && !pr.draft && (!pr.automerge || ["REVIEW_REQUIRED", "CHANGES_REQUESTED"].includes(pr.ci!.decision))) attention(`checks passed; needs a person for review or merge (review: ${pr.ci?.decision})`);
+        if (kind === "passed" && !pr.draft && (!pr.automerge || ["REVIEW_REQUIRED", "CHANGES_REQUESTED"].includes(pr.ci!.decision))) {
+          attention(pr, group, `checks passed; needs a person for review or merge (review: ${pr.ci?.decision})`);
+        }
+      }
+    }
+
+    // A link alone is not proof of ownership. Never read or disclose a job log
+    // on this path: tell the idle boat and coordinator that coverage is missing.
+    for (const { boat, glance } of live) {
+      if (!boat.pushCi || !glance || glance.working || this.held(boat)) continue;
+      for (const link of glance.prs ?? []) {
+        const ref = parsePrUrl(link.url);
+        if (!ref || tracked.has(boat.id + ":" + ref.url)) continue;
+        const key = `untracked:${boat.id}:${ref.url}`;
+        if (!overdue("since:" + key) || !this.store.claimCi(item.id, key)) continue;
+        const pr: PullRequest = { ...ref, state: "open" };
+        const reason = `not tracking ${ref.url} for ${boat.name} after 45 minutes. If yours, check it directly and tell the coordinator.`;
+        add(boat, pr, key, "[flotilla CI] " + reason);
+        attention(pr, key, reason);
+      }
+    }
+    for (const [boat, batch] of batches) {
+      const text = batch.map((m) => m.text).join("\n\n");
+      try {
+        const note = this.fleet.hooks.ciNote;
+        let how = "watched";
+        if (note) await note(boat.name, boat.id, text);
+        else how = (await this.fleet.tell(boat.name, text, { sender: FLOTILLA, expectedId: boat.id })).how;
+        this.log(`work items: CI ${batch.map((m) => m.group).join(", ")} -> ${boat.name} (${how})`);
+      } catch {
+        for (const { group, pr } of batch) attention(pr, group, `could not deliver CI news to ${boat.name}`);
       }
     }
     return handled;

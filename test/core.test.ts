@@ -871,8 +871,10 @@ test("only selected workers get push CI in their rules and first prompt; options
     await f.launch({ name, coordinator, task: "Build it", agent: "codex" });
     const create = fake.calls.filter((c) => c.method === "POST" && c.path === "/sandboxes").at(-1)!.body;
     const prompt = fake.calls.filter((c) => c.path.endsWith("/prompt")).at(-1)!.body.prompt;
+    assert.equal(Boolean(create.labels["flotilla.pushCi"]), enabled);
     for (const text of [create.files[0].content, create.files[1].content, prompt]) {
       assert.equal(text.includes("gh run rerun <run-id> --failed"), enabled);
+      if (enabled) assert.match(text, /PASSING.*CI only.*review/i);
       if (enabled) {
         assert.match(text, /end your turn/i);
         assert.match(text, /do not poll GitHub/i);
@@ -900,4 +902,19 @@ test("pushed CI uses the owner's conversation: steer while working, prompt while
   assert.equal((await f.tell("solo", "passed", opts)).how, "prompted");
   await assert.rejects(f.tell("solo", "wrong", { ...opts, expectedId: "bx_old" }), /replaced/);
   assert.equal(fake.calls.filter((c) => c.path.endsWith("/prompt")).length, 2);
+});
+
+test("CI push: a running cloud launcher reads the page's selection anew only at launch", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-ci-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, ".flotilla"));
+  const { fleet: f } = fleet(undefined, { HOME: home, FLOTILLA_COORDINATOR: "harbor", FLOTILLA_DEPTH: "0" });
+  const path = join(home, ".flotilla/push-ci.json");
+  writeFileSync(path, JSON.stringify({ coordinators: ["harbor"] }));
+  const first = await f.launch({ name: "first", agent: "codex", task: "build" });
+  assert.equal(first.pushCi, true);
+  writeFileSync(path, "{}");
+  const second = await f.launch({ name: "second", agent: "codex", task: "build" });
+  assert.equal(second.pushCi, undefined);
+  assert.equal((await f.find("first")).pushCi, true);
 });

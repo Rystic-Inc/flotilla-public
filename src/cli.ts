@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { setDefaultActor } from "./audit.ts";
 import { localSender } from "./senders.ts";
-import { CONFIG_PATH, defaultConfig, saveConfig } from "./config.ts";
+import { CONFIG_PATH, defaultConfig, pushCiFor, saveConfig } from "./config.ts";
 import { expandHome } from "./env.ts";
 import { Fleet, ownedHere } from "./fleet.ts";
 import { NPX_COMMAND } from "./setup.ts";
@@ -133,6 +133,7 @@ More
   flotilla rystic <on|status|off>                       optional BYOK Rystic simulators (off by default)
   flotilla mcp                                          serve the fleet as an MCP stdio server
   flotilla audit                                        where the audit log is, and whether each month's chain is intact
+  flotilla options --push-ci on|off (--boat <name> | --coordinator <id>)   set on the page for new launches
   flotilla options                                      presets, accounts and models, as the coordinator sees them
   flotilla signin <name>                                how to sign in to Google on an Antigravity boat
   flotilla install [dir]                                link \`flotilla\` into ~/.local/bin
@@ -235,6 +236,8 @@ async function main(argv: string[]): Promise<void> {
       user: { type: "string" },
       channel: { type: "string" },
       coordinator: { type: "string" },
+      "push-ci": { type: "string" },
+      boat: { type: "string" },
       item: { type: "string" },
       title: { type: "string" },
       group: { type: "string" },
@@ -625,12 +628,32 @@ async function main(argv: string[]): Promise<void> {
 
   const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "network", "extend", "sims", "options", "usage", "tree"]);
   const { resolveRemoteTarget, RemoteClient, localStartRefusal } = await import("./remote.ts");
+  if (command === "options" && values["push-ci"] !== undefined) {
+    const mode = values["push-ci"];
+    if (!["on", "off"].includes(mode) || Boolean(values.coordinator) === Boolean(values.boat)) {
+      fail("options --push-ci on|off needs exactly one of --coordinator <id> or --boat <name>");
+    }
+    const { chatTarget } = await import("./home-cli.ts");
+    const target = chatTarget(config, { remote: Boolean(values.remote || leadingRemote), local: values.local, port: values.port ? Number(values.port) : undefined });
+    const changed = await new RemoteClient(target).setPushCi({ enabled: mode === "on", boat: values.boat, coordinator: values.coordinator });
+    process.stdout.write(changed.note + "\n");
+    return;
+  }
   const remoteTarget = REMOTE_COMMANDS.has(command)
     ? resolveRemoteTarget(config, { remote: Boolean(values.remote || leadingRemote), local: Boolean(values.local || leadingLocal) })
     : undefined;
   if (command === "launch" && !remoteTarget) {
     const refusal = localStartRefusal(config, "launch", { local: Boolean(values.local || leadingLocal) });
     if (refusal) fail(refusal);
+    const worker = { name: positionals[0] ?? "", coordinator: values.coordinator };
+    if (!process.env.FLOTILLA_DEPTH && pushCiFor(config, worker)) {
+      const { chatTarget } = await import("./home-cli.ts");
+      const target = chatTarget(config, { local: true, port: values.port ? Number(values.port) : undefined });
+      const page = await new RemoteClient(target).pushCiStatus().catch(() => undefined);
+      if (!page?.ready || (config.home && config.home !== page.home) || !pushCiFor(page, worker)) {
+        fail("CI delivery needs a running Flotilla page with the same setting. Check the page and port or turn it off with flotilla options --push-ci off.");
+      }
+    }
   }
 
   if (remoteTarget) {

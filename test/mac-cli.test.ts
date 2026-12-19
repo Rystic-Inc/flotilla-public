@@ -418,3 +418,32 @@ test("cloud open --tree prints the /tree link; --read-only prints a link that vi
     await home.close();
   }
 });
+
+test("CI push: options changes one coordinator or boat on the running page for subsequent launches", async (t) => {
+  const home = await homeBox();
+  const m = mac(home.ui.url);
+  t.after(() => m.cleanup());
+  t.after(() => home.close());
+  const change = async (...args: string[]) => {
+    const r = await m.run(["options", "--push-ci", ...args]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /new launches/i);
+  };
+  await change("on", "--coordinator", home.coordinator.id);
+  await change("on", "--boat", "lane");
+  assert.deepEqual(home.fleet.config.pushCi, { coordinators: [home.coordinator.id], boats: ["lane"] });
+  await change("off", "--coordinator", home.coordinator.id);
+  assert.deepEqual(home.fleet.config.pushCi, { boats: ["lane"] });
+  assert.notEqual((await m.run(["options", "--push-ci", "on"])).code, 0);
+});
+
+test("CI push: a local task launch fails before provisioning if there is no tracking page", async (t) => {
+  const m = mac("https://unused.example");
+  t.after(() => m.cleanup());
+  const config = defaultConfig();
+  config.pushCi = { boats: ["lane"] };
+  saveConfig(config, m.env.FLOTILLA_CONFIG);
+  const result = await m.run(["launch", "lane", "--agent", "codex", "--task", "Fix it", "--local", "--port", "1"]);
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /CI delivery needs a running Flotilla page/);
+});

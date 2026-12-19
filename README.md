@@ -792,41 +792,49 @@ With a home boat, add `--remote` (or run `flotilla cloud use remote`) and these 
 
 ### Send CI results to the boat (opt-in)
 
-By default only the coordinator gets pull request news. To try direct delivery
-on one coordinator, take its **id** from `flotilla coordinator ls` and add this
-top-level setting to the page's `~/.config/flotilla/config.json`:
+By default only the coordinator gets pull request news. Keep the page running
+with a GitHub login that can read the repository, checks and Actions logs.
+Choose a coordinator **id** from `flotilla coordinator ls` or a boat's name
+without the account prefix. The page saves the setting for new launches:
 
-```json
-"pushCi": { "coordinators": ["ab12"] }
+```sh
+flotilla options --push-ci on --coordinator ab12
+flotilla options --push-ci on --boat lane
+flotilla options                               # push_ci lists both selectors
+flotilla options --push-ci off --coordinator ab12
+flotilla options --push-ci off --boat lane
 ```
 
-For just one boat use `"pushCi": { "boats": ["lane"] }` (its Flotilla name,
-without the account prefix). Either list can match. Restart the page and check
-`flotilla options` for `push_ci`. Use the same setting where launches run: a
-cloud coordinator launches from its own copy of the config, not the page's.
-Start new workers after configuring the launcher. Keep the page running with
-a GitHub login that can read the repository, checks and Actions logs.
+Either selector is enough. Use `--remote` for the home box or `--local` for the
+page on this machine. No restart is needed. A cloud coordinator gets its worker
+settings too; if unreachable, repeat the command when it is ready. Use the same
+version of Flotilla for the page and launchers. The worker's `flotilla.pushCi`
+label records whether it got the rule at launch. **Running workers keep that
+choice** in both directions, even across page restarts. The page warns if its
+settings differ. A direct local launch with the option on checks for the page.
 
-A worker opens its PR, pushes fixes and ends its turn instead of polling for
-checks. This replaces just the CI wait in a repository's instructions, not
-its rules for comments or conflicts. No registration command is needed:
-for a `--task` boat without a local work item the page keeps one by sandbox id.
-It checks the branch and the commits made in the clone. Reading a PR link,
-fetching a branch or reusing a boat name does not make the boat its owner.
+A worker pushes, opens its PR and ends its turn instead of polling for checks.
+No registration command is needed. For a `--task` boat without a local work
+item, the tracker keeps a private record until the sandbox is gone. It never
+joins the plan. Reading a PR link, fetching a branch or reusing a name does
+not make the boat the owner: the tracker checks the branch and commits made
+in that sandbox.
 
-On the usual work pass the page steers a running worker or starts a turn on
-an idle one. It sends each required failure as soon as GitHub reports it,
-without waiting for the run to end. For Actions it includes the run and job
-ids and, when available, the last 40 lines of the failed step (long lines
-clipped). The worker fixes and pushes, or reruns unrelated failed jobs with
-`gh run rerun <run-id> --failed`, never an empty commit. It also hears when
-a check has run 30 minutes, when all checks pass (with the review decision;
-the worker says `PASSING`), and when the PR merges or closes.
+On the usual work pass the page combines a boat's news into one message. The
+mailbox or relay bridge steers a running turn or starts a new one, and watches
+for a dropped steer. The boat fixes a required failure immediately. For Actions
+it gets the job and run ids and up to 40 lines of the failed step, when available.
+For an unrelated failure it ends its turn until told the run finished, then uses
+`gh run rerun <run-id> --failed`, never an empty commit. A failed retry is news
+again. `PASSING` means CI only, not approval. On a review notification the boat
+reads the threads and follows the repository's rules for comments and conflicts.
 
-The coordinator still gets reviews and PR endings. It hears about work needing
-a person, failed delivery, or an outstanding failure or slow check still on
-the same head ten minutes after delivery. Removing the setting and restarting
-turns delivery off. Finish or re-instruct workers already told not to poll.
+The page warns once at 30 minutes of actual running time, not time queued.
+After 45 minutes without a result or without tracking a PR link from an idle
+boat, it alerts the boat and coordinator. The coordinator still gets reviews
+and PR endings, work needing a person, failed delivery and failures or slow
+checks still outstanding ten minutes after delivery. If the richer GitHub
+query fails, the usual REST checks and coordinator notifications continue.
 The page logs deliveries as `work items: CI`; log tails do not go in work.json.
 
 ### The work tree

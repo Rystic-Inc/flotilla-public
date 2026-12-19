@@ -309,7 +309,7 @@ export function defaultConfig(namePrefix = ""): Config {
 }
 
 /** Use the same exact selectors at launch and in the page's work tracker. */
-export function pushCiFor(config: Config, boat: { name: string; coordinator?: string; role?: string }): boolean {
+export function pushCiFor(config: Pick<Config, "pushCi">, boat: { name: string; coordinator?: string; role?: string }): boolean {
   const ci = config.pushCi;
   return boat.role !== "coordinator" && (
     (Array.isArray(ci?.boats) && ci.boats.includes(boat.name)) ||

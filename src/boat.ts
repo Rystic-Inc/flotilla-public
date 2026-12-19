@@ -358,7 +358,7 @@ export function waitingRule(harness?: string, pushCi = false): string {
   return (
     `Do useful work while a process runs. Otherwise use one blocking command${monitor}; never poll every few seconds.${yieldTime} ` +
     "Wait at most 25 minutes. Stop waiting when it finishes or fails, on a failure line, at the first gate to fail, or after a stretch with no output. On timeout, look once and block again." +
-    (pushCi ? " For CI results only, this replaces repository wait-and-poll rules (including babysit-pr's wait-pr.sh). After a push, open the PR if needed and end your turn. Flotilla will wake you with results; do not poll GitHub for checks. Fix and push on the first failure, then end your turn again. If unrelated, run `gh run rerun <run-id> --failed` instead; never push an empty commit. Say PASSING when told all checks passed. Keep the repository's rules for review comments and conflicts." : "")
+    (pushCi ? " For CI results only, this replaces repository wait-and-poll rules (including babysit-pr's wait-pr.sh). After a push, open the PR if needed and end your turn. Flotilla will wake you with results; do not poll GitHub for checks. Fix and push on the first failure, then end your turn again. If unrelated, end your turn until told the run finished, then use `gh run rerun <run-id> --failed`; never push an empty commit. Say PASSING for CI only when told all checks passed; this does not mean reviewed. End your turn while awaiting review. When notified of a review, read the threads and keep the repository's rules for review comments and conflicts." : "")
   );
 }
 
