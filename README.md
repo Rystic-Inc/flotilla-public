@@ -834,10 +834,11 @@ again. `PASSING` means CI only, not approval. A green PR blocked on review or
 merge permissions still passes CI and the coordinator gets a request for a
 person on non-drafts. Required checks from both classic protection and the
 base branch's active rulesets must register before a pass. If the page cannot
-read the full list, a blocked PR needs a review decision explaining the block
-and a registered job in every suite before it can pass. On a review notification
-the boat reads the threads and follows the repository's rules for comments
-and conflicts.
+identify every required check (for example, a required workflow does not list
+its jobs), every suite must have a registered job, even on drafts and PRs with
+conflicts. A blocked PR then also needs a review decision explaining the block.
+On a review notification the boat reads the threads and follows the repository's
+rules for comments and conflicts.
 
 The page warns once at 30 minutes of actual running time, not time queued.
 After 45 minutes without a result or without tracking a PR link from an idle

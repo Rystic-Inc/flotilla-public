@@ -131,6 +131,18 @@ export function latestByName<T>(rows: T[], fields: (row: T) => { name?: string; 
   return [...newest.values()];
 }
 
+// Only skip rules known not to gate on CI. WORKFLOWS,
+// REQUIRED_WORKFLOW_STATUS_CHECKS and analysis rules such as CODE_SCANNING
+// don't enumerate their check contexts here. Treat new types the same way.
+const RULES_WITHOUT_CHECKS = new Set([
+  "CREATION", "UPDATE", "DELETION", "NON_FAST_FORWARD", "LOCK_BRANCH", "MAX_REF_UPDATES",
+  "REQUIRED_LINEAR_HISTORY", "REQUIRED_SIGNATURES", "PULL_REQUEST", "REQUIRED_REVIEW_THREAD_RESOLUTION",
+  "AUTHORIZATION", "TAG", "MERGE_QUEUE_LOCKED_REF", "WORKFLOW_UPDATES", "COPILOT_CODE_REVIEW",
+  "COMMIT_MESSAGE_PATTERN", "COMMIT_AUTHOR_EMAIL_PATTERN", "COMMITTER_EMAIL_PATTERN",
+  "BRANCH_NAME_PATTERN", "TAG_NAME_PATTERN", "FILE_PATH_RESTRICTION", "FILE_EXTENSION_RESTRICTION",
+  "MAX_FILE_PATH_LENGTH", "MAX_FILE_SIZE",
+]);
+
 /** GitHub applies both classic protection and active rulesets on this ref.
  * isRequired identifies registered rows, but cannot name a job not yet seen. */
 function requiredChecks(base: BaseRef | null | undefined) {
@@ -140,8 +152,10 @@ function requiredChecks(base: BaseRef | null | undefined) {
   let complete = (base?.branchProtectionRule === null || Array.isArray(classic)) &&
     rules?.pageInfo?.hasNextPage === false && Array.isArray(rules.nodes);
   for (const rule of rules?.nodes ?? []) {
-    if (!rule?.type) { complete = false; continue; }
-    if (rule.type !== "REQUIRED_STATUS_CHECKS") continue;
+    if (rule?.type !== "REQUIRED_STATUS_CHECKS") {
+      if (!rule || !RULES_WITHOUT_CHECKS.has(rule.type)) complete = false;
+      continue;
+    }
     const checks = rule.parameters?.requiredStatusChecks;
     if (!checks) { complete = false; continue; }
     for (const check of checks) {
@@ -177,12 +191,12 @@ export function ciSnapshot(pr: PullRequest, answer: CiAnswer): Partial<PullReque
   const suiteIds = new Set(rollup.contexts.nodes.map((c) => c.checkSuite?.id));
   const active = suites?.nodes.some((s) => s.status !== "COMPLETED" && suiteIds.has(s.id));
   const complete = !!suites && !suites.pageInfo.hasNextPage && !active && !rollup.contexts.pageInfo.hasNextPage;
-  // BLOCKED can mean missing approval, admin-only merge or missing jobs.
-  // Without the full policy a review must explain it, and even an empty
-  // suite could be the workflow that has yet to register a required job.
+  // An empty suite may still register a required job in any merge state.
+  // With incomplete rules, BLOCKED also needs an explanation from review.
+  const policyKnown = required.complete && !answer.errors?.length;
   const reviewBlocks = pull.reviewDecision === "REVIEW_REQUIRED" || pull.reviewDecision === "CHANGES_REQUESTED";
-  const explained = pull.mergeStateStatus !== "BLOCKED" || (required.complete && !answer.errors?.length) ||
-    (reviewBlocks && suites?.nodes.every((s) => suiteIds.has(s.id)));
+  const explained = policyKnown || (suites?.nodes.every((s) => suiteIds.has(s.id)) &&
+    (pull.mergeStateStatus !== "BLOCKED" || reviewBlocks));
   const registered = [...required.names].every((name) => rows.some((c) => c.isRequired && (c.name ?? c.context) === name));
   const allGreen = rows.length > 0 && rows.every((c) => GOOD.has(c.conclusion ?? c.state ?? ""));
   const passed = allGreen && complete && registered && explained &&

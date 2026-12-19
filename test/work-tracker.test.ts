@@ -919,6 +919,7 @@ function ciWorld(enabled = true, standalone = false) {
     existing: false, named: false, graphError: "", empty: false, merge: "CLEAN", suite: "COMPLETED",
     suiteId: "ci", draft: false, external: false, contextRequired: "test" as string | null,
     base: "main", ruleChecks: [] as string[] | null, partialRules: false, ruleError: false,
+    otherRules: ["PULL_REQUEST", "NON_FAST_FORWARD", "DELETION"],
   };
   const check = (name: string, conclusion: string | null, required = true, age = 0) => ({
     __typename: "CheckRun", id: "node-" + name, checkSuite: { id: "ci", status: "COMPLETED", app: { slug: "github-actions" } }, name, isRequired: required, status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion,
@@ -962,7 +963,7 @@ function ciWorld(enabled = true, standalone = false) {
       const rules = state.ruleChecks && {
         pageInfo: { hasNextPage: state.partialRules },
         nodes: [
-          { type: "PULL_REQUEST" },
+          ...state.otherRules.map((type) => ({ type })),
           ...state.ruleChecks.map((context) => ({ type: "REQUIRED_STATUS_CHECKS", parameters: { requiredStatusChecks: [{ context }] } })),
         ],
       };
@@ -1389,7 +1390,7 @@ test("CI push: ten unchanged PRs for one hour, billed REST vs conditional 304 an
         const { number } = JSON.parse(String(init.body)).variables;
         return Response.json({ data: { rateLimit: { cost: 1 }, repository: { pullRequest: {
           headRefOid: "h" + number, mergeStateStatus: "CLEAN", reviewDecision: "APPROVED",
-          statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [{ __typename: "CheckRun", name: "test", isRequired: true, status: "COMPLETED", conclusion: "SUCCESS" }], pageInfo: { hasNextPage: false } },
+          statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [{ __typename: "CheckRun", name: "test", checkSuite: { id: "ci", status: "COMPLETED" }, isRequired: true, status: "COMPLETED", conclusion: "SUCCESS" }], pageInfo: { hasNextPage: false } },
             commit: { checkSuites: { nodes: [{ id: "ci", status: "COMPLETED" }], pageInfo: { hasNextPage: false } } } },
         } } } });
       }
@@ -1500,6 +1501,67 @@ test("CI push: unreadable rules on BLOCKED need a review decision and every suit
     assert.equal(w.news.length, pass ? 1 : 0, cause);
     if (pass) assert.match(w.messages[0], /all checks passed/);
   }
+});
+
+test("CI push: incomplete rules keep DRAFT, DIRTY and CLEAN pending until every suite registers", async () => {
+  for (const merge of ["DRAFT", "DIRTY", "CLEAN"]) {
+    for (const cause of ["field error", "second page"]) {
+      const w = ciWorld();
+      w.state.merge = merge;
+      w.state.draft = merge === "DRAFT";
+      w.state.ruleError = cause === "field error";
+      w.state.partialRules = cause === "second page";
+      w.checks.splice(0, 2, w.check("test", "SUCCESS"));
+      w.state.suiteId = "late";
+      w.state.suite = "QUEUED";
+      await w.tracker.sync();
+      assert.equal(w.work.get(w.item!.id)?.pr?.checks, "pending", merge + ": " + cause);
+      assert.equal(w.messages.length + w.news.length, 0);
+
+      const late = w.check("late", "SUCCESS");
+      late.checkSuite.id = "late";
+      w.checks.push(late);
+      w.state.suite = "COMPLETED";
+      await w.tracker.sync();
+      assert.equal(w.messages.length, 1);
+      assert.match(w.messages[0], /all checks passed/);
+    }
+  }
+});
+
+test("CI push: workflow, analysis and unknown rules keep BLOCKED pending with an empty suite", async () => {
+  for (const type of [
+    "WORKFLOWS", "REQUIRED_WORKFLOW_STATUS_CHECKS", "CODE_SCANNING", "CODE_QUALITY",
+    "LICENSE_COMPLIANCE_SCANNING", "SECRET_SCANNING", "REQUIRED_DEPLOYMENTS", "MERGE_QUEUE",
+    "CODE_COVERAGE", "UNKNOWN", "FUTURE_GATE",
+  ]) {
+    const w = ciWorld();
+    w.state.merge = "BLOCKED";
+    w.state.decision = "REVIEW_REQUIRED";
+    w.state.contextRequired = null;
+    w.state.otherRules.push(type);
+    w.checks.splice(0, 2, w.check("paths", "SUCCESS", false));
+    w.state.suiteId = "late";
+    w.state.suite = "QUEUED";
+    await w.tracker.sync();
+    assert.equal(w.work.get(w.item!.id)?.pr?.checks, "pending", type);
+    assert.equal(w.messages.length + w.news.length, 0, type);
+  }
+});
+
+test("CI push: a returned rule naming a check that never registers gets one 45-minute alarm", async () => {
+  const w = ciWorld();
+  w.state.contextRequired = null;
+  w.state.ruleChecks = ["missing"];
+  w.checks.splice(0, 2, w.check("paths", "SUCCESS", false));
+  await watchHour(w, (tick) => {
+    if (tick === 180) assert.equal(w.messages.length, 0);
+    if (tick === 181) assert.equal(w.messages.length, 1);
+  });
+  assert.equal(w.messages.length, 1);
+  assert.match(w.messages[0], /no result after 45 minutes/);
+  assert.deepEqual(w.news.map((n) => n.what), ["attention"]);
+  assert.equal(w.cost.graphql, 1);
 });
 
 test("CI push: retargeting the same head rechecks the base branch rules", async () => {
