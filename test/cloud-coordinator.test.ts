@@ -1320,8 +1320,8 @@ test("restart rejects malformed overrides rather than silently using saved accou
   assert.equal(p.fake.createdRequests.length, 1);
 });
 
-test("the sandbox read distinguishes ended from any non-running state, with or without a fleet row", async (t) => {
-  for (const state of ["404", "deleted", "archived", "stopped", "failed", "error", "expired"]) {
+test("the sandbox read distinguishes ended, inactive and starting, with or without a fleet row", async (t) => {
+  for (const state of ["404", "deleted", "archived", "stopped", "failed", "error", "expired", "starting"]) {
     for (const listed of [false, true]) await t.test(`${state}, ${listed ? "listed" : "missing"}`, async (t) => {
       let say!: (m: RelayMessage) => void;
       const relay = { status: async () => ({ up: true }), recent: async () => [], onMessage: (fn: typeof say) => (say = fn, () => {}) };
@@ -1337,7 +1337,19 @@ test("the sandbox read distinguishes ended from any non-running state, with or w
         if (state === "404") throw new BoatError(404, "missing", "get");
         return box;
       };
+      const before = await p.history();
       await p.ui.checkIn();
+      if (state === "starting") {
+        const { cloud } = await p.view();
+        assert.equal(cloud.inactiveState, undefined);
+        assert.equal(cloud.endedAt, undefined);
+        const restart = await p.post(p.path + "/restart");
+        assert.equal(restart.status, 409);
+        assert.match(restart.body.error, /wait/i);
+        assert.doesNotMatch(restart.body.error, /resume or remove/i);
+        assert.deepEqual(await p.history(), before);
+        return;
+      }
       say({ id: "msg", from: "worker", to: "coordinator", text: "ready", at: 0 });
       const view = await p.view();
       const ended = ["404", "deleted", "archived"].includes(state);
@@ -1520,35 +1532,50 @@ test("a background restart rejects an unknown account before starting a launch",
   assert.deepEqual(p.saved().info.cloud.accounts, p.cc.cloud.accounts);
 });
 
-test("restart adopts its own live replacement after the page lost the new sandbox id", async (t) => {
+async function interruptedRestart(t: TestContext) {
   const p = await cloudPage(t);
-  await p.post(p.path + "/ask", { text: "before" });
-  assert.ok(p.saved().memory.conversationId);
-  await p.ui.close();
   p.fake.boxes.clear();
-  // The launch got as far as Boat, but the page never wrote its result.
-  const orphan = new CloudCoordinator(p.fleet, p.id, { ...p.cc.cloud, sandboxId: undefined });
-  await orphan.start({ ttlMinutes: 90, accounts: ["anthropic", "openai"] });
-  const id = orphan.cloud.sandboxId!;
+  // Boat calls the new sandbox ready, but the page dies in its first setup command.
+  const setup = deferred<string>();
+  p.fleet.boat.exec = async (id) => {
+    setup.resolve(id);
+    return new Promise<never>(() => {});
+  };
+  assert.equal((await p.post(p.path + "/restart")).status, 200);
+  const leftover = await setup.promise;
+  await p.ui.close();
   assert.equal(p.saved().info.cloud.sandboxId, p.cc.cloud.sandboxId);
   const again = await openUi(p.fake, { coordinators: p.dir });
   t.after(() => again.ui.close());
-  let launches = 0;
-  again.fleet.launch = async () => { launches++; throw new Error("must not launch"); };
-  const result = await again.post(p.path + "/restart");
+  return { ...p, again, leftover };
+}
+
+test("restart removes a leftover replacement stuck in setup and launches once from scratch", { timeout: 5000 }, async (t) => {
+  const { again, path, fake, leftover, saved } = await interruptedRestart(t);
+  const result = await again.post(path + "/restart", { sync: true });
   assert.equal(result.status, 200, result.body.error);
+  assert.deepEqual(fake.deleted, [leftover]);
+  assert.equal(fake.createdRequests.length, 3, "original, unfinished replacement, fresh launch");
+  const fresh = result.body.restarted.cloud.sandboxId;
+  assert.notEqual(fresh, leftover);
+  assert.equal(saved().info.cloud.sandboxId, fresh);
+  assert.equal(saved().info.cloud.endedAt, undefined);
+  assert.ok(saved().log.some((e: any) => e.kind === "note" && /removed.*leftover replacement/i.test(e.text)));
+  assert.ok(fake.commands.some((c) => c.id === fresh && c.command.includes("FLOTILLA_COORDINATOR")));
+});
+
+test("restart names the leftover and launches nothing when its removal fails", { timeout: 5000 }, async (t) => {
+  const { again, path, fake, leftover, saved, cc } = await interruptedRestart(t);
+  let launches = 0;
+  again.fleet.boat.delete = async () => { throw new Error("removal failed"); };
+  again.fleet.launch = async () => { launches++; throw new Error("must not launch"); };
+  const result = await again.post(path + "/restart");
+  assert.equal(result.status, 503);
+  assert.ok(result.body.error.includes(leftover) && result.body.error.includes(cc.cloud.boat));
   assert.equal(launches, 0);
-  assert.match(result.body.message, /adopted/i);
-  assert.equal(p.saved().info.cloud.sandboxId, id);
-  assert.equal(p.saved().info.cloud.endedAt, undefined);
-  assert.equal(p.saved().memory.conversationId, undefined);
-  assert.deepEqual(p.saved().info.cloud.accounts, ["anthropic", "openai"]);
-  assert.equal(p.saved().info.cloud.ttlMinutes, 90);
-  assert.ok(p.saved().log.some((e: any) => e.kind === "note" && /adopted/i.test(e.text)));
-  assert.equal((await again.post(p.path + "/ask", { text: "after" })).status, 200);
-  assert.equal(p.fake.prompts.at(-1)?.id, id);
-  assert.match(p.fake.prompts.at(-1)?.body.prompt, /earlier conversation is gone/);
-  assert.equal(p.fake.boxes.get(id).labels["flotilla.coordinatorIdentity"], p.id, "identity survives conversation label updates");
+  assert.ok(fake.boxes.has(leftover));
+  assert.ok(saved().info.cloud.endedAt);
+  assert.equal(saved().info.cloud.sandboxId, cc.cloud.sandboxId);
 });
 
 test("restart refuses a live namesake with another or missing coordinator identity", async (t) => {
@@ -1569,4 +1596,26 @@ test("restart refuses a live namesake with another or missing coordinator identi
   assert.equal(launches, 0);
   assert.deepEqual(p.fake.deleted, []);
   assert.equal(p.fake.prompts.length, 0);
+});
+
+test("transitional sandbox states leave an in-flight turn alone", { timeout: 5000 }, async (t) => {
+  const p = await cloudPage(t);
+  const watching = deferred<AbortSignal | undefined>();
+  const finish = deferred<void>();
+  t.after(() => finish.resolve());
+  p.fleet.events = async function* (_, opts) {
+    watching.resolve(opts?.signal);
+    await finish.promise;
+    yield { kind: "done", status: "finished" };
+  };
+  await p.post(p.path + "/ask", { text: "start" });
+  const signal = await watching.promise;
+  const before = await p.history();
+  for (const state of ["creating", "starting", "booting", "launching"]) {
+    p.fake.boxes.get(p.cc.cloud.sandboxId).state = state;
+    await p.ui.watch();
+    assert.equal(signal?.aborted, false, state);
+    assert.deepEqual(await p.history(), before);
+  }
+  finish.resolve();
 });

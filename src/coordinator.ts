@@ -1009,6 +1009,8 @@ export class CloudCoordinator implements CoordinatorBackend {
     }
     // A delayed answer must not undo a more recent recovery or affect a replacement.
     if (read !== this.sandboxRead || this.closed || this.isStarting || this.cloud.sandboxId !== id) return "unknown";
+    // A sandbox coming up is neither lost nor in need of intervention.
+    if (["creating", "starting", "booting", "launching"].includes(state)) return "unknown";
     const before = this.unavailableState;
     if (state === "deleted" || state === "archived") {
       delete this.cloud.inactiveState;
@@ -1039,9 +1041,8 @@ export class CloudCoordinator implements CoordinatorBackend {
     return Boolean(this.unavailableState);
   }
 
-  /** A launch and the recovery of a launch interrupted before its state was saved
-   * both start the same fresh conversation under this coordinator's existing id. */
-  private attach(box: BoatInfo, type: CoordinatorCloud["type"], ttlMinutes: number): void {
+  /** Save the new id only after the full launch, including setup, completes. */
+  private recordLaunch(box: BoatInfo, type: CoordinatorCloud["type"], ttlMinutes: number): void {
     this.cloud.sandboxId = box.id;
     this.cloud.harness = box.harness;
     this.cloud.model = box.model;
@@ -1061,24 +1062,25 @@ export class CloudCoordinator implements CoordinatorBackend {
     this.onMemory?.();
   }
 
-  /** After a page crash the old id can be gone but the new launch already live.
-   * A name alone, or a worker's ownership label, never identifies a coordinator. */
-  async adoptReplacement(): Promise<{ adopted: boolean; message: string } | undefined> {
+  /** Boat reports ready before setup finishes. Never reuse an unsaved replacement. */
+  async removeLeftover(): Promise<{ removed: boolean; message: string } | undefined> {
+    if (!this.cloud.sandboxId || this.cloud.endedAt === undefined) return;
     const matches = (await this.fleet.list()).filter((b) =>
       b.name === this.boatName && b.id !== this.cloud.sandboxId && !["deleted", "archived"].includes(b.state));
     if (!matches.length) return;
     const name = `${this.boatName} (${matches.map((b) => b.id).join(", ")})`;
-    const conflict = { adopted: false, message: `Cannot adopt ${name}: expected one live sandbox with coordinator identity ${this.id}.` };
+    const conflict = { removed: false, message: `Cannot remove ${name}: expected one live sandbox with coordinator identity ${this.id}.` };
     const mine = (b: BoatInfo) => b.name === this.boatName && b.role === "coordinator" && b.coordinatorIdentity === this.id && isLiveSandbox(b.state);
     if (matches.length !== 1 || !mine(matches[0])) return conflict;
-    // Confirm the identity and liveness on the same sandbox immediately before attaching.
-    const sandbox = await this.fleet.boat.get(matches[0].id);
-    const box = toInfo(sandbox);
-    if (box.id !== matches[0].id || !mine(box)) return conflict;
-    const ttl = sandbox.ttlSeconds && sandbox.ttlSeconds >= 60 && sandbox.ttlSeconds <= 86400
-      ? sandbox.ttlSeconds / 60 : this.cloud.ttlMinutes ?? DEFAULT_CLOUD_COORDINATOR_TTL_MINUTES;
-    this.attach(box, this.cloud.type, ttl);
-    return { adopted: true, message: `Adopted the existing replacement sandbox ${name}. ${this.restartedMessage}` };
+    // Recheck the identity by id, then stop that id, never the shared name.
+    try {
+      const box = toInfo(await this.fleet.boat.get(matches[0].id));
+      if (box.id !== matches[0].id || !mine(box)) return conflict;
+      await this.fleet.stop(box.id);
+    } catch (e) {
+      throw new Error(`Could not remove leftover replacement ${name}: ${(e as Error).message}`);
+    }
+    return { removed: true, message: `Removed leftover replacement ${name}. Starting fresh to run setup in full.` };
   }
 
   /** Launches the cloud coordinator Boat sandbox and registers `flotilla mcp` on it. */
@@ -1114,7 +1116,7 @@ export class CloudCoordinator implements CoordinatorBackend {
         }),
         env: { MCP_TOOL_TIMEOUT: "660000" },
       });
-      this.attach(launched, type, ttlMinutes);
+      this.recordLaunch(launched, type, ttlMinutes);
       return { warnings: launched.warnings ?? [] };
     })();
     this.startingPromise = work.then(

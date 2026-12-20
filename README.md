@@ -587,9 +587,10 @@ long-lived home boat).
 - **When it ends:** The page checks a missing or inactive sandbox by id.
   A 404, `deleted` or `archived` means **ended**. The chat, page and
   `flotilla coordinator ls` show the restart command. The JSON includes
-  `cloud.endedAt`. Any other non-running state (including `stopped`,
-  `failed` and `error`) means the sandbox still exists: resume or remove it
-  first. In all these cases, check-ins stop and boat messages cannot wake
+  `cloud.endedAt`. While a sandbox is coming up, the page leaves its turn
+  alone and restart asks you to wait. Other non-running states (including `stopped`,
+  `failed` and `error`) mean the sandbox still exists: resume or remove it
+  first. For ended or inactive sandboxes, check-ins stop and boat messages cannot wake
   the coordinator. The page checks again on each look and before a restart.
   If the same sandbox is running again, its conversation continues.
 - **Restart in place:** `flotilla coordinator restart <id or name> [--account <a>]... [--ttl <minutes>] [--wait] [--json]`
@@ -604,11 +605,13 @@ long-lived home boat).
   until the launch finishes, without holding the launch request open.
   The API is `POST /api/coordinators/<id>/restart` with optional `accounts`
   (a list), `ttl_minutes` (1–1440) and `sync` (true to wait on that request).
-  Restart never replaces a live sandbox or interrupts a launch or turn.
+  Restart never replaces the saved sandbox while it is live or interrupts
+  a launch or turn.
 - **Interrupted restart:** If the page stops before it saves the new sandbox
-  id, run restart again. It adopts the live replacement only if its name,
-  coordinator role and `flotilla.coordinatorIdentity` label match. A namesake
-  with a missing or different identity stays untouched.
+  id, run restart again. Boat can report a sandbox as ready before setup
+  finishes. Restart removes the leftover and runs setup from scratch only
+  if its name, coordinator role and `flotilla.coordinatorIdentity` label match.
+  A missing or different identity, or a failed removal, blocks the launch.
 - **Security trade-off:** Because a cloud coordinator launches worker boats from
   inside a sandbox, it runs with open outbound networking to reach the Boat API
   and uses permissive key fallback when Boat's AI proxy or launch-scoped keys

@@ -1590,7 +1590,7 @@ export async function serveUi(
         return { recovered: coordinator.recoveredMessage };
       }
       if (state === "inactive") throw new HttpError(409, coordinator.unavailableMessage!);
-      if (state === "unknown") throw new HttpError(409, "the sandbox changed while checking it; retry restart");
+      if (state === "unknown") throw new HttpError(409, "the sandbox may still be starting; wait and try again");
       if (state !== "ended") throw new HttpError(409, `the coordinator's sandbox ${cloud.boat} still exists`);
       const accounts = body.accounts === undefined ? cloud.accounts : body.accounts;
       if (!Array.isArray(accounts) || !accounts.length || accounts.some((a) => typeof a !== "string" || !a.trim())) {
@@ -1599,15 +1599,12 @@ export async function serveUi(
       for (const name of accounts) {
         if (!Object.hasOwn(config.accounts, name)) throw new HttpError(400, `no account named ${name}; known: ${Object.keys(config.accounts).join(", ") || "none"}`);
       }
-      const replacement = await coordinator.adoptReplacement().catch((e) => {
-        throw new HttpError(503, `cannot verify a replacement for ${cloud.boat} with Boat: ${e.message}`);
+      const leftover = await coordinator.removeLeftover().catch((e) => {
+        throw new HttpError(503, e.message);
       });
-      if (replacement) {
-        if (!replacement.adopted) throw new HttpError(409, replacement.message);
-        seat.checkIns = new CheckIns();
-        channel.note(replacement.message);
-        release();
-        return { recovered: replacement.message };
+      if (leftover) {
+        if (!leftover.removed) throw new HttpError(409, leftover.message);
+        channel.note(leftover.message);
       }
       // The launch owns the reservation until it settles, even after an asynchronous HTTP reply.
       const launch = coordinator.start({ accounts, ttlMinutes }).then(
