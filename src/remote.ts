@@ -71,7 +71,11 @@ export interface RemoteCoordinatorRequest {
 }
 
 export type RemoteCreatedCoordinator = RemoteCoordinator;
-export type RemoteRestartRequest = Pick<RemoteCoordinatorRequest, "accounts" | "ttl_minutes">;
+export type RemoteRestartRequest = Pick<RemoteCoordinatorRequest, "accounts" | "ttl_minutes"> & { sync?: boolean };
+export type RemoteRestartResult =
+  | { restarting: RemoteCoordinator }
+  | { restarted: RemoteCoordinator; warnings?: string[] }
+  | { recovered: RemoteCoordinator; message: string };
 
 export interface RemoteLaunchResult {
   boat: string;
@@ -257,7 +261,7 @@ export class RemoteClient {
     return { created, ...(warnings?.length ? { warnings } : {}) };
   }
 
-  restartCoordinator(id: string, req: RemoteRestartRequest): Promise<{ restarted: RemoteCoordinator; warnings?: string[] }> {
+  restartCoordinator(id: string, req: RemoteRestartRequest): Promise<RemoteRestartResult> {
     return this.call("POST", `/api/coordinators/${encodeURIComponent(id)}/restart`, req);
   }
 

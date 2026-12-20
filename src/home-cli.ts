@@ -231,18 +231,24 @@ export async function newCoordinator(client: RemoteClient, req: RemoteCoordinato
 }
 
 /** Replace only the sandbox, not the coordinator whose id owns the work. */
-export async function restartCoordinator(client: RemoteClient, ref: string, flags: Pick<CoordinatorNewFlags, "ttl" | "account"> & { json?: boolean }, o: ChatOut = stdio): Promise<void> {
+export async function restartCoordinator(client: RemoteClient, ref: string, flags: Pick<CoordinatorNewFlags, "ttl" | "account"> & { json?: boolean; wait?: boolean }, o: ChatOut = stdio): Promise<void> {
   const req = cloudOptions(flags);
   const { id } = await client.findCoordinator(ref);
-  const { restarted, warnings } = await client.restartCoordinator(id, req);
-  for (const w of warnings ?? []) o.err(`warning: ${w}\n`);
-  if (flags.json) o.out(JSON.stringify(restarted, null, 2) + "\n");
-  else o.out(`${id}  ${restarted.name} restarted on ${restarted.cloud?.boat} (${restarted.cloud?.sandboxId})${restarted.paused ? " · paused" : ""}\n`);
+  const result = await client.restartCoordinator(id, { ...req, ...(flags.wait ? { sync: true } : {}) });
+  const c = "restarting" in result ? result.restarting : "recovered" in result ? result.recovered : result.restarted;
+  if ("restarted" in result) for (const w of result.warnings ?? []) o.err(`warning: ${w}\n`);
+  if (flags.json) o.out(JSON.stringify(c, null, 2) + "\n");
+  else {
+    const status = "restarting" in result ? `restarting on ${c.cloud?.boat}; check with flotilla chat ${id}`
+      : "recovered" in result ? result.message : `restarted on ${c.cloud?.boat} (${c.cloud?.sandboxId})`;
+    o.out(`${id}  ${c.name} ${status}${c.paused ? " · paused" : ""}\n`);
+  }
 }
 
 function coordinatorStatus(c: RemoteCoordinator, busy = c.busy): string {
   if (c.starting) return "starting";
   if (c.ended) return `ended · ${c.restartCommand}`;
+  if (c.cloud?.inactiveState) return `${c.cloud.inactiveState} · resume or remove the sandbox first`;
   return busy ? "working" : "idle";
 }
 
@@ -256,7 +262,7 @@ export async function listCoordinators(client: RemoteClient, opts: { json?: bool
   }
   if (!coordinators.length) o.err('no coordinators. Make one: flotilla coordinator new\n');
   for (const c of coordinators) {
-    o.out(`${c.id}  ${c.name}  ${c.paused && !c.ended ? "paused" : coordinatorStatus(c)}${c.retired ? " · retired" : ""}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""}\n`);
+    o.out(`${c.id}  ${c.name}  ${c.paused && !c.ended && !c.cloud?.inactiveState && !c.starting ? "paused" : coordinatorStatus(c)}${c.retired ? " · retired" : ""}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""}\n`);
   }
   return coordinators;
 }

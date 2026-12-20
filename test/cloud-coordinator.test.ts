@@ -17,7 +17,7 @@ import {
   type CoordinatorEvent,
 } from "../src/coordinator.ts";
 import { FLOTILLA_BUNDLE_FILE, Fleet, STUCK_NOTE, flotillaMcpConfigScript } from "../src/fleet.ts";
-import { listCoordinators } from "../src/home-cli.ts";
+import { listCoordinators, restartCoordinator } from "../src/home-cli.ts";
 import { RemoteClient } from "../src/remote.ts";
 import type { RelayMessage } from "../src/relay/hub.ts";
 import { Notifier } from "../src/notify.ts";
@@ -161,10 +161,10 @@ function fakeCloudBoat(opts: FakeBoatOptions = {}) {
   return { boxes, createdRequests, commands, prompts, steers, interrupts, deleted, fetchImpl };
 }
 
-async function openUi(fake: ReturnType<typeof fakeCloudBoat>, opts: { checkInMinutes?: number; relay?: Parameters<typeof serveUi>[1]["relay"]; aiProxy?: boolean; coordinators?: string; open?: OpenStore; notifier?: Notifier } = {}) {
+async function openUi(fake: ReturnType<typeof fakeCloudBoat>, opts: { checkInMinutes?: number; watchSeconds?: number; relay?: Parameters<typeof serveUi>[1]["relay"]; aiProxy?: boolean; coordinators?: string; open?: OpenStore; notifier?: Notifier } = {}) {
   const config = defaultConfig("me-");
   config.boat.aiProxy = opts.aiProxy ?? false;
-  config.coordinator = { apiKey: { fromCommand: "echo k" }, checkInMinutes: opts.checkInMinutes };
+  config.coordinator = { apiKey: { fromCommand: "echo k" }, checkInMinutes: opts.checkInMinutes, watchSeconds: opts.watchSeconds };
   const fleet = new Fleet(config, new BoatClient({ apiKey: "boat_full_secret", fetch: fake.fetchImpl }), { ANTHROPIC_API_KEY: "sk-ant-test", OPENAI_API_KEY: "sk-oai-test" }, async () => CATALOG);
   fleet.boatKey = "boat_full_secret";
   fleet.pollMs = 1;
@@ -1040,7 +1040,7 @@ test("restart keeps identity, launch settings, all accounts, boats, work, open i
   assert.equal((await p.post(`/api/open/${item.id}/approve`)).status, 409, "the answer would be lost");
   await p.post(p.path + "/pause");
   p.fleet.config.pushCi = { coordinators: [p.id] };
-  const result = await p.post(p.path + "/restart");
+  const result = await p.post(p.path + "/restart", { sync: true });
   assert.equal(result.status, 200, result.body.error);
   const restarted = result.body.restarted;
   assert.equal(restarted.id, p.id);
@@ -1097,7 +1097,7 @@ test("restart loads pre-change state and requires the complete account list, nev
   const accounts = ["openai", "anthropic"];
   for (const ttl_minutes of [0, 1441, "no"]) assert.equal((await p.post(path, { accounts, ttl_minutes })).status, 400);
   assert.equal(fake.createdRequests.length, 0);
-  const result = await p.post(path, { accounts, ttl_minutes: 90 });
+  const result = await p.post(path, { accounts, ttl_minutes: 90, sync: true });
   assert.equal(result.status, 200, result.body.error);
   assert.equal(fake.createdRequests[0].ttlSeconds, 5400);
   const saved = JSON.parse(readFileSync(join(dir, "old.json"), "utf8"));
@@ -1105,7 +1105,7 @@ test("restart loads pre-change state and requires the complete account list, nev
   assert.deepEqual(saved.info.cloud.accounts, accounts);
   assert.equal(saved.info.cloud.ttlMinutes, 90);
   fake.boxes.clear();
-  assert.equal((await p.post(path)).status, 200);
+  assert.equal((await p.post(path, { sync: true })).status, 200);
   assert.equal(fake.createdRequests[1].labels["flotilla.accounts"], accounts.join(","));
 });
 
@@ -1138,8 +1138,15 @@ test("restart reserves the seat before checking Boat; a second restart, close an
   const entered = deferred<void>();
   const finish = deferred<void>();
   t.after(() => finish.resolve());
-  p.fleet.boat.get = async (id) => { entered.resolve(); await finish.promise; return get(id); };
-  const first = p.post(p.path + "/restart");
+  let reads = 0;
+  p.fleet.boat.get = async (id) => {
+    if (++reads === 1) {
+      entered.resolve();
+      await finish.promise;
+    }
+    return get(id);
+  };
+  const first = p.post(p.path + "/restart", { sync: true });
   assert.equal(await Promise.race([first.then((r) => r.status), entered.promise]), undefined);
   assert.equal((await p.view()).starting, true);
   for (const action of ["restart", "close", "ask"]) {
@@ -1148,6 +1155,7 @@ test("restart reserves the seat before checking Boat; a second restart, close an
     assert.match(r.body.error, /starting/);
   }
   await p.ui.checkIn();
+  assert.equal(reads, 1, "the look must not race the restart's sandbox read, even if the channel is offline");
   assert.ok(!(await p.history()).some((e) => e.kind === "checkin"));
   finish.resolve();
   assert.equal((await first).status, 200);
@@ -1158,9 +1166,9 @@ test("a stale missing read cannot end a replacement; a failed restart stays ende
   const p = await cloudPage(t);
   p.fake.boxes.clear();
   const path = p.path + "/restart";
-  assert.equal((await p.post(path, { accounts: ["unknown"] })).status, 400);
+  assert.equal((await p.post(path, { accounts: ["unknown"], sync: true })).status, 400);
   assert.ok((await p.view()).cloud.endedAt);
-  assert.equal((await p.post(path)).status, 200);
+  assert.equal((await p.post(path, { sync: true })).status, 200);
   p.fake.boxes.clear();
   const get = p.fleet.boat.get.bind(p.fleet.boat);
   const entered = deferred<void>();
@@ -1174,14 +1182,14 @@ test("a stale missing read cannot end a replacement; a failed restart stays ende
   };
   const look = p.ui.watch();
   await entered.promise;
-  assert.equal((await p.post(path)).status, 200);
+  assert.equal((await p.post(path, { sync: true })).status, 200);
   finish.resolve();
   await look;
   assert.equal((await p.view()).cloud.endedAt, undefined);
 });
 
-async function expiringPage(t: TestContext, checkInMinutes?: number) {
-  const p = await cloudPage(t, { checkInMinutes }, { ttl_minutes: 1440 });
+async function expiringPage(t: TestContext, opts: Parameters<typeof openUi>[1] = {}) {
+  const p = await cloudPage(t, opts, { ttl_minutes: 1440 });
   const box = p.fake.boxes.get(p.cc.cloud.sandboxId);
   box.createdAt = new Date(Date.now() - 23 * 3600_000).toISOString();
   box.archiveAfter = new Date(Date.now() + 3600_000).toISOString();
@@ -1191,10 +1199,16 @@ async function expiringPage(t: TestContext, checkInMinutes?: number) {
   return { ...p, box, calls };
 }
 
-test("a live worker keeps its cloud coordinator on past the worker ceiling even with check-ins off", async (t) => {
-  const p = await expiringPage(t, 0);
+test("the watch timer keeps a cloud coordinator on past the worker ceiling with check-ins off", { timeout: 3000 }, async (t) => {
+  const p = await expiringPage(t, { checkInMinutes: 0, watchSeconds: 0.05 });
+  const extended = deferred<void>();
+  const extend = p.fleet.boat.extend;
+  p.fleet.boat.extend = async (id, ttl) => {
+    await extend(id, ttl);
+    extended.resolve();
+  };
   p.fake.boxes.set("bx_worker", worker(p.id));
-  await p.ui.checkIn();
+  await extended.promise;
   assert.deepEqual(p.calls, [[p.box.id, 86400]]);
   assert.ok(!(await p.history()).some((e) => e.kind === "checkin"));
 });
@@ -1288,7 +1302,7 @@ test("a starting coordinator refuses restart; a replacement shows starting inste
   assert.match(refused.body.error, /starting/);
   p.fake.boxes.clear();
   await p.ui.watch();
-  const replacement = p.post(p.path + "/restart");
+  const replacement = p.post(p.path + "/restart", { sync: true });
   await starting.promise;
   const view = await p.view();
   ready.resolve();
@@ -1304,4 +1318,162 @@ test("restart rejects malformed overrides rather than silently using saved accou
     assert.equal((await p.post(p.path + "/restart", invalid)).status, 400);
   }
   assert.equal(p.fake.createdRequests.length, 1);
+});
+
+test("the sandbox read distinguishes ended from stopped or failed, with or without a fleet row", async (t) => {
+  for (const state of ["404", "deleted", "archived", "stopped", "failed"]) {
+    for (const listed of [false, true]) await t.test(`${state}, ${listed ? "listed" : "missing"}`, async (t) => {
+      let say!: (m: RelayMessage) => void;
+      const relay = { status: async () => ({ up: true }), recent: async () => [], onMessage: (fn: typeof say) => (say = fn, () => {}) };
+      const p = await cloudPage(t, { relay });
+      const old = p.cc.cloud.sandboxId;
+      const box = p.fake.boxes.get(old);
+      box.state = state === "404" ? "deleted" : state;
+      if (!listed) p.fake.boxes.delete(old);
+      p.fake.boxes.set("bx_worker", worker(p.id));
+      const read = p.fleet.boat.get.bind(p.fleet.boat);
+      p.fleet.boat.get = async (id) => {
+        if (id !== old) return read(id);
+        if (state === "404") throw new BoatError(404, "missing", "get");
+        return box;
+      };
+      await p.ui.checkIn();
+      say({ id: "msg", from: "worker", to: "coordinator", text: "ready", at: 0 });
+      const view = await p.view();
+      const ended = ["404", "deleted", "archived"].includes(state);
+      assert.equal(Boolean(view.cloud.endedAt), ended);
+      const ask = await p.post(p.path + "/ask", { text: "hello" });
+      assert.equal(ask.status, 409);
+      assert.match(ask.body.error, ended ? /sandbox.*ended/ : new RegExp(state));
+      const chat = await p.history();
+      assert.ok(chat.some((e) => e.kind === "relay"));
+      assert.ok(!chat.some((e) => ["checkin", "busy", "error"].includes(e.kind)));
+      assert.equal(p.fake.prompts.length, 0);
+      const result = await p.post(p.path + "/restart", { sync: true });
+      if (ended) {
+        assert.equal(result.status, 200, result.body.error);
+        assert.notEqual(result.body.restarted.cloud.sandboxId, old);
+      } else {
+        assert.equal(result.status, 409);
+        assert.match(result.body.error, new RegExp(state + ".*resume or remove", "i"));
+        assert.equal(p.fake.createdRequests.length, 1);
+      }
+    });
+  }
+});
+
+test("a look or restart recovers a temporarily missing sandbox once, keeping its conversation", async (t) => {
+  for (const via of ["look", "restart"]) await t.test(via, async (t) => {
+    const p = await cloudPage(t, { checkInMinutes: 0 });
+    await p.post(p.path + "/ask", { text: "remember me" });
+    const before = p.saved().memory.conversationId;
+    assert.ok(before);
+    const box = p.fake.boxes.get(p.cc.cloud.sandboxId);
+    p.fake.boxes.clear();
+    await p.ui.watch();
+    assert.ok((await p.view()).cloud.endedAt);
+    p.fake.boxes.set(box.id, box);
+    if (via === "restart") {
+      const result = await p.post(p.path + "/restart");
+      assert.equal(result.status, 200, result.body.error);
+      assert.match(result.body.message, /no restart.*needed/i);
+    } else await p.ui.watch();
+    assert.equal((await p.view()).cloud.endedAt, undefined);
+    assert.equal(p.saved().info.cloud.endedAt, undefined);
+    await p.ui.watch();
+    const notes = (await p.history()).filter((e) => e.kind === "note" && /no restart.*needed/i.test(e.text));
+    assert.equal(notes.length, 1);
+    assert.equal((await p.post(p.path + "/ask", { text: "hello again" })).status, 200);
+    assert.equal(p.fake.createdRequests.length, 1);
+    assert.equal(p.fake.prompts[1].body.conversationId, before);
+    assert.equal(p.fake.prompts[1].body.prompt, "hello again");
+  });
+});
+
+test("a 60-minute sandbox renews below half its TTL, not on every look", async (t) => {
+  const p = await cloudPage(t, {}, { ttl_minutes: 60 });
+  const box = p.fake.boxes.get(p.cc.cloud.sandboxId);
+  p.fake.boxes.set("bx_worker", worker(p.id));
+  const calls: number[] = [];
+  p.fleet.boat.extend = async (id, seconds) => {
+    assert.equal(id, box.id);
+    assert.ok(seconds);
+    calls.push(seconds);
+    box.archiveAfter = new Date(Date.now() + seconds * 1000).toISOString();
+  };
+  box.archiveAfter = new Date(Date.now() + 29 * 60_000).toISOString();
+  await p.ui.watch();
+  assert.deepEqual(calls, [3600]);
+  // A minute of the new lease has passed by the next look.
+  box.archiveAfter = new Date(Date.parse(box.archiveAfter) - 60_000).toISOString();
+  await p.ui.watch();
+  assert.deepEqual(calls, [3600]);
+});
+
+test("CLI restart returns before a slow launch times out; the seat stays reserved until ready", { timeout: 5000 }, async (t) => {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  const launch = p.fleet.launch.bind(p.fleet);
+  const finish = deferred<void>();
+  const ready = deferred<void>();
+  p.fleet.launch = async (opts) => {
+    await finish.promise;
+    const box = await launch(opts);
+    ready.resolve();
+    return box;
+  };
+  const client = new RemoteClient({ url: p.ui.url }, (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(1000) }));
+  let out = "";
+  try {
+    await restartCoordinator(client, p.id, {}, { out: (s) => { out += s; }, err: () => {} });
+    assert.match(out, /restarting/i);
+    assert.equal((await p.view()).starting, true);
+    assert.equal((await p.post(p.path + "/restart")).status, 409);
+  } finally {
+    finish.resolve();
+    await ready.promise;
+  }
+  const view = await p.view();
+  assert.equal(view.starting, false);
+  assert.notEqual(view.cloud.sandboxId, p.cc.cloud.sandboxId);
+  assert.ok((await p.history()).some((e) => e.kind === "note" && /restarted.*ready|ready.*restarted/i.test(e.text)));
+});
+
+test("a background restart reports launch failure in chat and unlocks for --wait", async (t) => {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  const launch = p.fleet.launch;
+  p.fleet.launch = async () => { throw new Error("no capacity"); };
+  const r = await p.post(p.path + "/restart");
+  assert.equal(r.status, 200);
+  assert.ok(r.body.restarting.starting);
+  assert.ok((await p.history()).some((e) => e.kind === "note" && e.tone === "error" && /restart.*no capacity/i.test(e.text)));
+  const failed = await p.view();
+  assert.ok(!failed.starting && failed.ended);
+  p.fleet.launch = launch;
+  assert.equal((await p.post(p.path + "/restart", { sync: true })).body.restarted.starting, false);
+});
+
+test("a late 404 from an older look cannot undo recovery of the same sandbox", { timeout: 5000 }, async (t) => {
+  const p = await cloudPage(t);
+  const box = p.fake.boxes.get(p.cc.cloud.sandboxId);
+  p.fake.boxes.clear();
+  await p.ui.watch();
+  const get = p.fleet.boat.get.bind(p.fleet.boat);
+  const entered = deferred<void>();
+  const finish = deferred<void>();
+  p.fleet.boat.get = async () => {
+    p.fleet.boat.get = get;
+    entered.resolve();
+    await finish.promise;
+    throw new BoatError(404, "missing", "get");
+  };
+  const late = p.ui.watch();
+  await entered.promise;
+  p.fake.boxes.set(box.id, box);
+  const result = await p.post(p.path + "/restart");
+  finish.resolve();
+  await late;
+  assert.equal(result.status, 200);
+  assert.equal((await p.view()).cloud.endedAt, undefined);
 });

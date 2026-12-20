@@ -385,8 +385,10 @@ export interface CoordinatorCloud {
   sandboxId?: string;
   /** Full launch account list. Older files kept only the first account on CoordinatorInfo. */
   accounts?: string[];
-  /** When Boat confirmed the sandbox no longer exists. */
+  /** When Boat confirmed the sandbox is gone, deleted or archived. */
   endedAt?: number;
+  /** Still exists but cannot take a turn until resumed or removed. */
+  inactiveState?: "stopped" | "failed";
   /** Boat harness running on the coordinator boat (e.g. `claude`, `codex`). */
   harness?: string;
   /** Model id running on the coordinator boat. */
@@ -926,7 +928,8 @@ export class CloudCoordinator implements CoordinatorBackend {
   private startError: string | undefined;
   private closed = false;
   private lifetime = new AbortController();
-  onEnded?: () => void;
+  private sandboxRead = 0;
+  onAvailabilityChange?: (message: string) => void;
   /** Messages told into the running turn, kept until too old to send again if the agent server drops the turn. */
   private told: { text: string; at: number; sender: string }[] = [];
   private now: () => number;
@@ -958,8 +961,13 @@ export class CloudCoordinator implements CoordinatorBackend {
     return Boolean(this.startingPromise);
   }
 
+  /** Even a sandbox last seen as ended may come back under the same id. */
+  get canCheck(): boolean {
+    return this.ready && !this.closed && !this.isStarting;
+  }
+
   get isReady(): boolean {
-    return this.ready && !this.closed && this.cloud.endedAt === undefined;
+    return this.canCheck && !this.unavailableState;
   }
 
   get error(): string | undefined {
@@ -974,35 +982,63 @@ export class CloudCoordinator implements CoordinatorBackend {
     return `flotilla coordinator restart ${this.id}`;
   }
 
-  get endedMessage(): string {
-    return `This coordinator's cloud sandbox has ended. Restart it with ${this.restartCommand}`;
+  get unavailableState(): "ended" | "stopped" | "failed" | undefined {
+    return this.cloud.endedAt !== undefined ? "ended" : this.cloud.inactiveState;
   }
 
-  /** A missing fleet row isn't proof. Only a 404 reading this exact sandbox is. */
-  async checkEnded(): Promise<boolean> {
+  get unavailableMessage(): string | undefined {
+    if (this.cloud.inactiveState) return `This coordinator's sandbox is ${this.cloud.inactiveState}. Please resume or remove that sandbox first.`;
+    if (this.cloud.endedAt !== undefined) return `This coordinator's cloud sandbox has ended. Restart it with ${this.restartCommand}`;
+  }
+
+  get recoveredMessage(): string {
+    return "This coordinator's sandbox is running again. No restart was needed; the earlier conversation continues.";
+  }
+
+  /** Only a read by id confirms loss or recovery. Unknown states never authorize a replacement. */
+  async checkSandbox(): Promise<"ended" | "inactive" | "running" | "unknown"> {
     const id = this.cloud.sandboxId;
-    if (!id) return false;
+    if (!id) return "unknown";
+    const read = ++this.sandboxRead;
+    let state: string;
     try {
-      await this.fleet.boat.get(id);
-      return false;
+      state = (await this.fleet.boat.get(id)).state;
     } catch (e) {
       if (!(e instanceof BoatError && e.status === 404)) throw e;
+      state = "deleted";
     }
-    // A delayed answer for an old sandbox must not end its replacement.
-    if (this.closed || this.isStarting || this.cloud.sandboxId !== id) return false;
-    if (this.cloud.endedAt === undefined) {
-      this.cloud.endedAt = this.now();
-      this.lifetime.abort();
-      this.onEnded?.();
+    // A delayed answer must not undo a more recent recovery or affect a replacement.
+    if (read !== this.sandboxRead || this.closed || this.isStarting || this.cloud.sandboxId !== id) return "unknown";
+    const before = this.unavailableState;
+    if (state === "deleted" || state === "archived") {
+      delete this.cloud.inactiveState;
+      this.cloud.endedAt ??= this.now();
+    } else if (state === "stopped" || state === "failed") {
+      delete this.cloud.endedAt;
+      this.cloud.inactiveState = state;
+    } else if (["ready", "running", "idle"].includes(state)) {
+      delete this.cloud.endedAt;
+      delete this.cloud.inactiveState;
+    } else return "unknown";
+
+    const after = this.unavailableState;
+    if (before !== after) {
+      if (after) this.lifetime.abort();
+      else {
+        this.lifetime = new AbortController();
+        this.startError = undefined;
+      }
+      this.onAvailabilityChange?.(this.unavailableMessage ?? this.recoveredMessage);
     }
-    return true;
+    return this.cloud.inactiveState ? "inactive" : after ? "ended" : "running";
   }
 
-  /** A turn can discover an expiry before the next fleet look. The chat note replaces that error. */
-  private async endedDuringTurn(e: unknown): Promise<boolean> {
-    if (this.cloud.endedAt !== undefined) return true;
-    if (!this.onEnded || !(/^no boat named /.test((e as Error).message) || (e instanceof BoatError && e.status === 404))) return false;
-    return this.checkEnded().catch(() => false);
+  /** A turn can discover an outage before the next fleet look. The chat note replaces that error. */
+  private async unavailableDuringTurn(e: unknown): Promise<boolean> {
+    if (this.unavailableState) return true;
+    if (!this.onAvailabilityChange || !(/^no boat named /.test((e as Error).message) || (e instanceof BoatError && e.status === 404))) return false;
+    await this.checkSandbox().catch(() => {});
+    return Boolean(this.unavailableState);
   }
 
   /** Launches the cloud coordinator Boat sandbox and registers `flotilla mcp` on it. */
@@ -1026,6 +1062,7 @@ export class CloudCoordinator implements CoordinatorBackend {
         launchMode: "permissive",
         role: "coordinator",
         coordinatorIdentity: this.id,
+        ...(this.cloud.endedAt !== undefined ? { replacingSandbox: this.cloud.sandboxId } : {}),
         registerFlotillaMcp: true,
         rulesOverride: coordinatorSystemPrompt({
           simulators: isRysticEnabled(this.fleet.config),
@@ -1127,8 +1164,8 @@ export class CloudCoordinator implements CoordinatorBackend {
       yield { kind: "error", message: "cloud coordinators do not support image attachments yet" };
       return;
     }
-    if (this.cloud.endedAt !== undefined) {
-      yield { kind: "error", message: this.endedMessage };
+    if (this.unavailableMessage) {
+      yield { kind: "error", message: this.unavailableMessage };
       return;
     }
     signal = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
@@ -1178,7 +1215,7 @@ export class CloudCoordinator implements CoordinatorBackend {
       }
       yield { kind: "done" };
     } catch (e) {
-      if (!(await this.endedDuringTurn(e))) yield { kind: "error", message: (e as Error).message };
+      if (!(await this.unavailableDuringTurn(e))) yield { kind: "error", message: (e as Error).message };
     } finally {
       this.busy = false;
     }
@@ -1238,8 +1275,8 @@ export class CloudCoordinator implements CoordinatorBackend {
       yield { kind: "error", message: "the coordinator is still working on the last message" };
       return;
     }
-    if (this.cloud.endedAt !== undefined) {
-      yield { kind: "error", message: this.endedMessage };
+    if (this.unavailableMessage) {
+      yield { kind: "error", message: this.unavailableMessage };
       return;
     }
     signal = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
@@ -1265,7 +1302,7 @@ export class CloudCoordinator implements CoordinatorBackend {
       }
       yield { kind: "done" };
     } catch (e) {
-      if (!(await this.endedDuringTurn(e))) yield { kind: "error", message: (e as Error).message };
+      if (!(await this.unavailableDuringTurn(e))) yield { kind: "error", message: (e as Error).message };
     } finally {
       this.busy = false;
     }

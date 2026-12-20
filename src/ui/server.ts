@@ -1284,11 +1284,12 @@ export async function serveUi(
       seat.keep();
     };
     if (coordinator instanceof CloudCoordinator) {
-      channel.setOffline(info.cloud?.endedAt !== undefined);
-      coordinator.onEnded = () => {
+      channel.setOffline(Boolean(coordinator.unavailableState));
+      coordinator.onAvailabilityChange = (message) => {
         seat.checkInDue = false;
-        channel.setOffline(true);
-        channel.note(coordinator.endedMessage, "error");
+        const offline = Boolean(coordinator.unavailableState);
+        channel.note(message, offline ? "error" : undefined);
+        channel.setOffline(offline || Boolean(seat.transition));
       };
     }
     channel.onChange = seat.keep;
@@ -1331,7 +1332,8 @@ export async function serveUi(
     // a local one's conversation is told what happened, or, when it could not be carried over, given the message again.
     const follow = coordinator instanceof CloudCoordinator ? () => coordinator.follow() : undefined;
     const fresh = !info.cloud && (!resumed || !state.memory.sessionId);
-    if (info.cloud?.endedAt === undefined && channel.resumeCut({ ...(follow ? { follow } : {}), fresh })) logLine(`coordinator ${info.name} (${info.id}): carrying on the turn the restart cut short`);
+    if (coordinator instanceof CloudCoordinator && coordinator.unavailableState) return seat;
+    if (channel.resumeCut({ ...(follow ? { follow } : {}), fresh })) logLine(`coordinator ${info.name} (${info.id}): carrying on the turn the restart cut short`);
     return seat;
   };
   const create = (name?: string, account?: string, cloud?: CoordinatorCloud, id?: string): Seat => {
@@ -1521,7 +1523,7 @@ export async function serveUi(
   const latest = () => [...seats.values()].sort((a, b) => b.touched - a.touched || b.info.createdAt - a.info.createdAt)[0];
   /** True for a boat that works for `info`: one it launched, or the boat a cloud coordinator runs on. */
   const worksFor = (b: BoatInfo, info: CoordinatorInfo): boolean =>
-    b.coordinator === info.id || Boolean(info.cloud && info.cloud.endedAt === undefined && (info.cloud.sandboxId ? b.id === info.cloud.sandboxId : b.name === info.cloud.boat));
+    b.coordinator === info.id || Boolean(info.cloud && !info.cloud.inactiveState && info.cloud.endedAt === undefined && (info.cloud.sandboxId ? b.id === info.cloud.sandboxId : b.name === info.cloud.boat));
   /** True for a boat whose coordinator the person paused: the work tracker keeps it on until they resume it. */
   const heldBoat = (b: BoatInfo): boolean => [...seats.values()].some((s) => s.info.heldAt !== undefined && worksFor(b, s.info));
   /**
@@ -1572,27 +1574,44 @@ export async function serveUi(
     if (!cloud.sandboxId) throw new HttpError(409, "no saved sandbox id; cannot confirm that the coordinator's sandbox ended");
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "restart takes an object");
     const ttlMinutes = cloudTtl(body.ttl_minutes, cloud.ttlMinutes);
-    const accounts = body.accounts === undefined ? cloud.accounts : body.accounts;
-    if (!Array.isArray(accounts) || !accounts.length || accounts.some((a) => typeof a !== "string" || !a.trim())) {
-      throw new HttpError(400, "give the full account list: repeat --account <name> for each account");
-    }
-
+    const wasOffline = Boolean(coordinator.unavailableState);
     seat.transition = "restarting";
     channel.setOffline(true);
+    const release = () => {
+      delete seat.transition;
+      channel.setOffline(Boolean(coordinator.unavailableState));
+    };
     try {
-      const ended = await coordinator.checkEnded().catch((e) => {
+      const state = await coordinator.checkSandbox().catch((e) => {
         throw new HttpError(503, `cannot verify the coordinator sandbox with Boat: ${e.message}`);
       });
-      if (!ended) throw new HttpError(409, `the coordinator's sandbox ${cloud.boat} still exists`);
-      const { warnings } = await coordinator.start({ accounts, ttlMinutes }).catch((e) => {
-        throw new HttpError(400, `could not restart ${info.name}: ${e.message}`);
-      });
-      seat.checkIns = new CheckIns();
-      channel.note(coordinator.restartedMessage + (warnings.length ? " " + warnings.join(" ") : ""));
-      return { warnings };
-    } finally {
-      delete seat.transition;
-      channel.setOffline(cloud.endedAt !== undefined);
+      if (state === "running" && wasOffline) {
+        release();
+        return { recovered: coordinator.recoveredMessage };
+      }
+      if (state === "inactive") throw new HttpError(409, coordinator.unavailableMessage!);
+      if (state !== "ended") throw new HttpError(409, `the coordinator's sandbox ${cloud.boat} still exists`);
+      const accounts = body.accounts === undefined ? cloud.accounts : body.accounts;
+      if (!Array.isArray(accounts) || !accounts.length || accounts.some((a) => typeof a !== "string" || !a.trim())) {
+        throw new HttpError(400, "give the full account list: repeat --account <name> for each account");
+      }
+      // The launch owns the reservation until it settles, even after an asynchronous HTTP reply.
+      const launch = coordinator.start({ accounts, ttlMinutes }).then(
+        ({ warnings }) => {
+          seat.checkIns = new CheckIns();
+          channel.note(`Cloud sandbox ${cloud.boat} is ready. ${coordinator.restartedMessage}` + (warnings.length ? " " + warnings.join(" ") : ""));
+          return { warnings };
+        },
+        (e) => {
+          const message = `Could not restart ${info.name}: ${e.message}`;
+          channel.note(message, "error");
+          throw new HttpError(400, message);
+        },
+      ).finally(release);
+      return { launch };
+    } catch (e) {
+      release();
+      throw e;
     }
   };
   const viewOf = (seat: Seat) => {
@@ -1713,15 +1732,16 @@ export async function serveUi(
   const watchSeconds = config.coordinator?.watchSeconds ?? DEFAULT_WATCH_SECONDS;
   const glance = opts.glance ?? ((boats: BoatInfo[]) => glanceFleet(fleet!, boats));
   const outage = new Outage((line) => logLine(line));
+  const live = (b: BoatInfo) => ["ready", "running", "idle"].includes(b.state);
   /** Renew from now, directly by sandbox id as in pauseSeat: a worker's lifetime cap does not apply here. */
   const keepCloudAlive = async (info: CoordinatorInfo, box: BoatInfo, boats: BoatInfo[]) => {
     if (!fleet || !info.cloud || info.retiredAt !== undefined || config.coordinator?.keepCloudAlive === false) return;
-    const live = (b: BoatInfo) => ["ready", "running", "idle"].includes(b.state);
-    if (!live(box) || !box.expiresAt) return;
+    if (!box.expiresAt) return;
     const left = Date.parse(box.expiresAt) - Date.now();
     const ttl = Math.round((info.cloud.ttlMinutes ?? DEFAULT_CLOUD_COORDINATOR_TTL_MINUTES) * 60);
-    // Never shorten a sandbox, even when the chosen TTL is under two hours.
-    if (!Number.isFinite(left) || left >= 2 * 3600_000 || left >= ttl * 1000) return;
+    // Leave at least half of a short lease between renewals.
+    const renewBelowMs = Math.min(2 * 3600_000, (ttl * 1000) / 2);
+    if (!Number.isFinite(left) || left >= renewBelowMs) return;
     const coordinator = info.id;
     const needed = boats.some((b) => b.role !== "coordinator" && b.coordinator === coordinator && live(b))
       || workStore().list({ coordinator }).some((i) => asRead(i).state !== "done")
@@ -1732,7 +1752,7 @@ export async function serveUi(
   const look = async (full: boolean, only?: Seat): Promise<void> => {
     if (!fleet) return;
     // Turning off model check-ins does not turn off sandbox maintenance.
-    if (checkInMinutes <= 0 && ![...seats.values()].some((s) => s.coordinator instanceof CloudCoordinator && s.coordinator.isReady)) return;
+    if (checkInMinutes <= 0 && ![...seats.values()].some((s) => s.coordinator instanceof CloudCoordinator && s.coordinator.canCheck)) return;
     let boats: BoatInfo[];
     try {
       boats = await fleet.list();
@@ -1746,11 +1766,11 @@ export async function serveUi(
       const { coordinator } = seat;
       const sandboxId = seat.info.cloud?.sandboxId;
       if (coordinator instanceof CloudCoordinator) {
-        if (seat.transition || !coordinator.isReady || coordinator.isStarting) continue;
+        if (seat.transition || !coordinator.canCheck) continue;
         const box = boats.find((b) => b.id === sandboxId);
-        if (!box) {
-          await coordinator.checkEnded().catch(report(`checking ${coordinator.boatName}`));
-          continue;
+        if (!box || !live(box) || !coordinator.isReady) {
+          const state = await coordinator.checkSandbox().catch(report(`checking ${coordinator.boatName}`));
+          if (state !== "running" || !box || !live(box) || seat.transition) continue;
         }
         await keepCloudAlive(seat.info, box, boats).catch(report(`keeping ${coordinator.boatName} on`));
       }
@@ -2632,7 +2652,13 @@ export async function serveUi(
         if (seats.get(id) !== seat) return send(res, 404, { error: `no coordinator ${id}; it may have been closed` });
         if (seat.transition) return send(res, 409, { error: `the coordinator is ${seat.transition}; wait for it to finish` });
         if (action === "restart") {
-          const { warnings } = await restartSeat(seat, body);
+          const { recovered, launch } = await restartSeat(seat, body);
+          if (!launch) return send(res, 200, { recovered: viewOf(seat), message: recovered });
+          if (!body.sync) {
+            void launch.catch(report(`restarting coordinator ${id}`));
+            return send(res, 200, { restarting: viewOf(seat) });
+          }
+          const { warnings } = await launch;
           return send(res, 200, { restarted: viewOf(seat), ...(warnings.length ? { warnings } : {}) });
         }
         if (action === "pause") return send(res, 200, { ...viewOf(seat), ...(await pauseSeat(seat)) });
@@ -2653,8 +2679,8 @@ export async function serveUi(
           return send(res, 200, { ...viewOf(seat), changed: was !== (action === "retire") });
         }
         if (action === "ask") {
-          if (seat.coordinator instanceof CloudCoordinator && seat.info.cloud?.endedAt !== undefined) {
-            return send(res, 409, { error: seat.coordinator.endedMessage });
+          if (seat.coordinator instanceof CloudCoordinator && seat.coordinator.unavailableMessage) {
+            return send(res, 409, { error: seat.coordinator.unavailableMessage });
           }
           const text = String(body.text ?? "");
           let parsed: { attachments: ImageAttachment[]; buffers: Buffer[] };
@@ -2710,7 +2736,7 @@ export async function serveUi(
             if (seat.coordinator instanceof CloudCoordinator) {
               seat.coordinator.cancelClose();
               delete seat.transition;
-              seat.channel.setOffline(seat.info.cloud?.endedAt !== undefined);
+              seat.channel.setOffline(Boolean(seat.coordinator.unavailableState));
             }
             throw e;
           }
@@ -2913,7 +2939,7 @@ export async function serveUi(
           const seat = seats.get(item.coordinator);
           if (!seat) throw new OpenConflict(`${id} is for coordinator ${item.coordinator}, which is not on this page (closed?); dismiss it, or tell another coordinator`);
           if (seat.transition) throw new OpenConflict(`the coordinator is ${seat.transition}; wait for it to finish`);
-          if (seat.coordinator instanceof CloudCoordinator && seat.info.cloud?.endedAt !== undefined) throw new OpenConflict(seat.coordinator.endedMessage);
+          if (seat.coordinator instanceof CloudCoordinator && seat.coordinator.unavailableMessage) throw new OpenConflict(seat.coordinator.unavailableMessage);
           const kindWord = item.kind === "ruling" ? "ruling" : "follow-up";
           let text: string;
           let resolution: string;
