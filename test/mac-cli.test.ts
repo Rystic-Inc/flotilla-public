@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BoatClient } from "../src/boat.ts";
+import { BoatClient, BoatError } from "../src/boat.ts";
 import { CATALOG_URL, parseCatalog } from "../src/catalog.ts";
 import { defaultConfig, saveConfig, type CloudConfig } from "../src/config.ts";
 import { BoatPermissionError, Fleet } from "../src/fleet.ts";
@@ -309,7 +309,7 @@ test("coordinator new makes a coordinator on the home box, prints its id, name a
     assert.match(refused.stderr, /a coordinator cannot run on nobody/);
     const noSub = await m.run(["coordinator"]);
     assert.equal(noSub.code, 1);
-    assert.match(noSub.stderr, /coordinator needs new or ls/);
+    assert.match(noSub.stderr, /coordinator needs new, ls or restart/);
   } finally {
     m.cleanup();
     await home.close();
@@ -446,4 +446,30 @@ test("CI push: a local task launch fails before provisioning if there is no trac
   const result = await m.run(["launch", "lane", "--agent", "codex", "--task", "Fix it", "--local", "--port", "1"]);
   assert.notEqual(result.code, 0);
   assert.match(result.stderr, /CI delivery needs a running Flotilla page/);
+});
+
+test("coordinator restart resolves a name or id, sends every account and TTL, and prints the new sandbox", async (t) => {
+  const home = await homeBox();
+  const m = mac(home.ui.url);
+  t.after(() => m.cleanup());
+  t.after(() => home.close());
+  let n = 0;
+  home.fleet.launch = async (opts) => ({
+    name: opts.name, harness: "claude", accounts: opts.accounts ?? [], id: "bx_" + ++n, state: "ready",
+  });
+  home.fleet.boat.get = async () => { throw new BoatError(404, "missing", "get"); };
+  const made = await m.run(["coordinator", "new", "--mode", "cloud", "--harness", "claude", "--name", "Test ship", "--json"]);
+  assert.equal(made.code, 0, made.stderr);
+  const { id } = JSON.parse(made.stdout);
+  const result = await m.run(["coordinator", "restart", "TEST ship", "--account", "a", "--account", "b", "--ttl", "90", "--json"]);
+  assert.equal(result.code, 0, result.stderr);
+  const restarted = JSON.parse(result.stdout);
+  assert.equal(restarted.id, id);
+  assert.deepEqual(restarted.cloud.accounts, ["a", "b"]);
+  assert.equal(restarted.cloud.ttlMinutes, 90);
+  assert.equal(restarted.cloud.sandboxId, "bx_2");
+  const again = await m.run(["coordinator", "restart", id]);
+  assert.equal(again.code, 0, again.stderr);
+  assert.match(again.stdout, new RegExp(`Test ship.*coord-${id}.*bx_3`));
+  assert.match((await m.run(["coordinator", "restart", id, "--ttl", "1441"])).stderr, /--ttl/);
 });

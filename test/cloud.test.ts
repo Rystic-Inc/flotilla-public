@@ -411,7 +411,7 @@ test("cloudHomeConfig strips raw keys, macOS keychain commands, and envFiles whi
   base.envFiles = ["~/.env"];
   base.slack = { botToken: { fromCommand: "security find-generic-password -s flotilla:slack:SLACK_BOT_TOKEN -w" }, user: "U123" };
   base.packs.work = { repos: ["org/repo"], accounts: ["anthropic"], envFiles: ["~/.secrets"], allowEnvFiles: true, forwardEnvFiles: true };
-  base.coordinator = { account: "anthropic", claudeConfigDir: "~/.claude", checkInMinutes: 5 };
+  base.coordinator = { account: "anthropic", claudeConfigDir: "~/.claude", checkInMinutes: 5, keepCloudAlive: false };
 
   const home = cloudHomeConfig(base, {
     proxiedEnvs: { anthropic: { environment: "flotilla-anthropic", profile: "flotilla-anthropic" } },
@@ -433,6 +433,7 @@ test("cloudHomeConfig strips raw keys, macOS keychain commands, and envFiles whi
   assert.equal(home.coordinator?.boatProxy, true);
   assert.equal(home.coordinator?.claudeConfigDir, undefined);
   assert.equal(home.coordinator?.checkInMinutes, 5);
+  assert.equal(home.coordinator?.keepCloudAlive, false);
   assert.deepEqual(home.slack, { user: "U123", botToken: { fromFile: CLOUD_SLACK_BOT_FILE } });
   assert.equal(home.rystic, undefined);
 

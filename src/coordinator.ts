@@ -10,7 +10,7 @@ import { claudeCompactEnv } from "./compaction.ts";
 import { expandHome, loadEnv, resolveSecret, type SecretRef } from "./env.ts";
 import { COORDINATOR_HARNESS, growth } from "./usage/ledger.ts";
 import type { ModelUsage } from "./usage/reader.ts";
-import { STUCK_ABORT_RE, isTransient, pause, type AgentEvent } from "./boat.ts";
+import { BoatError, STUCK_ABORT_RE, isTransient, pause, type AgentEvent } from "./boat.ts";
 import { STUCK_NOTE, type Fleet, type Turn } from "./fleet.ts";
 import { asActor } from "./audit.ts";
 import { FLOTILLA, YOU, joinSenders } from "./senders.ts";
@@ -383,6 +383,10 @@ export interface CoordinatorCloud {
   boat: string;
   /** Boat sandbox id once created. */
   sandboxId?: string;
+  /** Full launch account list. Older files kept only the first account on CoordinatorInfo. */
+  accounts?: string[];
+  /** When Boat confirmed the sandbox no longer exists. */
+  endedAt?: number;
   /** Boat harness running on the coordinator boat (e.g. `claude`, `codex`). */
   harness?: string;
   /** Model id running on the coordinator boat. */
@@ -415,7 +419,7 @@ export interface CoordinatorInfo {
   cloud?: CoordinatorCloud;
   /** When the person paused it (`flotilla pause`): nothing but their own messages wakes it, and its boats are kept on, until they resume it. */
   heldAt?: number;
-  /** When the person retired it (`flotilla retire`): the work tree no longer draws it or its work items; nothing else changes. */
+  /** When the person retired it: the tree hides it and its work, and its cloud sandbox no longer renews. */
   retiredAt?: number;
   createdAt: number;
 }
@@ -425,6 +429,8 @@ export interface CoordinatorMemory {
   sessionId?: string;
   /** Boat conversation id for a cloud coordinator. */
   conversationId?: string;
+  /** The first turn in a replacement sandbox still needs its notice. */
+  restartNotice?: boolean;
   /** A session is found only on the account and in the directory it was started. */
   account?: string;
   cwd?: string;
@@ -914,10 +920,13 @@ export class CloudCoordinator implements CoordinatorBackend {
   private fleet: Fleet;
   private busy = false;
   private conversationId: string | undefined;
+  private restartNotice = false;
   private startingPromise: Promise<{ warnings: string[] }> | undefined;
   private ready = false;
   private startError: string | undefined;
   private closed = false;
+  private lifetime = new AbortController();
+  onEnded?: () => void;
   /** Messages told into the running turn, kept until too old to send again if the agent server drops the turn. */
   private told: { text: string; at: number; sender: string }[] = [];
   private now: () => number;
@@ -940,16 +949,60 @@ export class CloudCoordinator implements CoordinatorBackend {
     return this.busy;
   }
 
+  /** Fleet.find accepts an id. A new sandbox can have the old name before the next look. */
+  private get sandboxRef(): string {
+    return this.cloud.sandboxId ?? this.cloud.boat;
+  }
+
   get isStarting(): boolean {
     return Boolean(this.startingPromise);
   }
 
   get isReady(): boolean {
-    return this.ready;
+    return this.ready && !this.closed && this.cloud.endedAt === undefined;
   }
 
   get error(): string | undefined {
     return this.startError;
+  }
+
+  get restartedMessage(): string {
+    return "This cloud coordinator has restarted and the earlier conversation is gone.";
+  }
+
+  get restartCommand(): string {
+    return `flotilla coordinator restart ${this.id}`;
+  }
+
+  get endedMessage(): string {
+    return `This coordinator's cloud sandbox has ended. Restart it with ${this.restartCommand}`;
+  }
+
+  /** A missing fleet row isn't proof. Only a 404 reading this exact sandbox is. */
+  async checkEnded(): Promise<boolean> {
+    const id = this.cloud.sandboxId;
+    if (!id) return false;
+    try {
+      await this.fleet.boat.get(id);
+      return false;
+    } catch (e) {
+      if (!(e instanceof BoatError && e.status === 404)) throw e;
+    }
+    // A delayed answer for an old sandbox must not end its replacement.
+    if (this.closed || this.isStarting || this.cloud.sandboxId !== id) return false;
+    if (this.cloud.endedAt === undefined) {
+      this.cloud.endedAt = this.now();
+      this.lifetime.abort();
+      this.onEnded?.();
+    }
+    return true;
+  }
+
+  /** A turn can discover an expiry before the next fleet look. The chat note replaces that error. */
+  private async endedDuringTurn(e: unknown): Promise<boolean> {
+    if (this.cloud.endedAt !== undefined) return true;
+    if (!this.onEnded || !(/^no boat named /.test((e as Error).message) || (e instanceof BoatError && e.status === 404))) return false;
+    return this.checkEnded().catch(() => false);
   }
 
   /** Launches the cloud coordinator Boat sandbox and registers `flotilla mcp` on it. */
@@ -965,7 +1018,7 @@ export class CloudCoordinator implements CoordinatorBackend {
         harness: opts.harness ?? this.cloud.harness,
         model: opts.model ?? this.cloud.model,
         effort: opts.effort ?? this.cloud.effort,
-        accounts: opts.accounts ?? (this.account ? [this.account] : undefined),
+        accounts: opts.accounts ?? this.cloud.accounts,
         pack: "none",
         type,
         ttlSeconds: Math.round(ttlMinutes * 60),
@@ -990,7 +1043,14 @@ export class CloudCoordinator implements CoordinatorBackend {
       this.cloud.effort = launched.effort;
       this.cloud.type = type;
       this.cloud.ttlMinutes = ttlMinutes;
-      if (!this.account && launched.accounts.length) this.account = launched.accounts[0];
+      this.cloud.accounts = launched.accounts;
+      this.account = launched.accounts[0];
+      if (this.cloud.endedAt !== undefined) {
+        this.reset();
+        this.restartNotice = true;
+        delete this.cloud.endedAt;
+        this.lifetime = new AbortController();
+      }
       this.ready = true;
       this.onMemory?.();
       return { warnings: launched.warnings ?? [] };
@@ -1010,12 +1070,12 @@ export class CloudCoordinator implements CoordinatorBackend {
   }
 
   steer(text: string, images?: ImageAttachment[], from: SteerFrom = "person"): boolean {
-    if (!this.busy || !this.ready || this.closed || images?.length) return false;
+    if (!this.busy || !this.isReady || images?.length) return false;
     const at = this.now();
     // The person's own words, or the page's news of the boats.
     const sender = from === "person" ? YOU : FLOTILLA;
     this.told = [...this.told.filter((t) => at - t.at <= RESEND_WINDOW_MS), { text, at, sender }];
-    void this.fleet.steer(this.cloud.boat, text, sender).catch(() => {});
+    void this.fleet.steer(this.sandboxRef, text, sender).catch(() => {});
     return true;
   }
 
@@ -1026,24 +1086,32 @@ export class CloudCoordinator implements CoordinatorBackend {
   memory(): CoordinatorMemory {
     return {
       ...(this.conversationId ? { conversationId: this.conversationId } : {}),
+      ...(this.restartNotice ? { restartNotice: true } : {}),
       ...(this.account ? { account: this.account } : {}),
     };
   }
 
   restore(m: CoordinatorMemory): boolean {
     this.conversationId = m.conversationId;
+    this.restartNotice = Boolean(m.restartNotice);
     this.ready = true;
     return true;
+  }
+
+  /** A failed stop or release leaves this seat open for a retry. */
+  cancelClose(): void {
+    this.closed = false;
   }
 
   /** Stops the underlying cloud coordinator Boat sandbox (if still running). */
   async stop(): Promise<void> {
     this.closed = true;
+    if (this.cloud.endedAt !== undefined) return;
     if (this.startingPromise) {
       await this.startingPromise.catch(() => {});
     }
     try {
-      await this.fleet.stop(this.cloud.boat);
+      await this.fleet.stop(this.sandboxRef);
     } catch (e) {
       const msg = (e as Error).message;
       if (!/no boat named|404/i.test(msg)) throw e;
@@ -1059,6 +1127,11 @@ export class CloudCoordinator implements CoordinatorBackend {
       yield { kind: "error", message: "cloud coordinators do not support image attachments yet" };
       return;
     }
+    if (this.cloud.endedAt !== undefined) {
+      yield { kind: "error", message: this.endedMessage };
+      return;
+    }
+    signal = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
     this.busy = true;
     this.told = [];
     try {
@@ -1089,7 +1162,7 @@ export class CloudCoordinator implements CoordinatorBackend {
           yield e;
         }
         if (dropped === undefined) break;
-        if (!healed && !signal?.aborted) await this.fleet.interrupt(this.cloud.boat).catch(() => {});
+        if (!healed && !signal?.aborted) await this.fleet.interrupt(this.sandboxRef).catch(() => {});
         const at = this.now();
         const recent = this.told.filter((t) => at - t.at <= RESEND_WINDOW_MS);
         const again = [...(quiet ? [ask] : []), ...recent.map((t) => t.text)];
@@ -1105,7 +1178,7 @@ export class CloudCoordinator implements CoordinatorBackend {
       }
       yield { kind: "done" };
     } catch (e) {
-      yield { kind: "error", message: (e as Error).message };
+      if (!(await this.endedDuringTurn(e))) yield { kind: "error", message: (e as Error).message };
     } finally {
       this.busy = false;
     }
@@ -1118,12 +1191,12 @@ export class CloudCoordinator implements CoordinatorBackend {
   private async prompt(text: string, checked: boolean, signal?: AbortSignal, sender?: string): Promise<Turn> {
     for (let tries = 0; ; tries++) {
       try {
-        return await this.fleet.prompt(this.cloud.boat, text, { checked, ...(sender ? { sender } : {}) });
+        return await this.fleet.prompt(this.sandboxRef, text, { checked, ...(sender ? { sender } : {}) });
       } catch (e) {
         if (!isTransient(e) || tries >= PROMPT_RETRY_MS.length || signal?.aborted) throw e;
         await this.sleep(PROMPT_RETRY_MS[tries], signal);
         if (signal?.aborted) throw e;
-        const state = typeof this.fleet.turnState === "function" ? await this.fleet.turnState(this.cloud.boat, 20).catch(() => undefined) : undefined;
+        const state = typeof this.fleet.turnState === "function" ? await this.fleet.turnState(this.sandboxRef, 20).catch(() => undefined) : undefined;
         const taken = state?.running
           ? state.events.findLast((p): p is Extract<AgentEvent, { kind: "prompt" }> => p.kind === "prompt" && !p.restatesSteer && p.text.endsWith(text))
           : undefined;
@@ -1135,7 +1208,7 @@ export class CloudCoordinator implements CoordinatorBackend {
   /** What of the turn's last message a stream that dropped never showed: `shown` is each response's text as shown, `streaming` the text still arriving. */
   private async lastMissed(shown: Map<string, string>, streaming: string): Promise<string | undefined> {
     if (typeof this.fleet.turnState !== "function") return undefined;
-    const events = (await this.fleet.turnState(this.cloud.boat).catch(() => undefined))?.events ?? [];
+    const events = (await this.fleet.turnState(this.sandboxRef).catch(() => undefined))?.events ?? [];
     // The newest prompt event is this turn's, since no turn has started after it.
     const turn = events.slice(events.findLastIndex((e) => e.kind === "prompt") + 1);
     const last = turn.findLast((e): e is Extract<AgentEvent, { kind: "response" }> => e.kind === "response" && Boolean(e.text.trim()));
@@ -1148,7 +1221,7 @@ export class CloudCoordinator implements CoordinatorBackend {
   /** This turn's tool calls the live stream did not show (`shown`: how many of each response's it did), read back from the boat. */
   private async missedTools(shown: Map<string, number>): Promise<CoordinatorEvent[]> {
     if (typeof this.fleet.turnState !== "function") return [];
-    const events = (await this.fleet.turnState(this.cloud.boat).catch(() => undefined))?.events ?? [];
+    const events = (await this.fleet.turnState(this.sandboxRef).catch(() => undefined))?.events ?? [];
     const turn = events.slice(events.findLastIndex((e) => e.kind === "prompt") + 1);
     return turn.flatMap((e) =>
       e.kind === "response" ? e.tools.slice(shown.get(e.id) ?? 0).map((t) => ({ kind: "tool" as const, name: String(t.name).replace(/^mcp__flotilla__/, ""), input: t.input })) : [],
@@ -1165,6 +1238,11 @@ export class CloudCoordinator implements CoordinatorBackend {
       yield { kind: "error", message: "the coordinator is still working on the last message" };
       return;
     }
+    if (this.cloud.endedAt !== undefined) {
+      yield { kind: "error", message: this.endedMessage };
+      return;
+    }
+    signal = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
     this.busy = true;
     this.told = [];
     try {
@@ -1173,7 +1251,7 @@ export class CloudCoordinator implements CoordinatorBackend {
         yield { kind: "error", message: this.startError ?? "cloud coordinator boat is not ready" };
         return;
       }
-      const state = await this.fleet.turnState(this.cloud.boat);
+      const state = await this.fleet.turnState(this.sandboxRef);
       const prompt = state.events.findLast((e): e is Extract<AgentEvent, { kind: "prompt" }> => e.kind === "prompt" && !e.restatesSteer);
       if (state.running && prompt?.taskId) {
         yield* this.watch({ promptId: prompt.taskId, conversationId: prompt.conversationId ?? this.conversationId ?? "" }, signal);
@@ -1187,7 +1265,7 @@ export class CloudCoordinator implements CoordinatorBackend {
       }
       yield { kind: "done" };
     } catch (e) {
-      yield { kind: "error", message: (e as Error).message };
+      if (!(await this.endedDuringTurn(e))) yield { kind: "error", message: (e as Error).message };
     } finally {
       this.busy = false;
     }
@@ -1195,7 +1273,13 @@ export class CloudCoordinator implements CoordinatorBackend {
 
   /** One prompt to the boat and what comes of it; a failed turn ends with its error. `checked` is for a conversation just reset. */
   private async *turn(text: string, checked: boolean, signal?: AbortSignal, sender?: string): AsyncGenerator<CoordinatorEvent> {
-    yield* this.watch(await this.prompt(text, checked, signal, sender), signal);
+    // Keep the notice across page restarts and prompts Boat never took.
+    const run = await this.prompt(this.restartNotice ? this.restartedMessage + "\n\n" + text : text, checked, signal, sender);
+    if (this.restartNotice) {
+      this.restartNotice = false;
+      this.onMemory?.();
+    }
+    yield* this.watch(run, signal);
   }
 
   /** What comes of a turn running on the boat, until it ends; a failed turn ends with its error. */
@@ -1214,7 +1298,8 @@ export class CloudCoordinator implements CoordinatorBackend {
 
     if (typeof this.fleet.events === "function") {
       try {
-        for await (const e of this.fleet.events(this.cloud.boat, { promptId: run.promptId, signal })) {
+        for await (const e of this.fleet.events(this.sandboxRef, { promptId: run.promptId, signal })) {
+          if (signal?.aborted) return;
           if (e.kind === "delta") {
             if (e.text) {
               deltaBuf += e.text;
@@ -1270,7 +1355,7 @@ export class CloudCoordinator implements CoordinatorBackend {
             }
             if (e.status !== "finished") {
               const err = typeof this.fleet.turnError === "function"
-                ? await this.fleet.turnError(this.cloud.boat, run.promptId, run.conversationId).catch(() => undefined)
+                ? await this.fleet.turnError(this.sandboxRef, run.promptId, run.conversationId).catch(() => undefined)
                 : undefined;
               yield { kind: "error", message: err || `turn ${e.status}` };
             }
@@ -1283,9 +1368,9 @@ export class CloudCoordinator implements CoordinatorBackend {
       }
     }
 
-    if (!gotDone) {
+    if (!gotDone && !signal?.aborted) {
       if (typeof this.fleet.wait === "function") {
-        const waited = await this.fleet.wait(this.cloud.boat, run.promptId, 900_000, signal);
+        const waited = await this.fleet.wait(this.sandboxRef, run.promptId, 900_000, signal);
         // The calls the stream never showed still count, e.g. the coordinator's goal_set.
         yield* await this.missedTools(emittedTools);
         if (!yieldedAnyText && waited.text) yield { kind: "text", text: waited.text };

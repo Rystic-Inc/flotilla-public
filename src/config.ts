@@ -264,6 +264,8 @@ export interface Config {
     checkInMinutes?: number;
     /** How often, in seconds, boats with a turn running are looked at between check-ins, so their coordinator hears within that time when one ends, fails, needs the person or goes quiet; 0 leaves it to check-ins. The default is 60. */
     watchSeconds?: number;
+    /** Renew a cloud coordinator's sandbox while it has work (default true). */
+    keepCloudAlive?: boolean;
     /** The account the coordinator runs on; takes the place of the two fields below. */
     account?: string;
     /** Anthropic API key for the coordinator; the default is ANTHROPIC_API_KEY. */
