@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { BoatClient, BoatError, normalizeEvent, type AgentEvent } from "../src/boat.ts";
 import { parseCatalog } from "../src/catalog.ts";
 import { defaultConfig } from "../src/config.ts";
@@ -17,6 +17,9 @@ import {
   type CoordinatorEvent,
 } from "../src/coordinator.ts";
 import { FLOTILLA_BUNDLE_FILE, Fleet, STUCK_NOTE, flotillaMcpConfigScript } from "../src/fleet.ts";
+import { listCoordinators, restartCoordinator } from "../src/home-cli.ts";
+import { RemoteClient } from "../src/remote.ts";
+import type { RelayMessage } from "../src/relay/hub.ts";
 import { Notifier } from "../src/notify.ts";
 import { OpenStore, openIdOf } from "../src/open.ts";
 import { fleetToolsFor } from "../src/tools.ts";
@@ -158,16 +161,16 @@ function fakeCloudBoat(opts: FakeBoatOptions = {}) {
   return { boxes, createdRequests, commands, prompts, steers, interrupts, deleted, fetchImpl };
 }
 
-async function openUi(fake: ReturnType<typeof fakeCloudBoat>, opts: { aiProxy?: boolean; coordinators?: string; open?: OpenStore; notifier?: Notifier } = {}) {
+async function openUi(fake: ReturnType<typeof fakeCloudBoat>, opts: { checkInMinutes?: number; watchSeconds?: number; relay?: Parameters<typeof serveUi>[1]["relay"]; aiProxy?: boolean; coordinators?: string; open?: OpenStore; notifier?: Notifier } = {}) {
   const config = defaultConfig("me-");
   config.boat.aiProxy = opts.aiProxy ?? false;
-  config.coordinator = { apiKey: { fromCommand: "echo k" } };
+  config.coordinator = { apiKey: { fromCommand: "echo k" }, checkInMinutes: opts.checkInMinutes, watchSeconds: opts.watchSeconds };
   const fleet = new Fleet(config, new BoatClient({ apiKey: "boat_full_secret", fetch: fake.fetchImpl }), { ANTHROPIC_API_KEY: "sk-ant-test", OPENAI_API_KEY: "sk-oai-test" }, async () => CATALOG);
   fleet.boatKey = "boat_full_secret";
   fleet.pollMs = 1;
   const dir = opts.coordinators ?? join(mkdtempSync(join(tmpdir(), "flotilla-cc-")), "coordinators");
   if (opts.open) fleet.openItems = opts.open;
-  const ui = await serveUi(fleet, { port: 0, saveConfig: () => {}, coordinators: dir, ...(opts.open ? { open: opts.open } : {}), ...(opts.notifier ? { notifier: opts.notifier } : {}) });
+  const ui = await serveUi(fleet, { port: 0, relay: opts.relay, saveConfig: () => {}, coordinators: dir, ...(opts.open ? { open: opts.open } : {}), ...(opts.notifier ? { notifier: opts.notifier } : {}) });
   const post = async (path: string, body: unknown = {}) => {
     const res = await fetch(ui.url + path, { method: "POST", headers: { "content-type": "application/json", "x-flotilla": "1" }, body: JSON.stringify(body) });
     return { status: res.status, body: (await res.json()) as any };
@@ -894,4 +897,725 @@ test("CI push: options updates a running cloud launcher's worker selectors witho
     const policy = JSON.parse(readFileSync(join(home, ".flotilla/push-ci.json"), "utf8"));
     assert.equal(Boolean(policy.coordinators?.includes(id)), enabled);
   }
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+function worker(id: string) {
+  return {
+    id: "bx_worker", name: "me-worker", state: "idle",
+    labels: { flotilla: "1", "flotilla.name": "worker", "flotilla.harness": "claude", "flotilla.coordinator": id },
+  };
+}
+
+async function cloudPage(t: TestContext, opts: Parameters<typeof openUi>[1] = {}, launch = {}) {
+  const fake = fakeCloudBoat();
+  const p = await openUi(fake, opts);
+  t.after(() => p.ui.close());
+  const made = await p.post("/api/coordinators", { mode: "cloud", sync: true, ...launch });
+  assert.equal(made.status, 200, made.body.error);
+  const cc = made.body.created;
+  const id = cc.id as string;
+  const path = `/api/coordinators/${id}`;
+  const view = async () => (await p.get(path + "/account")).body;
+  const history = async () => (await p.get(path + "/history")).body.events as any[];
+  const saved = () => JSON.parse(readFileSync(join(p.dir, id + ".json"), "utf8"));
+  return { ...p, fake, cc, id, path, view, history, saved };
+}
+
+test("a confirmed expiry is saved and shown once; asks, check-ins and relays cannot wake it", async (t) => {
+  let say!: (m: RelayMessage) => void;
+  const relay = { status: async () => ({ up: true }), recent: async () => [], onMessage: (fn: typeof say) => (say = fn, () => {}) };
+  const p = await cloudPage(t, { relay });
+  p.fake.boxes.delete(p.cc.cloud.sandboxId);
+  p.fake.boxes.set("bx_worker", worker(p.id));
+  await Promise.all([p.ui.checkIn(), p.ui.watch()]);
+  const command = `flotilla coordinator restart ${p.id}`;
+  const ended = await p.view();
+  assert.equal(typeof ended.cloud.endedAt, "number");
+  assert.equal(ended.restartCommand, command);
+  assert.equal(p.saved().info.cloud.endedAt, ended.cloud.endedAt);
+  await p.ui.checkIn();
+  say({ id: "msg", from: "worker", to: "coordinator", text: "ready", at: 0 });
+  p.fleet.hooks.onNotice?.("worker", "news");
+  const ask = await p.post(p.path + "/ask", { text: "any news?" });
+  assert.equal(ask.status, 409);
+  const chat = await p.history();
+  const notes = chat.filter((e) => e.kind === "note" && e.text.includes(command));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].text, /sandbox.*ended/i);
+  assert.equal(ask.body.error, notes[0].text);
+  assert.ok(chat.some((e) => e.kind === "relay"));
+  assert.ok(!chat.some((e) => ["busy", "checkin", "error"].includes(e.kind)));
+  const client = new RemoteClient({ url: p.ui.url });
+  let out = "";
+  const o = { out: (s: string) => void (out += s), err: () => {} };
+  await listCoordinators(client, { o });
+  assert.match(out, new RegExp(`${p.id} .*ended.*${command}`));
+  out = "";
+  await listCoordinators(client, { o, json: true });
+  assert.equal(JSON.parse(out).find((c: any) => c.id === p.id).cloud.endedAt, ended.cloud.endedAt);
+  assert.match(PAGE, /c\.restartCommand/);
+});
+
+test("a list outage, missing row, or failed sandbox read is not proof of expiry", async (t) => {
+  const p = await cloudPage(t);
+  const ids: string[] = [];
+  const read = p.fleet.boat.get.bind(p.fleet.boat);
+  p.fleet.boat.get = async (id) => { ids.push(id); return read(id); };
+  p.fleet.list = async () => { throw new Error("outage"); };
+  await p.ui.checkIn();
+  assert.deepEqual(ids, []);
+  p.fleet.list = async () => [];
+  await p.ui.watch();
+  assert.deepEqual(ids, [p.cc.cloud.sandboxId]);
+  for (const err of [new BoatError(503, "unavailable", "get"), new BoatError(403, "denied", "get"), new Error("proxy 404")]) {
+    p.fleet.boat.get = async () => { throw err; };
+    await p.ui.checkIn();
+    assert.equal((await p.view()).cloud.endedAt, undefined);
+  }
+});
+
+test("expiry during a turn ends the watch and never steers the missing sandbox", async (t) => {
+  const p = await cloudPage(t);
+  const watching = deferred<AbortSignal | undefined>();
+  const finish = deferred<void>();
+  t.after(() => finish.resolve());
+  p.fleet.events = async function* (_, opts) {
+    watching.resolve(opts?.signal);
+    await finish.promise;
+    throw new Error("no boat named coord");
+  };
+  await p.post(p.path + "/ask", { text: "start" });
+  const signal = await watching.promise;
+  p.fake.boxes.clear();
+  await p.ui.watch();
+  assert.equal(signal?.aborted, true);
+  assert.equal((await p.post(p.path + "/ask", { text: "hello" })).status, 409);
+  finish.resolve();
+  assert.equal((await p.view()).busy, false);
+  assert.ok(!(await p.history()).some((e) => e.kind === "error"));
+  assert.equal(p.fake.steers.length, 0);
+});
+
+test("an ended coordinator can retire and close without stopping a namesake", async (t) => {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  await p.ui.checkIn();
+  const retired = await p.post(p.path + "/retire");
+  assert.ok(retired.body.retired && retired.body.cloud.endedAt);
+  p.fake.boxes.set("bx_worker", worker(p.id));
+  p.fake.boxes.set("bx_other", { ...worker("else"), id: "bx_other", labels: { "flotilla.name": p.cc.cloud.boat } });
+  const closed = await p.post(p.path + "/close");
+  assert.equal(closed.status, 200);
+  assert.deepEqual(closed.body.released, ["worker"]);
+  assert.deepEqual(p.fake.deleted, []);
+  assert.equal((await p.get(p.path + "/account")).status, 404);
+});
+
+test("an ask before the next look confirms a missing sandbox instead of printing no boat named", async (t) => {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  await p.post(p.path + "/ask", { text: "hello" });
+  const chat = await p.history();
+  assert.ok(chat.some((e) => e.kind === "note" && e.text.includes("flotilla coordinator restart")));
+  assert.ok(!chat.some((e) => e.kind === "error"));
+});
+
+test("restart keeps identity, launch settings, all accounts, boats, work, open items and pause, not the conversation", async (t) => {
+  const accounts = ["anthropic", "openai"];
+  const p = await cloudPage(t, {}, { accounts, harness: "claude", effort: "high", type: "large", ttl_minutes: 1440 });
+  assert.deepEqual(p.saved().info.cloud.accounts, accounts);
+  await p.post(p.path + "/ask", { text: "before" });
+  assert.ok(p.saved().memory.conversationId);
+  p.fake.boxes.clear();
+  p.fake.boxes.set("bx_worker", worker(p.id));
+  const [work] = p.fleet.work.add([{ title: "Ship it", coordinator: p.id }]);
+  const { item } = p.fleet.openItems.add({ coordinator: p.id, kind: "ruling", title: "Ship?", recommendation: "Yes" });
+  await p.ui.checkIn();
+  assert.equal((await p.post(`/api/open/${item.id}/approve`)).status, 409, "the answer would be lost");
+  await p.post(p.path + "/pause");
+  p.fleet.config.pushCi = { coordinators: [p.id] };
+  const result = await p.post(p.path + "/restart", { sync: true });
+  assert.equal(result.status, 200, result.body.error);
+  const restarted = result.body.restarted;
+  assert.equal(restarted.id, p.id);
+  assert.equal(restarted.name, p.cc.name);
+  assert.equal(restarted.paused, true);
+  assert.equal(restarted.cloud.endedAt, undefined);
+  assert.notEqual(restarted.cloud.sandboxId, p.cc.cloud.sandboxId);
+  for (const k of ["boat", "type", "ttlMinutes", "harness", "model", "effort", "accounts"]) {
+    assert.deepEqual(restarted.cloud[k], p.cc.cloud[k], k);
+  }
+  assert.equal(p.saved().memory.conversationId, undefined);
+  assert.equal(p.saved().info.cloud.sandboxId, restarted.cloud.sandboxId);
+  const launch = p.fake.createdRequests[1];
+  assert.equal(launch.name, "me-coord-" + p.id);
+  assert.equal(launch.env.FLOTILLA_COORDINATOR, p.id);
+  assert.ok(launch.env.FLOTILLA_K_BOAT_API_KEY && launch.env.FLOTILLA_K_ANTHROPIC_ANTHROPIC_API_KEY);
+  const config = JSON.parse(launch.files.find((f: any) => f.path === ".config/flotilla/config.json").content);
+  assert.deepEqual(config.pushCi, { coordinators: [p.id] });
+  assert.ok(launch.files.find((f: any) => f.path === "AGENTS.md").content.includes("You coordinate a fleet"));
+  const setup = p.fake.commands.filter((c) => c.id === restarted.cloud.sandboxId).map((c) => c.command).join("\n");
+  assert.ok(setup.includes(".claude.json") && setup.includes("CLAUDE_CODE_AUTO_COMPACT_WINDOW"));
+  assert.equal((await p.fleet.find("worker")).coordinator, p.id);
+  assert.equal(p.fleet.work.get(work.id)?.coordinator, p.id);
+  assert.equal(p.fleet.openItems.get(item.id)?.coordinator, p.id);
+  assert.equal(p.fleet.openItems.get(item.id)?.status, "open");
+  assert.ok((await p.history()).some((e) => e.kind === "note" && /restarted.*earlier conversation.*gone/i.test(e.text)));
+
+  // Restart the page before the first prompt: the notice still belongs on that turn only.
+  await p.ui.close();
+  const again = await openUi(p.fake, { coordinators: p.dir });
+  t.after(() => again.ui.close());
+  for (const text of ["first", "second"]) {
+    assert.equal((await again.post(p.path + "/ask", { text })).status, 200);
+    assert.equal((await again.get(p.path + "/history")).body.busy, false);
+  }
+  assert.match(p.fake.prompts[1].body.prompt, /^[^\n]*restarted.*earlier conversation.*gone\.\n+first$/i);
+  assert.equal(p.fake.prompts[1].body.conversationId, undefined);
+  assert.equal(p.fake.prompts[2].body.prompt, "second");
+});
+
+test("restart loads pre-change state and requires the complete account list, never just info.account", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "flotilla-old-cloud-"));
+  const cloud = { boat: "coord-old", sandboxId: "bx_gone", harness: "claude", model: "opus-5-5", type: "small", ttlMinutes: 75 };
+  const info = { id: "old", name: "Older", createdAt: 1, account: "anthropic", cloud };
+  writeFileSync(join(dir, "old.json"), JSON.stringify({ info, memory: { conversationId: "previous" }, log: [] }));
+  const fake = fakeCloudBoat();
+  const p = await openUi(fake, { coordinators: dir });
+  t.after(() => p.ui.close());
+  const path = "/api/coordinators/old/restart";
+  assert.deepEqual((await p.get("/api/coordinators/old/account")).body.cloud, cloud);
+  const refused = await p.post(path);
+  assert.equal(refused.status, 400);
+  assert.match(refused.body.error, /--account/);
+  const accounts = ["openai", "anthropic"];
+  for (const ttl_minutes of [0, 1441, "no"]) assert.equal((await p.post(path, { accounts, ttl_minutes })).status, 400);
+  assert.equal(fake.createdRequests.length, 0);
+  const result = await p.post(path, { accounts, ttl_minutes: 90, sync: true });
+  assert.equal(result.status, 200, result.body.error);
+  assert.equal(fake.createdRequests[0].ttlSeconds, 5400);
+  const saved = JSON.parse(readFileSync(join(dir, "old.json"), "utf8"));
+  assert.equal(saved.info.account, accounts[0]);
+  assert.deepEqual(saved.info.cloud.accounts, accounts);
+  assert.equal(saved.info.cloud.ttlMinutes, 90);
+  fake.boxes.clear();
+  assert.equal((await p.post(path, { sync: true })).status, 200);
+  assert.equal(fake.createdRequests[1].labels["flotilla.accounts"], accounts.join(","));
+});
+
+test("restart refuses a local, live or unverifiable sandbox and a running turn", async (t) => {
+  const p = await cloudPage(t);
+  const local = (await p.get("/api/coordinators")).body.coordinators.find((c: any) => c.mode === "local");
+  assert.equal((await p.post(`/api/coordinators/${local.id}/restart`)).status, 400);
+  const restart = () => p.post(p.path + "/restart");
+  const live = await restart();
+  assert.equal(live.status, 409);
+  assert.match(live.body.error, /still exists/);
+  p.fleet.boat.get = async () => { throw new BoatError(503, "outage", "get"); };
+  assert.equal((await restart()).status, 503);
+  assert.equal((await p.view()).cloud.endedAt, undefined);
+  const finish = deferred<void>();
+  t.after(() => finish.resolve());
+  p.fleet.events = async function* () { await finish.promise; };
+  await p.post(p.path + "/ask", { text: "run" });
+  const busy = await restart();
+  assert.equal(busy.status, 409);
+  assert.match(busy.body.error, /working|turn/);
+  assert.equal(p.fake.createdRequests.length, 1);
+});
+
+test("restart reserves the seat before checking Boat; a second restart, close and check-in cannot race it", async (t) => {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  p.fake.boxes.set("bx_worker", worker(p.id));
+  const get = p.fleet.boat.get.bind(p.fleet.boat);
+  const entered = deferred<void>();
+  const finish = deferred<void>();
+  t.after(() => finish.resolve());
+  let reads = 0;
+  p.fleet.boat.get = async (id) => {
+    if (++reads === 1) {
+      entered.resolve();
+      await finish.promise;
+    }
+    return get(id);
+  };
+  const first = p.post(p.path + "/restart", { sync: true });
+  assert.equal(await Promise.race([first.then((r) => r.status), entered.promise]), undefined);
+  assert.equal((await p.view()).starting, true);
+  for (const action of ["restart", "close", "ask"]) {
+    const r = await p.post(p.path + "/" + action, { text: "hello" });
+    assert.equal(r.status, 409);
+    assert.match(r.body.error, /starting/);
+  }
+  await p.ui.checkIn();
+  assert.equal(reads, 1, "the look must not race the restart's sandbox read, even if the channel is offline");
+  assert.ok(!(await p.history()).some((e) => e.kind === "checkin"));
+  finish.resolve();
+  assert.equal((await first).status, 200);
+  assert.equal(p.fake.createdRequests.length, 2);
+});
+
+test("a stale missing read cannot end a replacement; a failed restart stays ended and can retry", async (t) => {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  const path = p.path + "/restart";
+  assert.equal((await p.post(path, { accounts: ["unknown"], sync: true })).status, 400);
+  assert.ok((await p.view()).cloud.endedAt);
+  assert.equal((await p.post(path, { sync: true })).status, 200);
+  p.fake.boxes.clear();
+  const get = p.fleet.boat.get.bind(p.fleet.boat);
+  const entered = deferred<void>();
+  const finish = deferred<void>();
+  t.after(() => finish.resolve());
+  p.fleet.boat.get = async (id) => {
+    p.fleet.boat.get = get;
+    entered.resolve();
+    await finish.promise;
+    return get(id);
+  };
+  const look = p.ui.watch();
+  await entered.promise;
+  assert.equal((await p.post(path, { sync: true })).status, 200);
+  finish.resolve();
+  await look;
+  assert.equal((await p.view()).cloud.endedAt, undefined);
+});
+
+async function expiringPage(t: TestContext, opts: Parameters<typeof openUi>[1] = {}) {
+  const p = await cloudPage(t, opts, { ttl_minutes: 1440 });
+  const box = p.fake.boxes.get(p.cc.cloud.sandboxId);
+  box.createdAt = new Date(Date.now() - 23 * 3600_000).toISOString();
+  box.archiveAfter = new Date(Date.now() + 3600_000).toISOString();
+  p.fleet.config.boat.maxLifetimeSeconds = 3600;
+  const calls: [string, number | null][] = [];
+  p.fleet.boat.extend = async (id, ttl) => { calls.push([id, ttl]); };
+  return { ...p, box, calls };
+}
+
+test("the watch timer keeps a cloud coordinator on past the worker ceiling with check-ins off", { timeout: 3000 }, async (t) => {
+  const p = await expiringPage(t, { checkInMinutes: 0, watchSeconds: 0.05 });
+  const extended = deferred<void>();
+  const extend = p.fleet.boat.extend;
+  p.fleet.boat.extend = async (id, ttl) => {
+    await extend(id, ttl);
+    extended.resolve();
+  };
+  p.fake.boxes.set("bx_worker", worker(p.id));
+  await extended.promise;
+  assert.deepEqual(p.calls, [[p.box.id, 86400]]);
+  assert.ok(!(await p.history()).some((e) => e.kind === "checkin"));
+});
+
+test("unfinished work and outstanding open items each keep a cloud coordinator on without boats", async (t) => {
+  const p = await expiringPage(t);
+  const [work] = p.fleet.work.add([{ title: "Waiting", state: "waiting", coordinator: p.id }]);
+  await p.ui.watch();
+  assert.deepEqual(p.calls, [[p.box.id, 86400]]);
+  p.fleet.work.update(work.id, { state: "done" });
+  const open = p.fleet.openItems;
+  const { item } = open.add({ coordinator: p.id, kind: "ruling", title: "Release?", recommendation: "Ship it" });
+  await p.ui.checkIn();
+  assert.equal(p.calls.length, 2);
+  open.snooze(item.id, new Date(Date.now() + 3600_000).toISOString(), "person");
+  await p.ui.watch();
+  assert.equal(p.calls.length, 3);
+  open.resolve(item.id, "dismissed", "person");
+  await p.ui.watch();
+  assert.equal(p.calls.length, 3, "done and dismissed items do not count");
+});
+
+test("renewal skips idle, retired, disabled and long-lived coordinators; an extend failure retries next look", async (t) => {
+  const p = await expiringPage(t);
+  p.fake.boxes.set("bx_worker", worker("other"));
+  p.fleet.work.add([{ title: "Not mine", coordinator: "other" }]);
+  await p.ui.watch();
+  p.fake.boxes.set("bx_worker", { ...worker(p.id), state: "archived" });
+  await p.ui.watch();
+  p.fake.boxes.set("bx_worker", worker(p.id));
+  const soon = p.box.archiveAfter;
+  for (const end of [undefined, "unknown", new Date(Date.now() + 3 * 3600_000).toISOString()]) {
+    p.box.archiveAfter = end;
+    await p.ui.watch();
+  }
+  p.box.archiveAfter = soon;
+  await p.post(p.path + "/retire");
+  await p.ui.watch();
+  await p.post(p.path + "/unretire");
+  p.fleet.config.coordinator!.keepCloudAlive = false;
+  await p.ui.watch();
+  assert.deepEqual(p.calls, []);
+  p.fleet.config.coordinator!.keepCloudAlive = true;
+  const extend = p.fleet.boat.extend;
+  let failed = false;
+  p.fleet.boat.extend = async () => { failed = true; throw new Error("extend outage"); };
+  await p.ui.watch();
+  assert.ok(failed);
+  p.fleet.boat.extend = extend;
+  await p.ui.watch();
+  assert.deepEqual(p.calls, [[p.box.id, 86400]]);
+});
+
+test("a reused boat name before the next look gets neither the coordinator's ask nor its pause", async (t) => {
+  const p = await cloudPage(t);
+  const original = p.fake.boxes.get(p.cc.cloud.sandboxId);
+  p.fake.boxes.clear();
+  p.fake.boxes.set("bx_other", { ...original, id: "bx_other" });
+  await p.post(p.path + "/ask", { text: "hello" });
+  assert.equal(p.fake.prompts.length, 0);
+  assert.ok((await p.view()).cloud.endedAt);
+  await p.post(p.path + "/pause");
+  assert.deepEqual(p.fake.interrupts, []);
+});
+
+test("a failed close of an ended coordinator releases the restart lock", async (t) => {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  await p.ui.watch();
+  const release = p.fleet.release;
+  p.fleet.release = async () => { throw new Error("outage releasing boats"); };
+  assert.equal((await p.post(p.path + "/close")).status, 500);
+  p.fleet.release = release;
+  assert.equal((await p.post(p.path + "/restart")).status, 200);
+});
+
+test("a starting coordinator refuses restart; a replacement shows starting instead of a second restart command", async (t) => {
+  const p = await cloudPage(t);
+  const ready = deferred<void>();
+  t.after(() => ready.resolve());
+  const launch = p.fleet.launch.bind(p.fleet);
+  const starting = deferred<void>();
+  p.fleet.launch = async (opts) => {
+    if (opts.name === p.cc.cloud.boat) starting.resolve();
+    await ready.promise;
+    return launch(opts);
+  };
+  const made = (await p.post("/api/coordinators", { mode: "cloud" })).body.created;
+  const refused = await p.post(`/api/coordinators/${made.id}/restart`);
+  assert.equal(refused.status, 409);
+  assert.match(refused.body.error, /starting/);
+  p.fake.boxes.clear();
+  await p.ui.watch();
+  const replacement = p.post(p.path + "/restart", { sync: true });
+  await starting.promise;
+  const view = await p.view();
+  ready.resolve();
+  assert.equal((await replacement).status, 200);
+  assert.equal(view.starting, true);
+  assert.equal(view.restartCommand, undefined);
+});
+
+test("restart rejects malformed overrides rather than silently using saved accounts or TTL", async (t) => {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  for (const invalid of [{ accounts: null }, { accounts: ["anthropic", ""] }, { ttl_minutes: null }, { ttl_minutes: 1441 }]) {
+    assert.equal((await p.post(p.path + "/restart", invalid)).status, 400);
+  }
+  assert.equal(p.fake.createdRequests.length, 1);
+});
+
+test("the sandbox read distinguishes ended, inactive and starting, with or without a fleet row", async (t) => {
+  for (const state of ["404", "deleted", "archived", "stopped", "failed", "error", "expired", "starting"]) {
+    for (const listed of [false, true]) await t.test(`${state}, ${listed ? "listed" : "missing"}`, async (t) => {
+      let say!: (m: RelayMessage) => void;
+      const relay = { status: async () => ({ up: true }), recent: async () => [], onMessage: (fn: typeof say) => (say = fn, () => {}) };
+      const p = await cloudPage(t, { relay });
+      const old = p.cc.cloud.sandboxId;
+      const box = p.fake.boxes.get(old);
+      box.state = state === "404" ? "deleted" : state;
+      if (!listed) p.fake.boxes.delete(old);
+      p.fake.boxes.set("bx_worker", worker(p.id));
+      const read = p.fleet.boat.get.bind(p.fleet.boat);
+      p.fleet.boat.get = async (id) => {
+        if (id !== old) return read(id);
+        if (state === "404") throw new BoatError(404, "missing", "get");
+        return box;
+      };
+      const before = await p.history();
+      await p.ui.checkIn();
+      if (state === "starting") {
+        const { cloud } = await p.view();
+        assert.equal(cloud.inactiveState, undefined);
+        assert.equal(cloud.endedAt, undefined);
+        const restart = await p.post(p.path + "/restart");
+        assert.equal(restart.status, 409);
+        assert.match(restart.body.error, /wait/i);
+        assert.doesNotMatch(restart.body.error, /resume or remove/i);
+        assert.deepEqual(await p.history(), before);
+        return;
+      }
+      say({ id: "msg", from: "worker", to: "coordinator", text: "ready", at: 0 });
+      const view = await p.view();
+      const ended = ["404", "deleted", "archived"].includes(state);
+      assert.equal(Boolean(view.cloud.endedAt), ended);
+      assert.equal(view.cloud.inactiveState, ended ? undefined : state);
+      const ask = await p.post(p.path + "/ask", { text: "hello" });
+      assert.equal(ask.status, 409);
+      assert.match(ask.body.error, ended ? /sandbox.*ended/ : new RegExp(state));
+      const chat = await p.history();
+      assert.ok(chat.some((e) => e.kind === "relay"));
+      assert.ok(!chat.some((e) => ["checkin", "busy", "error"].includes(e.kind)));
+      assert.equal(p.fake.prompts.length, 0);
+      const result = await p.post(p.path + "/restart", { sync: true });
+      if (ended) {
+        assert.equal(result.status, 200, result.body.error);
+        assert.notEqual(result.body.restarted.cloud.sandboxId, old);
+      } else {
+        assert.equal(result.status, 409);
+        assert.match(result.body.error, new RegExp(state + ".*resume or remove", "i"));
+        assert.equal(p.fake.createdRequests.length, 1);
+      }
+    });
+  }
+});
+
+test("a look or restart recovers a temporarily missing sandbox once, keeping its conversation", async (t) => {
+  for (const via of ["look", "restart"]) await t.test(via, async (t) => {
+    const p = await cloudPage(t, { checkInMinutes: 0 });
+    await p.post(p.path + "/ask", { text: "remember me" });
+    const before = p.saved().memory.conversationId;
+    assert.ok(before);
+    const box = p.fake.boxes.get(p.cc.cloud.sandboxId);
+    p.fake.boxes.clear();
+    await p.ui.watch();
+    assert.ok((await p.view()).cloud.endedAt);
+    p.fake.boxes.set(box.id, box);
+    if (via === "restart") {
+      const result = await p.post(p.path + "/restart");
+      assert.equal(result.status, 200, result.body.error);
+      assert.match(result.body.message, /no restart.*needed/i);
+    } else await p.ui.watch();
+    assert.equal((await p.view()).cloud.endedAt, undefined);
+    assert.equal(p.saved().info.cloud.endedAt, undefined);
+    await p.ui.watch();
+    const notes = (await p.history()).filter((e) => e.kind === "note" && /no restart.*needed/i.test(e.text));
+    assert.equal(notes.length, 1);
+    assert.equal((await p.post(p.path + "/ask", { text: "hello again" })).status, 200);
+    assert.equal(p.fake.createdRequests.length, 1);
+    assert.equal(p.fake.prompts[1].body.conversationId, before);
+    assert.equal(p.fake.prompts[1].body.prompt, "hello again");
+  });
+});
+
+test("a 60-minute sandbox renews below half its TTL, not on every look", async (t) => {
+  const p = await cloudPage(t, {}, { ttl_minutes: 60 });
+  const box = p.fake.boxes.get(p.cc.cloud.sandboxId);
+  p.fake.boxes.set("bx_worker", worker(p.id));
+  const calls: number[] = [];
+  p.fleet.boat.extend = async (id, seconds) => {
+    assert.equal(id, box.id);
+    assert.ok(seconds);
+    calls.push(seconds);
+    box.archiveAfter = new Date(Date.now() + seconds * 1000).toISOString();
+  };
+  box.archiveAfter = new Date(Date.now() + 29 * 60_000).toISOString();
+  await p.ui.watch();
+  assert.deepEqual(calls, [3600]);
+  // A minute of the new lease has passed by the next look.
+  box.archiveAfter = new Date(Date.parse(box.archiveAfter) - 60_000).toISOString();
+  await p.ui.watch();
+  assert.deepEqual(calls, [3600]);
+});
+
+test("CLI restart returns before a slow launch times out; the seat stays reserved until ready", { timeout: 5000 }, async (t) => {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  const launch = p.fleet.launch.bind(p.fleet);
+  const finish = deferred<void>();
+  const ready = deferred<void>();
+  p.fleet.launch = async (opts) => {
+    await finish.promise;
+    const box = await launch(opts);
+    ready.resolve();
+    return box;
+  };
+  const client = new RemoteClient({ url: p.ui.url }, (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(1000) }));
+  let out = "";
+  try {
+    await restartCoordinator(client, p.id, {}, { out: (s) => { out += s; }, err: () => {} });
+    assert.match(out, /restarting/i);
+    assert.equal((await p.view()).starting, true);
+    assert.equal((await p.post(p.path + "/restart")).status, 409);
+  } finally {
+    finish.resolve();
+    await ready.promise;
+  }
+  const view = await p.view();
+  assert.equal(view.starting, false);
+  assert.notEqual(view.cloud.sandboxId, p.cc.cloud.sandboxId);
+  assert.ok((await p.history()).some((e) => e.kind === "note" && /restarted.*ready|ready.*restarted/i.test(e.text)));
+});
+
+test("a background restart reports launch failure in chat and unlocks for --wait", async (t) => {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  const launch = p.fleet.launch;
+  p.fleet.launch = async () => { throw new Error("no capacity"); };
+  const r = await p.post(p.path + "/restart");
+  assert.equal(r.status, 200);
+  assert.ok(r.body.restarting.starting);
+  assert.ok((await p.history()).some((e) => e.kind === "note" && e.tone === "error" && /restart.*no capacity/i.test(e.text)));
+  const failed = await p.view();
+  assert.ok(!failed.starting && failed.ended);
+  p.fleet.launch = launch;
+  assert.equal((await p.post(p.path + "/restart", { sync: true })).body.restarted.starting, false);
+});
+
+test("a late 404 from an older look cannot undo recovery of the same sandbox", { timeout: 5000 }, async (t) => {
+  const p = await cloudPage(t);
+  const box = p.fake.boxes.get(p.cc.cloud.sandboxId);
+  p.fake.boxes.clear();
+  await p.ui.watch();
+  const get = p.fleet.boat.get.bind(p.fleet.boat);
+  const entered = deferred<void>();
+  const finish = deferred<void>();
+  p.fleet.boat.get = async () => {
+    p.fleet.boat.get = get;
+    entered.resolve();
+    await finish.promise;
+    throw new BoatError(404, "missing", "get");
+  };
+  const late = p.ui.watch();
+  await entered.promise;
+  p.fake.boxes.set(box.id, box);
+  const result = await p.post(p.path + "/restart");
+  finish.resolve();
+  await late;
+  assert.equal(result.status, 200);
+  assert.equal((await p.view()).cloud.endedAt, undefined);
+});
+
+test("CLI restart --wait follows the view past the request deadline and reports ready or failure", { timeout: 8000 }, async (t) => {
+  const p = await cloudPage(t);
+  const launch = p.fleet.launch.bind(p.fleet);
+  const bodies: any[] = [];
+  let views = 0;
+  const client = new RemoteClient({ url: p.ui.url }, (input, init) => {
+    if (String(input).endsWith("/restart")) bodies.push(JSON.parse(String(init?.body)));
+    if (String(input).endsWith("/account")) views++;
+    return fetch(input, { ...init, signal: AbortSignal.timeout(1000) });
+  });
+  let out = "";
+  const wait = () => restartCoordinator(client, p.id, { wait: true }, { out: (s) => { out += s; }, err: () => {} });
+  p.fake.boxes.clear();
+  p.fleet.launch = async (opts) => {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    return launch(opts);
+  };
+  await wait();
+  assert.ok(views >= 2, "reads the starting view and then the ready one");
+  assert.match(out, /restarted.*bx_2/);
+  assert.equal((await p.view()).starting, false);
+
+  p.fake.boxes.clear();
+  p.fleet.launch = async () => { throw new Error("no capacity"); };
+  await assert.rejects(wait(), /no capacity/);
+  assert.deepEqual(bodies, [{}, {}], "--wait never asks the page to hold the launch request open");
+});
+
+test("a background restart rejects an unknown account before starting a launch", async (t) => {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  let launches = 0;
+  p.fleet.launch = async () => { launches++; throw new Error("must not launch"); };
+  const r = await p.post(p.path + "/restart", { accounts: ["anthropic", "typo"] });
+  assert.equal(r.status, 400);
+  assert.match(r.body.error, /no account named typo/);
+  assert.equal(launches, 0);
+  assert.equal((await p.view()).starting, false);
+  assert.deepEqual(p.saved().info.cloud.accounts, p.cc.cloud.accounts);
+});
+
+async function interruptedRestart(t: TestContext) {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  // Boat calls the new sandbox ready, but the page dies in its first setup command.
+  const setup = deferred<string>();
+  p.fleet.boat.exec = async (id) => {
+    setup.resolve(id);
+    return new Promise<never>(() => {});
+  };
+  assert.equal((await p.post(p.path + "/restart")).status, 200);
+  const leftover = await setup.promise;
+  await p.ui.close();
+  assert.equal(p.saved().info.cloud.sandboxId, p.cc.cloud.sandboxId);
+  const again = await openUi(p.fake, { coordinators: p.dir });
+  t.after(() => again.ui.close());
+  return { ...p, again, leftover };
+}
+
+test("restart removes a leftover replacement stuck in setup and launches once from scratch", { timeout: 5000 }, async (t) => {
+  const { again, path, fake, leftover, saved } = await interruptedRestart(t);
+  const result = await again.post(path + "/restart", { sync: true });
+  assert.equal(result.status, 200, result.body.error);
+  assert.deepEqual(fake.deleted, [leftover]);
+  assert.equal(fake.createdRequests.length, 3, "original, unfinished replacement, fresh launch");
+  const fresh = result.body.restarted.cloud.sandboxId;
+  assert.notEqual(fresh, leftover);
+  assert.equal(saved().info.cloud.sandboxId, fresh);
+  assert.equal(saved().info.cloud.endedAt, undefined);
+  assert.ok(saved().log.some((e: any) => e.kind === "note" && /removed.*leftover replacement/i.test(e.text)));
+  assert.ok(fake.commands.some((c) => c.id === fresh && c.command.includes("FLOTILLA_COORDINATOR")));
+});
+
+test("restart names the leftover and launches nothing when its removal fails", { timeout: 5000 }, async (t) => {
+  const { again, path, fake, leftover, saved, cc } = await interruptedRestart(t);
+  let launches = 0;
+  again.fleet.boat.delete = async () => { throw new Error("removal failed"); };
+  again.fleet.launch = async () => { launches++; throw new Error("must not launch"); };
+  const result = await again.post(path + "/restart");
+  assert.equal(result.status, 503);
+  assert.ok(result.body.error.includes(leftover) && result.body.error.includes(cc.cloud.boat));
+  assert.equal(launches, 0);
+  assert.ok(fake.boxes.has(leftover));
+  assert.ok(saved().info.cloud.endedAt);
+  assert.equal(saved().info.cloud.sandboxId, cc.cloud.sandboxId);
+});
+
+test("restart refuses a live namesake with another or missing coordinator identity", async (t) => {
+  const p = await cloudPage(t);
+  const original = p.fake.boxes.get(p.cc.cloud.sandboxId);
+  p.fake.boxes.clear();
+  let launches = 0;
+  p.fleet.launch = async () => { launches++; throw new Error("must not launch"); };
+  for (const identity of ["someone-else", undefined]) {
+    const box = { ...original, id: "bx_namesake", labels: { ...original.labels, "flotilla.coordinatorIdentity": identity } };
+    p.fake.boxes.set(box.id, box);
+    const result = await p.post(p.path + "/restart");
+    assert.equal(result.status, 409);
+    assert.ok(result.body.error.includes(box.id) && result.body.error.includes(p.cc.cloud.boat));
+    assert.equal(p.saved().info.cloud.sandboxId, p.cc.cloud.sandboxId);
+    assert.ok(p.saved().info.cloud.endedAt);
+  }
+  assert.equal(launches, 0);
+  assert.deepEqual(p.fake.deleted, []);
+  assert.equal(p.fake.prompts.length, 0);
+});
+
+test("transitional sandbox states leave an in-flight turn alone", { timeout: 5000 }, async (t) => {
+  const p = await cloudPage(t);
+  const watching = deferred<AbortSignal | undefined>();
+  const finish = deferred<void>();
+  t.after(() => finish.resolve());
+  p.fleet.events = async function* (_, opts) {
+    watching.resolve(opts?.signal);
+    await finish.promise;
+    yield { kind: "done", status: "finished" };
+  };
+  await p.post(p.path + "/ask", { text: "start" });
+  const signal = await watching.promise;
+  const before = await p.history();
+  for (const state of ["creating", "starting", "booting", "launching"]) {
+    p.fake.boxes.get(p.cc.cloud.sandboxId).state = state;
+    await p.ui.watch();
+    assert.equal(signal?.aborted, false, state);
+    assert.deepEqual(await p.history(), before);
+  }
+  finish.resolve();
 });

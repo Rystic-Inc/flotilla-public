@@ -1,7 +1,7 @@
 // Authenticated HTTP client for driving a cloud Flotilla instance (`flotilla --remote ...`).
 import { createHmac } from "node:crypto";
 import type { Config } from "./config.ts";
-import type { ImageAttachment } from "./coordinator.ts";
+import type { CoordinatorCloud, ImageAttachment } from "./coordinator.ts";
 import { loadEnv, resolveSecret } from "./env.ts";
 import type { BoatInfo } from "./fleet.ts";
 import type { SimulatorUi } from "./simulators.ts";
@@ -34,6 +34,12 @@ export interface RemoteCoordinator {
   name: string;
   goal: { text: string; met?: boolean; setAt: number; metAt?: number } | null;
   busy: boolean;
+  mode?: "local" | "cloud";
+  starting?: boolean;
+  error?: string;
+  cloud?: CoordinatorCloud;
+  ended?: boolean;
+  restartCommand?: string;
   /** True while the person's pause holds (`flotilla pause`). */
   paused?: boolean;
   /** True once the person retired it (`flotilla retire`): the work tree leaves it out. */
@@ -65,12 +71,12 @@ export interface RemoteCoordinatorRequest {
   ttl_minutes?: number;
 }
 
-/** The coordinator `POST /api/coordinators` made, as the page lists it; a cloud one says its boat and whether it is still starting. */
-export type RemoteCreatedCoordinator = RemoteCoordinator & {
-  mode?: "local" | "cloud";
-  starting?: boolean;
-  cloud?: { boat: string; harness: string; model?: string; effort?: string; type: string; ttlMinutes: number };
-};
+export type RemoteCreatedCoordinator = RemoteCoordinator;
+export type RemoteRestartRequest = Pick<RemoteCoordinatorRequest, "accounts" | "ttl_minutes"> & { sync?: boolean };
+export type RemoteRestartResult =
+  | { restarting: RemoteCoordinator }
+  | { restarted: RemoteCoordinator; warnings?: string[] }
+  | { recovered: RemoteCoordinator; message: string };
 
 export interface RemoteLaunchResult {
   boat: string;
@@ -254,6 +260,15 @@ export class RemoteClient {
   async createCoordinator(req: RemoteCoordinatorRequest): Promise<{ created: RemoteCreatedCoordinator; warnings?: string[] }> {
     const { created, warnings } = await this.call<{ created: RemoteCreatedCoordinator; warnings?: string[] }>("POST", "/api/coordinators", req);
     return { created, ...(warnings?.length ? { warnings } : {}) };
+  }
+
+  /** The single coordinator view, including launch progress and any startup error. */
+  coordinatorView(id: string): Promise<RemoteCoordinator> {
+    return this.call("GET", `/api/coordinators/${encodeURIComponent(id)}/account`);
+  }
+
+  restartCoordinator(id: string, req: RemoteRestartRequest): Promise<RemoteRestartResult> {
+    return this.call("POST", `/api/coordinators/${encodeURIComponent(id)}/restart`, req);
   }
 
   /** The coordinator a person names: by its id, else by its name (any case); an error naming them all when none or several match. */

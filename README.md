@@ -536,7 +536,8 @@ chat. `flotilla coordinator new` makes one from a terminal and prints its id,
 its name and the `flotilla ask` to give it its goal: local by default (it runs in
 the page's own process), or `--mode cloud` with `--model`, `--effort`, `--type`,
 `--ttl` and `--account` for one on its own boat; `flotilla coordinator ls` lists
-them, and `--json` prints either as the page has it. All of these use the home
+them and shows how to restart an ended cloud coordinator. `--json` prints
+the coordinator or list as the page has it. All of these use the home
 boat's page when one is configured, else this machine's. The page runs as many as you like side by side, one tab each, and each
 has its own conversation, its own account and its own boats. **+ New ▾** opens
 the menu to start either a **Local coordinator** (runs in this process on your
@@ -550,8 +551,8 @@ stands. When it is back, the coordinator carries on by itself, and the chat says
 so. A local coordinator resumes its saved conversation with a `[resume]` message.
 That turn is of the same kind as the one that was cut: a check-in carried on still
 does not launch. If the conversation could not be carried over, the message is
-given again. A cloud coordinator's turn ran on in its sandbox, so the page follows
-it to its end and shows only what the chat had not shown. A turn cut short by two
+given again. If a cloud coordinator's sandbox still exists, the page follows
+its turn to the end and shows only what the chat has not shown. A turn cut short by two
 restarts in a row is left for you.
 
 ### Cloud coordinators
@@ -574,8 +575,43 @@ long-lived home boat).
   cloud boat and releases any worker boats it launched.
 - **Defaults:** Claude (with its default model, or the first runnable harness if
   no Anthropic account is configured), machine size `small` (2 vCPU, 4 GB), and
-  auto-stop after `240` minutes (4 hours). All are editable in the **+ New ▾**
+  an initial lifetime of `240` minutes (4 hours). All are editable in the **+ New ▾**
   menu or via `POST /api/coordinators` with `mode: "cloud"`.
+- **Keeping it on:** When time left falls below two hours or half the lifetime,
+  whichever is shorter, the page renews the sandbox for its configured
+  lifetime from now if it has a live worker, an unfinished work item, or
+  an open or snoozed queue item. This can go past
+  `boat.maxLifetimeSeconds`. The page leaves an empty or retired coordinator
+  to expire. Set `coordinator.keepCloudAlive` to `false` to turn off renewal.
+  Turning off check-ins alone does not turn off renewal or expiry detection.
+- **When it ends:** The page checks a missing or inactive sandbox by id.
+  A 404, `deleted` or `archived` means **ended**. The chat, page and
+  `flotilla coordinator ls` show the restart command. The JSON includes
+  `cloud.endedAt`. While a sandbox is coming up, the page leaves its turn
+  alone and restart asks you to wait. Other non-running states (including `stopped`,
+  `failed` and `error`) mean the sandbox still exists: resume or remove it
+  first. For ended or inactive sandboxes, check-ins stop and boat messages cannot wake
+  the coordinator. The page checks again on each look and before a restart.
+  If the same sandbox is running again, its conversation continues.
+- **Restart in place:** `flotilla coordinator restart <id or name> [--account <a>]... [--ttl <minutes>] [--wait] [--json]`
+  starts a fresh sandbox with the same name, harness, model, effort and size.
+  The coordinator keeps its id, boats, work items, open queue, chat history and
+  pause, but the new agent has no memory of the earlier conversation. Give it
+  any context it needs. The saved accounts and lifetime apply unless you
+  supply replacements. If the full list is not saved, give **every** account
+  with a separate `--account`. The page checks account names before it
+  starts a launch. The command returns while the sandbox starts; the chat
+  reports readiness or failure. `--wait` follows the coordinator's status
+  until the launch finishes, without holding the launch request open.
+  The API is `POST /api/coordinators/<id>/restart` with optional `accounts`
+  (a list), `ttl_minutes` (1–1440) and `sync` (true to wait on that request).
+  Restart never replaces the saved sandbox while it is live or interrupts
+  a launch or turn.
+- **Interrupted restart:** If the page stops before it saves the new sandbox
+  id, run restart again. Boat can report a sandbox as ready before setup
+  finishes. Restart removes the leftover and runs setup from scratch only
+  if its name, coordinator role and `flotilla.coordinatorIdentity` label match.
+  A missing or different identity, or a failed removal, blocks the launch.
 - **Security trade-off:** Because a cloud coordinator launches worker boats from
   inside a sandbox, it runs with open outbound networking to reach the Boat API
   and uses permissive key fallback when Boat's AI proxy or launch-scoped keys
@@ -872,6 +908,7 @@ changed flashes. The rules for every box are in
 - `flotilla retire <coordinator>...` leaves finished coordinators, their work items and
   their boats off the tree; the counts say how many are hidden. Nothing is deleted:
   `flotilla coordinator ls` still lists them, and `flotilla unretire <coordinator>` draws them again.
+  A retired cloud coordinator's sandbox no longer renews automatically.
 
 Secrets are redacted in all of them, as everywhere in flotilla.
 

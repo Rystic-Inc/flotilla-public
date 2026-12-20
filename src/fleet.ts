@@ -52,6 +52,7 @@ const L = {
   parent: "flotilla.parent",
   depth: "flotilla.depth",
   coordinator: "flotilla.coordinator",
+  coordinatorIdentity: "flotilla.coordinatorIdentity",
   role: "flotilla.role",
   pushCi: "flotilla.pushCi",
   item: "flotilla.item",
@@ -187,6 +188,8 @@ export interface BoatInfo {
   depth?: number;
   /** The coordinator whose work this is; unset for a boat launched by hand. */
   coordinator?: string;
+  /** The coordinator running in this sandbox, distinct from the owner of a worker. */
+  coordinatorIdentity?: string;
   /** Role of the sandbox when it is not a regular worker boat (e.g. `"coordinator"` for a cloud coordinator). */
   role?: string;
   /** The worker received the CI rule at launch. Never inferred from a later config. */
@@ -252,6 +255,8 @@ export interface LaunchOptions {
   registerFlotillaMcp?: boolean;
   /** Coordinator id placed in `FLOTILLA_COORDINATOR` inside the boat (without marking this boat as owned by that coordinator). */
   coordinatorIdentity?: string;
+  /** The previous coordinator sandbox, confirmed ended by id before restart. */
+  replacingSandbox?: string;
 }
 
 /** What this install itself records about which boats are its own, for boats from before the home label. */
@@ -381,6 +386,7 @@ export function toInfo(s: Sandbox): BoatInfo {
     parent: l[L.parent] || undefined,
     depth: l[L.depth] ? Number(l[L.depth]) : undefined,
     coordinator: l[L.coordinator] || undefined,
+    ...(l[L.coordinatorIdentity] ? { coordinatorIdentity: l[L.coordinatorIdentity] } : {}),
     ...(l[L.pushCi] === "1" ? { pushCi: true } : {}),
     ...(l[L.role] ? { role: l[L.role] } : {}),
     ...(l[L.item] ? { item: l[L.item] } : {}),
@@ -406,6 +412,7 @@ function labelsOf(info: Omit<BoatInfo, "id" | "state">): Record<string, string> 
   if (info.parent) out[L.parent] = info.parent;
   if (info.depth) out[L.depth] = String(info.depth);
   if (info.coordinator) out[L.coordinator] = info.coordinator;
+  if (info.coordinatorIdentity) out[L.coordinatorIdentity] = info.coordinatorIdentity;
   if (info.pushCi) out[L.pushCi] = "1";
   if (info.role) out[L.role] = info.role;
   if (info.item) out[L.item] = info.item;
@@ -1193,7 +1200,12 @@ export class Fleet {
     const depth = Number(this.env.FLOTILLA_DEPTH ?? 0) + 1;
     const maxDepth = this.config.boat.maxDepth ?? MAX_DEPTH;
     if (depth > maxDepth) throw new Error(`boats ${maxDepth === 1 ? "may not launch boats" : `${maxDepth} launches from a person may not launch more`} (boat.maxDepth is ${maxDepth})`);
-    const fleet = await this.list();
+    // An ended coordinator row can linger in Boat's list. It no longer occupies the
+    // name or a slot; a live namesake and all other launches keep the usual guards.
+    const listed = await this.list();
+    const fleet = opts.role === "coordinator" && opts.replacingSandbox
+      ? listed.filter((b) => !(b.name === opts.name && (b.id === opts.replacingSandbox || b.role === "coordinator") && ["deleted", "archived"].includes(b.state)))
+      : listed;
     if (fleet.some((b) => b.name === opts.name) || this.admitted.has(opts.name)) throw new Error(`a boat named ${opts.name} is already in the fleet`);
     // A boat's boats work for the coordinator its launcher works for now, which may not be the one it started under.
     const isCoordBoat = opts.role === "coordinator";
@@ -1665,6 +1677,7 @@ export class Fleet {
       coordinator,
       ...(item ? { item } : {}),
       ...(opts.role ? { role: opts.role } : {}),
+      ...(isCoordBoat && opts.coordinatorIdentity ? { coordinatorIdentity: opts.coordinatorIdentity } : {}),
       network: boatNetwork.mode === "allow" || boatNetwork.mode === "open" || boatNetwork.mode === "deny" ? boatNetwork.mode : undefined,
       launchKeyId: kit?.keyId || undefined,
       ...(by ? { by } : {}),

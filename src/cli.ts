@@ -49,13 +49,17 @@ Coordinators
       make a coordinator and print its id and name, and how to write to it (\`flotilla ask <name> "…"\`), which gives it its goal.
       local (the default) runs in the page's own process; --mode cloud runs it on its own boat and also takes
       [--agent <a> | --harness <h>] [--model <m>] [--effort <e>] [--type small|default|large|xlarge] [--ttl <minutes>] [--account <a>]...
-  flotilla coordinator ls [--json]                      the page's coordinators: id, name, working or idle, goal
+  flotilla coordinator restart <id or name> [--account <a>]... [--ttl <minutes>] [--wait] [--json]
+      replace an ended cloud sandbox, keeping the coordinator's id and work but not its conversation.
+      Returns while it starts; --wait follows its status until ready or failed. The chat reports the result.
+      Give the full account list if not saved. TTL is 1–1440 minutes; the default is the saved TTL.
+  flotilla coordinator ls [--json]                      the page's coordinators: id, name, status (including ended and how to restart), goal
   flotilla ask <coordinator> "<text>" [--no-wait]       write to a coordinator (id or name), print its replies until the turn ends
   flotilla chat <coordinator> [--last <n>]              read a coordinator's chat (its last n turns, default 3), and follow a running turn to its end
   flotilla pause <coordinator> [--json]                 hold a coordinator and its boats where they stand: running turns are interrupted, only your own
       messages reach it, and its boats are kept on (past boat.maxLifetimeSeconds) until you resume it. Nothing is stopped, so nothing is lost.
   flotilla resume <coordinator> [--json]                lift the pause: the coordinator reads what waited
-  flotilla retire <coordinator>... [--json]             leave finished coordinators and their work items off the work tree; nothing is deleted
+  flotilla retire <coordinator>... [--json]             hide finished coordinators and their work from the tree and stop cloud sandbox renewal; nothing is deleted
   flotilla unretire <coordinator>... [--json]           draw them on the work tree again
       All of these use the home boat's page when one is configured (--local: this machine's page).
 
@@ -527,9 +531,10 @@ async function main(argv: string[]): Promise<void> {
 
   if (command === "coordinator" || command === "coordinators") {
     const { RemoteClient } = await import("./remote.ts");
-    const { chatTarget, coordinatorRequest, listCoordinators, newCoordinator, unreachable } = await import("./home-cli.ts");
+    const { chatTarget, coordinatorRequest, listCoordinators, newCoordinator, restartCoordinator, unreachable } = await import("./home-cli.ts");
     const sub = positionals[0] ?? (command === "coordinators" ? "ls" : undefined);
-    if (sub !== "new" && sub !== "ls") fail("coordinator needs new or ls: flotilla coordinator new [--mode local|cloud] | flotilla coordinator ls");
+    if (sub !== "new" && sub !== "ls" && sub !== "restart") fail("coordinator needs new, ls or restart: flotilla coordinator new [--mode local|cloud] | flotilla coordinator ls | flotilla coordinator restart <id or name>");
+    if (sub === "restart" && positionals.length !== 2) fail("coordinator restart needs one coordinator, by id or name");
     let req;
     if (sub === "new") {
       try {
@@ -545,7 +550,8 @@ async function main(argv: string[]): Promise<void> {
     });
     const client = new RemoteClient(target);
     try {
-      if (req) await newCoordinator(client, req, { json: Boolean(values.json) });
+      if (sub === "restart") await restartCoordinator(client, positionals[1], values);
+      else if (req) await newCoordinator(client, req, { json: Boolean(values.json) });
       else await listCoordinators(client, { json: Boolean(values.json) });
     } catch (e) {
       if ((e as Error).message === "fetch failed") fail(unreachable(target, (e as Error).cause ?? e).message);

@@ -430,6 +430,7 @@ export function cloudHomeConfig(config: Config, input: CloudHomeConfigInput): Co
       ...(config.coordinator?.model ? { model: config.coordinator.model } : {}),
       ...(config.coordinator?.checkInMinutes !== undefined ? { checkInMinutes: config.coordinator.checkInMinutes } : {}),
       ...(config.coordinator?.watchSeconds !== undefined ? { watchSeconds: config.coordinator.watchSeconds } : {}),
+      ...(config.coordinator?.keepCloudAlive !== undefined ? { keepCloudAlive: config.coordinator.keepCloudAlive } : {}),
       ...(input.coordinatorAccount ? { account: input.coordinatorAccount } : {}),
       boatProxy: true,
     },

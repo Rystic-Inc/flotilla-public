@@ -1,5 +1,6 @@
 // What the CLI says and does against a page that runs elsewhere: a coordinator's chat (`flotilla ask`,
 // `flotilla chat`) on the home box or on this machine's page, and the home box's status (bare `flotilla`).
+import { setTimeout as delay } from "node:timers/promises";
 import type { Config } from "./config.ts";
 import { configuredHomeBoat, isRemoteSelected, RemoteClient, resolveRemoteTarget, type RemoteChatEvent, type RemoteCoordinator, type RemoteCoordinatorRequest, type RemoteTarget } from "./remote.ts";
 
@@ -128,7 +129,7 @@ export async function showChat(client: RemoteClient, ref: string, opts: { last?:
   const from = last > 0 && starts.length > last ? Math.max(0, starts[starts.length - last] - 1) : 0;
   const shown = h.events.slice(from);
   const state = { midLine: false };
-  o.err(`${c.name} (${c.id})${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""}${h.busy ? " · working" : " · idle"}\n`);
+  o.err(`${c.name} (${c.id})${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""} · ${coordinatorStatus(c, h.busy)}\n`);
   if (!h.events.length) o.err("no messages yet. Write to it: flotilla ask " + ref + ' "…"\n');
   for (const e of shown) showChatEvent(e, o, state);
   if (!h.busy) {
@@ -174,27 +175,35 @@ export function coordinatorRequest(flags: CoordinatorNewFlags): RemoteCoordinato
   const mode = flags.mode ?? "local";
   if (mode !== "local" && mode !== "cloud") throw new Error("--mode must be local or cloud");
   const name = flags.name?.trim() || undefined;
-  const accounts = (flags.account ?? []).map((a) => a.trim()).filter(Boolean);
   if (mode === "local") {
+    const accounts = (flags.account ?? []).map((a) => a.trim()).filter(Boolean);
     const cloudOnly = CLOUD_ONLY.filter((k) => flags[k] !== undefined);
     if (cloudOnly.length) throw new Error(`${cloudOnly.map((k) => `--${k}`).join(", ")} ${cloudOnly.length === 1 ? "is" : "are"} for a cloud coordinator: add --mode cloud`);
     if (accounts.length > 1) throw new Error("a local coordinator runs on one --account");
     return { mode, ...(name ? { name } : {}), ...(accounts[0] ? { account: accounts[0] } : {}) };
   }
+  return {
+    mode,
+    ...(name ? { name } : {}),
+    ...cloudOptions(flags),
+    ...(flags.agent ? { agent: flags.agent } : {}),
+    ...(flags.harness ? { harness: flags.harness } : {}),
+    ...(flags.model ? { model: flags.model } : {}),
+    ...(flags.effort ? { effort: flags.effort } : {}),
+    ...(flags.type ? { type: flags.type } : {}),
+  };
+}
+
+function cloudOptions(flags: Pick<CoordinatorNewFlags, "ttl" | "account">) {
+  const accounts = (flags.account ?? []).map((a) => a.trim());
+  if (accounts.some((a) => !a)) throw new Error("--account needs an account name");
   let ttl: number | undefined;
   if (flags.ttl !== undefined) {
     ttl = Number(flags.ttl);
     if (!Number.isFinite(ttl) || ttl < 1 || ttl > 1440) throw new Error("--ttl must be minutes, between 1 and 1440");
   }
   return {
-    mode,
-    ...(name ? { name } : {}),
     ...(accounts.length ? { accounts } : {}),
-    ...(flags.agent ? { agent: flags.agent } : {}),
-    ...(flags.harness ? { harness: flags.harness } : {}),
-    ...(flags.model ? { model: flags.model } : {}),
-    ...(flags.effort ? { effort: flags.effort } : {}),
-    ...(flags.type ? { type: flags.type } : {}),
     ...(ttl !== undefined ? { ttl_minutes: ttl } : {}),
   };
 }
@@ -222,6 +231,42 @@ export async function newCoordinator(client: RemoteClient, req: RemoteCoordinato
   return created;
 }
 
+/** Replace only the sandbox, not the coordinator whose id owns the work. */
+export async function restartCoordinator(client: RemoteClient, ref: string, flags: Pick<CoordinatorNewFlags, "ttl" | "account"> & { json?: boolean; wait?: boolean }, o: ChatOut = stdio): Promise<void> {
+  const req = cloudOptions(flags);
+  const { id, cloud } = await client.findCoordinator(ref);
+  let result = await client.restartCoordinator(id, req);
+  // A launch can outlast fetch's header timeout. Submit once and follow by id
+  // with short reads; never repeat a POST to find out how the launch ended.
+  if (flags.wait && "restarting" in result) {
+    let view = await client.coordinatorView(id);
+    while (view.starting) {
+      await delay(1000);
+      view = await client.coordinatorView(id);
+    }
+    if (view.error) throw new Error(`Could not restart ${view.name}: ${view.error}`);
+    if (view.ended || view.cloud?.inactiveState || !view.cloud?.sandboxId || view.cloud.sandboxId === cloud?.sandboxId) {
+      throw new Error(`The replacement sandbox for ${view.name} is not ready; check flotilla chat ${id}`);
+    }
+    result = { restarted: view };
+  }
+  const c = "restarting" in result ? result.restarting : "recovered" in result ? result.recovered : result.restarted;
+  if ("restarted" in result) for (const w of result.warnings ?? []) o.err(`warning: ${w}\n`);
+  if (flags.json) o.out(JSON.stringify(c, null, 2) + "\n");
+  else {
+    const status = "restarting" in result ? `restarting on ${c.cloud?.boat}; check with flotilla chat ${id}`
+      : "recovered" in result ? result.message : `restarted on ${c.cloud?.boat} (${c.cloud?.sandboxId})`;
+    o.out(`${id}  ${c.name} ${status}${c.paused ? " · paused" : ""}\n`);
+  }
+}
+
+function coordinatorStatus(c: RemoteCoordinator, busy = c.busy): string {
+  if (c.starting) return "starting";
+  if (c.ended) return `ended · ${c.restartCommand}`;
+  if (c.cloud?.inactiveState) return `${c.cloud.inactiveState} · resume or remove the sandbox first`;
+  return busy ? "working" : "idle";
+}
+
 /** `flotilla coordinator ls`: the page's coordinators, one a line (with `json`, as the page lists them). */
 export async function listCoordinators(client: RemoteClient, opts: { json?: boolean; o?: ChatOut } = {}): Promise<RemoteCoordinator[]> {
   const o = opts.o ?? stdio;
@@ -232,7 +277,7 @@ export async function listCoordinators(client: RemoteClient, opts: { json?: bool
   }
   if (!coordinators.length) o.err('no coordinators. Make one: flotilla coordinator new\n');
   for (const c of coordinators) {
-    o.out(`${c.id}  ${c.name}  ${c.paused ? "paused" : c.busy ? "working" : "idle"}${c.retired ? " · retired" : ""}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""}\n`);
+    o.out(`${c.id}  ${c.name}  ${c.paused && !c.ended && !c.cloud?.inactiveState && !c.starting ? "paused" : coordinatorStatus(c)}${c.retired ? " · retired" : ""}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""}\n`);
   }
   return coordinators;
 }
@@ -311,7 +356,7 @@ export async function homeStatusLines(
       const [{ coordinators }, boats] = await Promise.all([client.coordinators(), client.list()]);
       if (!boatLines) lines.push(`service:      healthy (${coordinators.length} coordinator${coordinators.length === 1 ? "" : "s"}, ${boats.length} boat${boats.length === 1 ? "" : "s"})`);
       for (const c of coordinators) {
-        lines.push(`coordinator:  ${c.name} (${c.id}) ${c.busy ? "working" : "idle"}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""}`);
+        lines.push(`coordinator:  ${c.name} (${c.id}) ${coordinatorStatus(c)}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : ""}`);
       }
     } catch (e) {
       if (!boatLines) lines.push(`service:      unreachable (${(e as Error).message})`);

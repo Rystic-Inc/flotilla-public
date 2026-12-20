@@ -527,7 +527,7 @@
             <label class="fld wide"><span class="fl">Account</span>
               <select id="ccAccount" title="Account the cloud coordinator signs in with"></select></label>
             <label class="fld"><span class="fl">Auto-stop (min)</span>
-              <input id="ccTtl" type="number" min="15" max="1440" step="15" value="240" title="Minutes before the cloud coordinator boat automatically stops (default 240 = 4 hours)"></label>
+              <input id="ccTtl" type="number" min="15" max="1440" step="15" value="240" title="Initial minutes before auto-stop (default 240 = 4 hours). The page renews the sandbox while it has work unless renewal is off."></label>
             <label class="fld"><span class="fl">Machine size</span>
               <select id="ccSize" title="Boat sandbox size for the cloud coordinator">
                 <option value="small" selected>small · 2 vCPU, 4 GB</option>
@@ -544,6 +544,7 @@
         </div>
       </span></span></h2>
     <div class="ctabs" id="coordTabs" role="tablist" aria-label="Coordinators"></div>
+    <div class="alert" id="coordEnded" role="status" hidden></div>
     <div class="scroll" id="chat"><div class="empty" data-ph>Ask the coordinator to split a job across boats.</div></div>
     <div class="composer" id="askComposer">
       <div class="thumbs" id="askThumbs" hidden></div>
@@ -1737,7 +1738,7 @@ async function loadCoords(data) {
 }
 function renderTabs() {
   const counts = coords.map((c) => boats.filter((b) => b.coordinator === c.id).length);
-  const shown = JSON.stringify([coords.map((c) => [c.id, c.name, c.busy, c.mode, c.starting, c.cloud?.boat, c.cloud?.model, c.goal?.text, c.goal?.met]), counts, current]);
+  const shown = JSON.stringify([coords.map((c) => [c.id, c.name, c.busy, c.mode, c.starting, c.ended, c.cloud?.inactiveState, c.cloud?.boat, c.cloud?.model, c.goal?.text, c.goal?.met]), counts, current]);
   if (shown === coordsShown) return; coordsShown = shown;
   const box = $("coordTabs"); box.replaceChildren();
   coords.forEach((c, i) => {
@@ -1748,7 +1749,9 @@ function renderTabs() {
     // Its goal as the tree draws one: a pill, with the tick cap once met.
     if (c.goal) pick.append(chip(c.goal.met ? "goalmet" : "goal", c.goal.text, `${c.goal.met ? "Goal met" : "Goal"}: ${c.goal.text}`));
     // Another coordinator at work marches, as a running box does; the open one's shows in the pane's head.
-    if ((c.busy || c.starting) && c.id !== current) pick.append(chip("run", c.starting ? "starting" : "working"));
+    if (c.ended) pick.append(chip("fail", "ended", c.restartCommand));
+    else if (c.cloud?.inactiveState) pick.append(chip("fail", c.cloud.inactiveState));
+    else if ((c.busy || c.starting) && c.id !== current) pick.append(chip("run", c.starting ? "starting" : "working"));
     if (counts[i]) pick.append(el("span", "n", String(counts[i])));
     const where = c.mode === "cloud"
       ? `cloud boat ${c.cloud?.boat ?? ""}${c.cloud?.model ? ` · ${c.cloud.model}` : ""}${c.starting ? " (starting…)" : ""}`
@@ -1861,6 +1864,11 @@ $("cloudCoordForm").onsubmit = async (ev) => {
 };
 function showCoordAccount() {
   const s = $("coordAccount"), tag = $("coordCloudTag"), c = coordOf(current);
+  const ended = $("coordEnded");
+  ended.hidden = !c?.ended && !c?.cloud?.inactiveState;
+  if (!ended.hidden) ended.replaceChildren(cap("cross"), el("span", "grow", c.ended
+    ? `Sandbox ended. Restart with ${c.restartCommand}`
+    : `Sandbox ${c.cloud.inactiveState}. Resume or remove it first.`));
   if (c?.mode === "cloud") {
     s.hidden = true;
     tag.hidden = false;
@@ -1899,7 +1907,7 @@ async function renameCoord(id) {
 }
 async function closeCoord(id) {
   const c = coordOf(id), n = boats.filter((b) => b.coordinator === id).length;
-  const cloudMsg = c?.mode === "cloud" ? ` Its cloud boat (${c.cloud?.boat ?? "coordinator boat"}) is stopped and` : " Its";
+  const cloudMsg = c?.mode === "cloud" && !c.ended ? ` Its cloud boat (${c.cloud?.boat ?? "coordinator boat"}) is stopped and` : " Its";
   if (!confirm(`Close ${c?.name ?? id}?${cloudMsg} conversation is deleted.${n ? ` Its ${plural(n, "boat")} keep running, listed under no coordinator.` : ""}`)) return;
   try {
     const r = await api(`/api/coordinators/${id}/close`, {});
