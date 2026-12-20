@@ -51,7 +51,7 @@ Coordinators
       [--agent <a> | --harness <h>] [--model <m>] [--effort <e>] [--type small|default|large|xlarge] [--ttl <minutes>] [--account <a>]...
   flotilla coordinator restart <id or name> [--account <a>]... [--ttl <minutes>] [--wait] [--json]
       replace an ended cloud sandbox, keeping the coordinator's id and work but not its conversation.
-      Returns while it starts; --wait waits for readiness. The chat reports success or failure.
+      Returns while it starts; --wait follows its status until ready or failed. The chat reports the result.
       Give the full account list if not saved. TTL is 1–1440 minutes; the default is the saved TTL.
   flotilla coordinator ls [--json]                      the page's coordinators: id, name, status (including ended and how to restart), goal
   flotilla ask <coordinator> "<text>" [--no-wait]       write to a coordinator (id or name), print its replies until the turn ends

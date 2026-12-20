@@ -52,6 +52,7 @@ const L = {
   parent: "flotilla.parent",
   depth: "flotilla.depth",
   coordinator: "flotilla.coordinator",
+  coordinatorIdentity: "flotilla.coordinatorIdentity",
   role: "flotilla.role",
   pushCi: "flotilla.pushCi",
   item: "flotilla.item",
@@ -187,6 +188,8 @@ export interface BoatInfo {
   depth?: number;
   /** The coordinator whose work this is; unset for a boat launched by hand. */
   coordinator?: string;
+  /** The coordinator running in this sandbox, distinct from the owner of a worker. */
+  coordinatorIdentity?: string;
   /** Role of the sandbox when it is not a regular worker boat (e.g. `"coordinator"` for a cloud coordinator). */
   role?: string;
   /** The worker received the CI rule at launch. Never inferred from a later config. */
@@ -383,6 +386,7 @@ export function toInfo(s: Sandbox): BoatInfo {
     parent: l[L.parent] || undefined,
     depth: l[L.depth] ? Number(l[L.depth]) : undefined,
     coordinator: l[L.coordinator] || undefined,
+    ...(l[L.coordinatorIdentity] ? { coordinatorIdentity: l[L.coordinatorIdentity] } : {}),
     ...(l[L.pushCi] === "1" ? { pushCi: true } : {}),
     ...(l[L.role] ? { role: l[L.role] } : {}),
     ...(l[L.item] ? { item: l[L.item] } : {}),
@@ -408,6 +412,7 @@ function labelsOf(info: Omit<BoatInfo, "id" | "state">): Record<string, string> 
   if (info.parent) out[L.parent] = info.parent;
   if (info.depth) out[L.depth] = String(info.depth);
   if (info.coordinator) out[L.coordinator] = info.coordinator;
+  if (info.coordinatorIdentity) out[L.coordinatorIdentity] = info.coordinatorIdentity;
   if (info.pushCi) out[L.pushCi] = "1";
   if (info.role) out[L.role] = info.role;
   if (info.item) out[L.item] = info.item;
@@ -1672,6 +1677,7 @@ export class Fleet {
       coordinator,
       ...(item ? { item } : {}),
       ...(opts.role ? { role: opts.role } : {}),
+      ...(isCoordBoat && opts.coordinatorIdentity ? { coordinatorIdentity: opts.coordinatorIdentity } : {}),
       network: boatNetwork.mode === "allow" || boatNetwork.mode === "open" || boatNetwork.mode === "deny" ? boatNetwork.mode : undefined,
       launchKeyId: kit?.keyId || undefined,
       ...(by ? { by } : {}),

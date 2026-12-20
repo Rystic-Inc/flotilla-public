@@ -1320,8 +1320,8 @@ test("restart rejects malformed overrides rather than silently using saved accou
   assert.equal(p.fake.createdRequests.length, 1);
 });
 
-test("the sandbox read distinguishes ended from stopped or failed, with or without a fleet row", async (t) => {
-  for (const state of ["404", "deleted", "archived", "stopped", "failed"]) {
+test("the sandbox read distinguishes ended from any non-running state, with or without a fleet row", async (t) => {
+  for (const state of ["404", "deleted", "archived", "stopped", "failed", "error", "expired"]) {
     for (const listed of [false, true]) await t.test(`${state}, ${listed ? "listed" : "missing"}`, async (t) => {
       let say!: (m: RelayMessage) => void;
       const relay = { status: async () => ({ up: true }), recent: async () => [], onMessage: (fn: typeof say) => (say = fn, () => {}) };
@@ -1342,6 +1342,7 @@ test("the sandbox read distinguishes ended from stopped or failed, with or witho
       const view = await p.view();
       const ended = ["404", "deleted", "archived"].includes(state);
       assert.equal(Boolean(view.cloud.endedAt), ended);
+      assert.equal(view.cloud.inactiveState, ended ? undefined : state);
       const ask = await p.post(p.path + "/ask", { text: "hello" });
       assert.equal(ask.status, 409);
       assert.match(ask.body.error, ended ? /sandbox.*ended/ : new RegExp(state));
@@ -1476,4 +1477,96 @@ test("a late 404 from an older look cannot undo recovery of the same sandbox", {
   await late;
   assert.equal(result.status, 200);
   assert.equal((await p.view()).cloud.endedAt, undefined);
+});
+
+test("CLI restart --wait follows the view past the request deadline and reports ready or failure", { timeout: 8000 }, async (t) => {
+  const p = await cloudPage(t);
+  const launch = p.fleet.launch.bind(p.fleet);
+  const bodies: any[] = [];
+  let views = 0;
+  const client = new RemoteClient({ url: p.ui.url }, (input, init) => {
+    if (String(input).endsWith("/restart")) bodies.push(JSON.parse(String(init?.body)));
+    if (String(input).endsWith("/account")) views++;
+    return fetch(input, { ...init, signal: AbortSignal.timeout(1000) });
+  });
+  let out = "";
+  const wait = () => restartCoordinator(client, p.id, { wait: true }, { out: (s) => { out += s; }, err: () => {} });
+  p.fake.boxes.clear();
+  p.fleet.launch = async (opts) => {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    return launch(opts);
+  };
+  await wait();
+  assert.ok(views >= 2, "reads the starting view and then the ready one");
+  assert.match(out, /restarted.*bx_2/);
+  assert.equal((await p.view()).starting, false);
+
+  p.fake.boxes.clear();
+  p.fleet.launch = async () => { throw new Error("no capacity"); };
+  await assert.rejects(wait(), /no capacity/);
+  assert.deepEqual(bodies, [{}, {}], "--wait never asks the page to hold the launch request open");
+});
+
+test("a background restart rejects an unknown account before starting a launch", async (t) => {
+  const p = await cloudPage(t);
+  p.fake.boxes.clear();
+  let launches = 0;
+  p.fleet.launch = async () => { launches++; throw new Error("must not launch"); };
+  const r = await p.post(p.path + "/restart", { accounts: ["anthropic", "typo"] });
+  assert.equal(r.status, 400);
+  assert.match(r.body.error, /no account named typo/);
+  assert.equal(launches, 0);
+  assert.equal((await p.view()).starting, false);
+  assert.deepEqual(p.saved().info.cloud.accounts, p.cc.cloud.accounts);
+});
+
+test("restart adopts its own live replacement after the page lost the new sandbox id", async (t) => {
+  const p = await cloudPage(t);
+  await p.post(p.path + "/ask", { text: "before" });
+  assert.ok(p.saved().memory.conversationId);
+  await p.ui.close();
+  p.fake.boxes.clear();
+  // The launch got as far as Boat, but the page never wrote its result.
+  const orphan = new CloudCoordinator(p.fleet, p.id, { ...p.cc.cloud, sandboxId: undefined });
+  await orphan.start({ ttlMinutes: 90, accounts: ["anthropic", "openai"] });
+  const id = orphan.cloud.sandboxId!;
+  assert.equal(p.saved().info.cloud.sandboxId, p.cc.cloud.sandboxId);
+  const again = await openUi(p.fake, { coordinators: p.dir });
+  t.after(() => again.ui.close());
+  let launches = 0;
+  again.fleet.launch = async () => { launches++; throw new Error("must not launch"); };
+  const result = await again.post(p.path + "/restart");
+  assert.equal(result.status, 200, result.body.error);
+  assert.equal(launches, 0);
+  assert.match(result.body.message, /adopted/i);
+  assert.equal(p.saved().info.cloud.sandboxId, id);
+  assert.equal(p.saved().info.cloud.endedAt, undefined);
+  assert.equal(p.saved().memory.conversationId, undefined);
+  assert.deepEqual(p.saved().info.cloud.accounts, ["anthropic", "openai"]);
+  assert.equal(p.saved().info.cloud.ttlMinutes, 90);
+  assert.ok(p.saved().log.some((e: any) => e.kind === "note" && /adopted/i.test(e.text)));
+  assert.equal((await again.post(p.path + "/ask", { text: "after" })).status, 200);
+  assert.equal(p.fake.prompts.at(-1)?.id, id);
+  assert.match(p.fake.prompts.at(-1)?.body.prompt, /earlier conversation is gone/);
+  assert.equal(p.fake.boxes.get(id).labels["flotilla.coordinatorIdentity"], p.id, "identity survives conversation label updates");
+});
+
+test("restart refuses a live namesake with another or missing coordinator identity", async (t) => {
+  const p = await cloudPage(t);
+  const original = p.fake.boxes.get(p.cc.cloud.sandboxId);
+  p.fake.boxes.clear();
+  let launches = 0;
+  p.fleet.launch = async () => { launches++; throw new Error("must not launch"); };
+  for (const identity of ["someone-else", undefined]) {
+    const box = { ...original, id: "bx_namesake", labels: { ...original.labels, "flotilla.coordinatorIdentity": identity } };
+    p.fake.boxes.set(box.id, box);
+    const result = await p.post(p.path + "/restart");
+    assert.equal(result.status, 409);
+    assert.ok(result.body.error.includes(box.id) && result.body.error.includes(p.cc.cloud.boat));
+    assert.equal(p.saved().info.cloud.sandboxId, p.cc.cloud.sandboxId);
+    assert.ok(p.saved().info.cloud.endedAt);
+  }
+  assert.equal(launches, 0);
+  assert.deepEqual(p.fake.deleted, []);
+  assert.equal(p.fake.prompts.length, 0);
 });

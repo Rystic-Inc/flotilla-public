@@ -1,5 +1,6 @@
 // What the CLI says and does against a page that runs elsewhere: a coordinator's chat (`flotilla ask`,
 // `flotilla chat`) on the home box or on this machine's page, and the home box's status (bare `flotilla`).
+import { setTimeout as delay } from "node:timers/promises";
 import type { Config } from "./config.ts";
 import { configuredHomeBoat, isRemoteSelected, RemoteClient, resolveRemoteTarget, type RemoteChatEvent, type RemoteCoordinator, type RemoteCoordinatorRequest, type RemoteTarget } from "./remote.ts";
 
@@ -233,8 +234,22 @@ export async function newCoordinator(client: RemoteClient, req: RemoteCoordinato
 /** Replace only the sandbox, not the coordinator whose id owns the work. */
 export async function restartCoordinator(client: RemoteClient, ref: string, flags: Pick<CoordinatorNewFlags, "ttl" | "account"> & { json?: boolean; wait?: boolean }, o: ChatOut = stdio): Promise<void> {
   const req = cloudOptions(flags);
-  const { id } = await client.findCoordinator(ref);
-  const result = await client.restartCoordinator(id, { ...req, ...(flags.wait ? { sync: true } : {}) });
+  const { id, cloud } = await client.findCoordinator(ref);
+  let result = await client.restartCoordinator(id, req);
+  // A launch can outlast fetch's header timeout. Submit once and follow by id
+  // with short reads; never repeat a POST to find out how the launch ended.
+  if (flags.wait && "restarting" in result) {
+    let view = await client.coordinatorView(id);
+    while (view.starting) {
+      await delay(1000);
+      view = await client.coordinatorView(id);
+    }
+    if (view.error) throw new Error(`Could not restart ${view.name}: ${view.error}`);
+    if (view.ended || view.cloud?.inactiveState || !view.cloud?.sandboxId || view.cloud.sandboxId === cloud?.sandboxId) {
+      throw new Error(`The replacement sandbox for ${view.name} is not ready; check flotilla chat ${id}`);
+    }
+    result = { restarted: view };
+  }
   const c = "restarting" in result ? result.restarting : "recovered" in result ? result.recovered : result.restarted;
   if ("restarted" in result) for (const w of result.warnings ?? []) o.err(`warning: ${w}\n`);
   if (flags.json) o.out(JSON.stringify(c, null, 2) + "\n");

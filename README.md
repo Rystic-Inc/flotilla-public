@@ -579,29 +579,36 @@ long-lived home boat).
   menu or via `POST /api/coordinators` with `mode: "cloud"`.
 - **Keeping it on:** When time left falls below two hours or half the lifetime,
   whichever is shorter, the page renews the sandbox for its configured
-  lifetime from now if it has a live worker, an
-  unfinished work item, or an open or snoozed queue item. This can go past
+  lifetime from now if it has a live worker, an unfinished work item, or
+  an open or snoozed queue item. This can go past
   `boat.maxLifetimeSeconds`. The page leaves an empty or retired coordinator
   to expire. Set `coordinator.keepCloudAlive` to `false` to turn off renewal.
   Turning off check-ins alone does not turn off renewal or expiry detection.
 - **When it ends:** The page checks a missing or inactive sandbox by id.
   A 404, `deleted` or `archived` means **ended**. The chat, page and
   `flotilla coordinator ls` show the restart command. The JSON includes
-  `cloud.endedAt`. A `stopped` or `failed` sandbox still exists: resume or
-  remove it first. In all these cases, check-ins stop and boat messages cannot
-  wake the coordinator. The page checks again on each look and before a
-  restart. If the same sandbox is running again, its conversation continues.
+  `cloud.endedAt`. Any other non-running state (including `stopped`,
+  `failed` and `error`) means the sandbox still exists: resume or remove it
+  first. In all these cases, check-ins stop and boat messages cannot wake
+  the coordinator. The page checks again on each look and before a restart.
+  If the same sandbox is running again, its conversation continues.
 - **Restart in place:** `flotilla coordinator restart <id or name> [--account <a>]... [--ttl <minutes>] [--wait] [--json]`
   starts a fresh sandbox with the same name, harness, model, effort and size.
   The coordinator keeps its id, boats, work items, open queue, chat history and
   pause, but the new agent has no memory of the earlier conversation. Give it
   any context it needs. The saved accounts and lifetime apply unless you
   supply replacements. If the full list is not saved, give **every** account
-  with a separate `--account`. The command returns while the sandbox starts;
-  the chat reports readiness or failure. Use `--wait` to wait for the result.
+  with a separate `--account`. The page checks account names before it
+  starts a launch. The command returns while the sandbox starts; the chat
+  reports readiness or failure. `--wait` follows the coordinator's status
+  until the launch finishes, without holding the launch request open.
   The API is `POST /api/coordinators/<id>/restart` with optional `accounts`
-  (a list), `ttl_minutes` (1–1440) and `sync` (true to wait). It refuses to
-  replace a live sandbox, a launch in progress or a running turn.
+  (a list), `ttl_minutes` (1–1440) and `sync` (true to wait on that request).
+  Restart never replaces a live sandbox or interrupts a launch or turn.
+- **Interrupted restart:** If the page stops before it saves the new sandbox
+  id, run restart again. It adopts the live replacement only if its name,
+  coordinator role and `flotilla.coordinatorIdentity` label match. A namesake
+  with a missing or different identity stays untouched.
 - **Security trade-off:** Because a cloud coordinator launches worker boats from
   inside a sandbox, it runs with open outbound networking to reach the Boat API
   and uses permissive key fallback when Boat's AI proxy or launch-scoped keys

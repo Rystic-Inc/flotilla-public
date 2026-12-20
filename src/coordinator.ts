@@ -10,8 +10,8 @@ import { claudeCompactEnv } from "./compaction.ts";
 import { expandHome, loadEnv, resolveSecret, type SecretRef } from "./env.ts";
 import { COORDINATOR_HARNESS, growth } from "./usage/ledger.ts";
 import type { ModelUsage } from "./usage/reader.ts";
-import { BoatError, STUCK_ABORT_RE, isTransient, pause, type AgentEvent } from "./boat.ts";
-import { STUCK_NOTE, type Fleet, type Turn } from "./fleet.ts";
+import { BoatError, STUCK_ABORT_RE, isLiveSandbox, isTransient, pause, type AgentEvent } from "./boat.ts";
+import { STUCK_NOTE, toInfo, type BoatInfo, type Fleet, type Turn } from "./fleet.ts";
 import { asActor } from "./audit.ts";
 import { FLOTILLA, YOU, joinSenders } from "./senders.ts";
 import { redact, rememberSecret } from "./redact.ts";
@@ -388,7 +388,7 @@ export interface CoordinatorCloud {
   /** When Boat confirmed the sandbox is gone, deleted or archived. */
   endedAt?: number;
   /** Still exists but cannot take a turn until resumed or removed. */
-  inactiveState?: "stopped" | "failed";
+  inactiveState?: string;
   /** Boat harness running on the coordinator boat (e.g. `claude`, `codex`). */
   harness?: string;
   /** Model id running on the coordinator boat. */
@@ -982,7 +982,7 @@ export class CloudCoordinator implements CoordinatorBackend {
     return `flotilla coordinator restart ${this.id}`;
   }
 
-  get unavailableState(): "ended" | "stopped" | "failed" | undefined {
+  get unavailableState(): string | undefined {
     return this.cloud.endedAt !== undefined ? "ended" : this.cloud.inactiveState;
   }
 
@@ -1013,13 +1013,11 @@ export class CloudCoordinator implements CoordinatorBackend {
     if (state === "deleted" || state === "archived") {
       delete this.cloud.inactiveState;
       this.cloud.endedAt ??= this.now();
-    } else if (state === "stopped" || state === "failed") {
+    } else {
       delete this.cloud.endedAt;
-      this.cloud.inactiveState = state;
-    } else if (["ready", "running", "idle"].includes(state)) {
-      delete this.cloud.endedAt;
-      delete this.cloud.inactiveState;
-    } else return "unknown";
+      if (isLiveSandbox(state)) delete this.cloud.inactiveState;
+      else this.cloud.inactiveState = state || "unknown";
+    }
 
     const after = this.unavailableState;
     if (before !== after) {
@@ -1039,6 +1037,48 @@ export class CloudCoordinator implements CoordinatorBackend {
     if (!this.onAvailabilityChange || !(/^no boat named /.test((e as Error).message) || (e instanceof BoatError && e.status === 404))) return false;
     await this.checkSandbox().catch(() => {});
     return Boolean(this.unavailableState);
+  }
+
+  /** A launch and the recovery of a launch interrupted before its state was saved
+   * both start the same fresh conversation under this coordinator's existing id. */
+  private attach(box: BoatInfo, type: CoordinatorCloud["type"], ttlMinutes: number): void {
+    this.cloud.sandboxId = box.id;
+    this.cloud.harness = box.harness;
+    this.cloud.model = box.model;
+    this.cloud.effort = box.effort;
+    this.cloud.type = type;
+    this.cloud.ttlMinutes = ttlMinutes;
+    this.cloud.accounts = box.accounts;
+    this.account = box.accounts[0];
+    if (this.cloud.endedAt !== undefined) {
+      this.reset();
+      this.restartNotice = true;
+      delete this.cloud.endedAt;
+      this.lifetime = new AbortController();
+    }
+    this.startError = undefined;
+    this.ready = true;
+    this.onMemory?.();
+  }
+
+  /** After a page crash the old id can be gone but the new launch already live.
+   * A name alone, or a worker's ownership label, never identifies a coordinator. */
+  async adoptReplacement(): Promise<{ adopted: boolean; message: string } | undefined> {
+    const matches = (await this.fleet.list()).filter((b) =>
+      b.name === this.boatName && b.id !== this.cloud.sandboxId && !["deleted", "archived"].includes(b.state));
+    if (!matches.length) return;
+    const name = `${this.boatName} (${matches.map((b) => b.id).join(", ")})`;
+    const conflict = { adopted: false, message: `Cannot adopt ${name}: expected one live sandbox with coordinator identity ${this.id}.` };
+    const mine = (b: BoatInfo) => b.name === this.boatName && b.role === "coordinator" && b.coordinatorIdentity === this.id && isLiveSandbox(b.state);
+    if (matches.length !== 1 || !mine(matches[0])) return conflict;
+    // Confirm the identity and liveness on the same sandbox immediately before attaching.
+    const sandbox = await this.fleet.boat.get(matches[0].id);
+    const box = toInfo(sandbox);
+    if (box.id !== matches[0].id || !mine(box)) return conflict;
+    const ttl = sandbox.ttlSeconds && sandbox.ttlSeconds >= 60 && sandbox.ttlSeconds <= 86400
+      ? sandbox.ttlSeconds / 60 : this.cloud.ttlMinutes ?? DEFAULT_CLOUD_COORDINATOR_TTL_MINUTES;
+    this.attach(box, this.cloud.type, ttl);
+    return { adopted: true, message: `Adopted the existing replacement sandbox ${name}. ${this.restartedMessage}` };
   }
 
   /** Launches the cloud coordinator Boat sandbox and registers `flotilla mcp` on it. */
@@ -1074,22 +1114,7 @@ export class CloudCoordinator implements CoordinatorBackend {
         }),
         env: { MCP_TOOL_TIMEOUT: "660000" },
       });
-      this.cloud.sandboxId = launched.id;
-      this.cloud.harness = launched.harness;
-      this.cloud.model = launched.model;
-      this.cloud.effort = launched.effort;
-      this.cloud.type = type;
-      this.cloud.ttlMinutes = ttlMinutes;
-      this.cloud.accounts = launched.accounts;
-      this.account = launched.accounts[0];
-      if (this.cloud.endedAt !== undefined) {
-        this.reset();
-        this.restartNotice = true;
-        delete this.cloud.endedAt;
-        this.lifetime = new AbortController();
-      }
-      this.ready = true;
-      this.onMemory?.();
+      this.attach(launched, type, ttlMinutes);
       return { warnings: launched.warnings ?? [] };
     })();
     this.startingPromise = work.then(

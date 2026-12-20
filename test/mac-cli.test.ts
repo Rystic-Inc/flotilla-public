@@ -461,11 +461,14 @@ test("coordinator restart resolves a name or id, sends every account and TTL, an
   const made = await m.run(["coordinator", "new", "--mode", "cloud", "--harness", "claude", "--name", "Test ship", "--json"]);
   assert.equal(made.code, 0, made.stderr);
   const { id } = JSON.parse(made.stdout);
-  const result = await m.run(["coordinator", "restart", "TEST ship", "--wait", "--account", "a", "--account", "b", "--ttl", "90", "--json"]);
+  const typo = await m.run(["coordinator", "restart", id, "--account", "typo"]);
+  assert.equal(typo.code, 1);
+  assert.match(typo.stderr, /no account named typo/);
+  const result = await m.run(["coordinator", "restart", "TEST ship", "--wait", "--account", "anthropic", "--account", "openai", "--ttl", "90", "--json"]);
   assert.equal(result.code, 0, result.stderr);
   const restarted = JSON.parse(result.stdout);
   assert.equal(restarted.id, id);
-  assert.deepEqual(restarted.cloud.accounts, ["a", "b"]);
+  assert.deepEqual(restarted.cloud.accounts, ["anthropic", "openai"]);
   assert.equal(restarted.cloud.ttlMinutes, 90);
   assert.equal(restarted.cloud.sandboxId, "bx_2");
   const again = await m.run(["coordinator", "restart", id, "--wait"]);

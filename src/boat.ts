@@ -306,6 +306,7 @@ export function pause(ms: number, signal?: AbortSignal): Promise<void> {
 type Fetch = typeof fetch;
 
 const LIVE = new Set(["ready", "idle", "running"]);
+export const isLiveSandbox = (state: string): boolean => LIVE.has(state);
 const DEAD = new Set(["error", "failed", "archived", "deleted", "stopped"]);
 
 function toolResultText(result: unknown): string | undefined {
@@ -552,7 +553,7 @@ export class BoatClient {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const s = await this.get(id);
-      if (LIVE.has(s.state)) return s;
+      if (isLiveSandbox(s.state)) return s;
       if (DEAD.has(s.state)) throw new Error(`boat ${id} is ${s.state}${s.error ? `: ${s.error}` : ""}`);
       if (Date.now() > deadline) throw new Error(`boat ${id} was still ${s.state} after ${timeoutMs / 1000}s`);
       await new Promise((r) => setTimeout(r, pollMs));

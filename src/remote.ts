@@ -36,6 +36,7 @@ export interface RemoteCoordinator {
   busy: boolean;
   mode?: "local" | "cloud";
   starting?: boolean;
+  error?: string;
   cloud?: CoordinatorCloud;
   ended?: boolean;
   restartCommand?: string;
@@ -259,6 +260,11 @@ export class RemoteClient {
   async createCoordinator(req: RemoteCoordinatorRequest): Promise<{ created: RemoteCreatedCoordinator; warnings?: string[] }> {
     const { created, warnings } = await this.call<{ created: RemoteCreatedCoordinator; warnings?: string[] }>("POST", "/api/coordinators", req);
     return { created, ...(warnings?.length ? { warnings } : {}) };
+  }
+
+  /** The single coordinator view, including launch progress and any startup error. */
+  coordinatorView(id: string): Promise<RemoteCoordinator> {
+    return this.call("GET", `/api/coordinators/${encodeURIComponent(id)}/account`);
   }
 
   restartCoordinator(id: string, req: RemoteRestartRequest): Promise<RemoteRestartResult> {

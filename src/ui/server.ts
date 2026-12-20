@@ -4,7 +4,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { query } from "@anthropic-ai/claude-agent-sdk";
-import type { AgentEvent, CredentialProfile } from "../boat.ts";
+import { isLiveSandbox, type AgentEvent, type CredentialProfile } from "../boat.ts";
 import {
   addAccount,
   addBoatProfileAccount,
@@ -1590,10 +1590,24 @@ export async function serveUi(
         return { recovered: coordinator.recoveredMessage };
       }
       if (state === "inactive") throw new HttpError(409, coordinator.unavailableMessage!);
+      if (state === "unknown") throw new HttpError(409, "the sandbox changed while checking it; retry restart");
       if (state !== "ended") throw new HttpError(409, `the coordinator's sandbox ${cloud.boat} still exists`);
       const accounts = body.accounts === undefined ? cloud.accounts : body.accounts;
       if (!Array.isArray(accounts) || !accounts.length || accounts.some((a) => typeof a !== "string" || !a.trim())) {
         throw new HttpError(400, "give the full account list: repeat --account <name> for each account");
+      }
+      for (const name of accounts) {
+        if (!Object.hasOwn(config.accounts, name)) throw new HttpError(400, `no account named ${name}; known: ${Object.keys(config.accounts).join(", ") || "none"}`);
+      }
+      const replacement = await coordinator.adoptReplacement().catch((e) => {
+        throw new HttpError(503, `cannot verify a replacement for ${cloud.boat} with Boat: ${e.message}`);
+      });
+      if (replacement) {
+        if (!replacement.adopted) throw new HttpError(409, replacement.message);
+        seat.checkIns = new CheckIns();
+        channel.note(replacement.message);
+        release();
+        return { recovered: replacement.message };
       }
       // The launch owns the reservation until it settles, even after an asynchronous HTTP reply.
       const launch = coordinator.start({ accounts, ttlMinutes }).then(
@@ -1732,7 +1746,7 @@ export async function serveUi(
   const watchSeconds = config.coordinator?.watchSeconds ?? DEFAULT_WATCH_SECONDS;
   const glance = opts.glance ?? ((boats: BoatInfo[]) => glanceFleet(fleet!, boats));
   const outage = new Outage((line) => logLine(line));
-  const live = (b: BoatInfo) => ["ready", "running", "idle"].includes(b.state);
+  const live = (b: BoatInfo) => isLiveSandbox(b.state);
   /** Renew from now, directly by sandbox id as in pauseSeat: a worker's lifetime cap does not apply here. */
   const keepCloudAlive = async (info: CoordinatorInfo, box: BoatInfo, boats: BoatInfo[]) => {
     if (!fleet || !info.cloud || info.retiredAt !== undefined || config.coordinator?.keepCloudAlive === false) return;
