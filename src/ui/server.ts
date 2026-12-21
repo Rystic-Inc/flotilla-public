@@ -65,7 +65,7 @@ import { GOAL_FIRST, fleetToolsFor, goalTool, launchMany, notifyOnRuling, ruling
 import { OpenConflict, OpenNotFound, OpenStore, isOpenFilter, newOpenItem, openSummary, reminderDigest, snoozeUntil, TEXT_MAX, type OpenItem } from "../open.ts";
 import type { UsageTracker } from "../usage/tracker.ts";
 import { WORK_STATES, WorkStore, asRead, isWorkState, type ItemChange, type PullRequest, type WorkItem, type WorkState } from "../work.ts";
-import { KEEP_ALIVE_BY_MS, WORK_SYNC_SECONDS, WorkTracker, type PrNews, type WorkTrackerOptions } from "../work-tracker.ts";
+import { KEEP_ALIVE_BY_MS, WORK_SYNC_SECONDS, WorkTracker, verifiedPrsBySandbox, type PrNews, type WorkTrackerOptions } from "../work-tracker.ts";
 import { flotillaRevision } from "../version.ts";
 import { buildTree, treeHtml, type Tree, type TreeBoat } from "../tree.ts";
 import { treeViewToken } from "../remote.ts";
@@ -1873,7 +1873,7 @@ export async function serveUi(
   const watches = new Map<string, BoatWatch>();
   const simUiCache = new Map<string, SimulatorUi[]>();
   const GLANCE_TTL_MS = 8_000;
-  const glanceCache = new Map<string, { at: number; events: AgentEvent[]; promptRun?: { status: string; done: boolean } }>();
+  const glanceCache = new Map<string, { sandboxId: string; at: number; events: AgentEvent[]; promptRun?: { status: string; done: boolean } }>();
   const notifiedText = (coordinatorId?: string): string[] => {
     const scope = coordinatorId && seats.has(coordinatorId) ? [seats.get(coordinatorId)!] : [...seats.values()];
     const out: string[] = [];
@@ -1915,7 +1915,7 @@ export async function serveUi(
           const taskId = latestPromptTaskId(events);
           if (taskId) promptRun = await activeFleet.boat.promptStatus(b.id, taskId).catch(() => undefined);
         }
-        glanceCache.set(b.name, { at: Date.now(), events, promptRun });
+        glanceCache.set(b.name, { sandboxId: b.id, at: Date.now(), events, promptRun });
       })().catch(() => {});
       let giveUp: NodeJS.Timeout | undefined;
       read = Promise.race([work, new Promise<void>((r) => (giveUp = setTimeout(r, GLANCE_GIVE_UP_MS)).unref())]).finally(() => {
@@ -1926,17 +1926,25 @@ export async function serveUi(
     }
     return read;
   };
-  const glanceFor = async (b: BoatInfo, patience: Promise<void>): Promise<Glance | undefined> => {
+  const glanceFor = async (b: BoatInfo, patience: Promise<void>, verifiedPrs?: string[]): Promise<Glance | undefined> => {
     if (!fleet || typeof fleet.history !== "function") return undefined;
     const cached = glanceCache.get(b.name);
-    if (!cached || Date.now() - cached.at >= GLANCE_TTL_MS) await Promise.race([readGlance(fleet, b), patience]);
+    if (!cached || cached.sandboxId !== b.id || Date.now() - cached.at >= GLANCE_TTL_MS) await Promise.race([readGlance(fleet, b), patience]);
     const got = glanceCache.get(b.name);
-    if (!got || Date.now() - got.at > GLANCE_KEEP_MS) return undefined;
-    return glanceOf(b.name, got.events, { state: b.state, promptRun: got.promptRun, notified: mentionsBoat(notifiedText(b.coordinator), b.name) });
+    if (!got || got.sandboxId !== b.id || Date.now() - got.at > GLANCE_KEEP_MS) return undefined;
+    return glanceOf(b.name, got.events, { state: b.state, promptRun: got.promptRun, notified: mentionsBoat(notifiedText(b.coordinator), b.name), verifiedPrs });
   };
   const boatsView = async () => {
     if (!fleet) return [];
     const boats = (await fleet.list()).filter((b) => b.role !== "coordinator");
+    let verified: Map<string, string[]> | undefined;
+    if (boats.some((b) => b.item || b.pushCi)) {
+      try {
+        verified = verifiedPrsBySandbox(workStore().list({ includeCi: true }));
+      } catch (e) {
+        report("reading tracked pull requests")(e);
+      }
+    }
     for (const [name, l] of launching) if (l.doneAt && Date.now() - l.doneAt > LAUNCH_NEWS_MS) launching.delete(name);
     const known = new Set(boats.map((b) => b.name));
     for (const name of glanceCache.keys()) if (!known.has(name)) glanceCache.delete(name);
@@ -1947,7 +1955,7 @@ export async function serveUi(
         const l = launching.get(b.name);
         // A boat that exists but is still being set up is not ready for a task yet.
         if (l && !l.doneAt) return { ...b, state: "launching" };
-        const g = await glanceFor(b, patience);
+        const g = await glanceFor(b, patience, verified?.get(b.id));
         return { ...b, ...(l?.warnings ? { warnings: l.warnings } : {}), ...(g ? { glance: g } : {}) };
       }),
     );
@@ -1977,8 +1985,8 @@ export async function serveUi(
     try {
       // A boat whose history the page has not read yet (a slow read) shows as the work tracker last saw it, so a boat
       // mid-turn does not read as idle or stopped meanwhile.
-      treeBoats = ((await boatsView()) as TreeBoat[]).map((b) => {
-        const seen = !b.glance && b.state !== "launching" ? workTracker?.recentGlance(b.name) : undefined;
+      treeBoats = ((await boatsView()) as (TreeBoat & { id: string })[]).map((b) => {
+        const seen = !b.glance && b.state !== "launching" ? workTracker?.recentGlance(b.id) : undefined;
         return seen ? { ...b, glance: seen } : b;
       });
       treeBoatsAt = Date.now();

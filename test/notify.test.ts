@@ -8,6 +8,7 @@ import { defaultConfig } from "../src/config.ts";
 import { CoordinatorStore } from "../src/coordinator.ts";
 import { NOTIFY_LIMIT, Notifier, SLACK_MANIFEST, notifierFor, notifyFooter, notifyTool, slackCreateAppUrl, slackSender, slackWhoIs } from "../src/notify.ts";
 import { serveUi } from "../src/ui/server.ts";
+import { WorkStore } from "../src/work.ts";
 import { normalizeEvent, type AgentEvent } from "../src/boat.ts";
 import type { BoatInfo, Fleet } from "../src/fleet.ts";
 import { waitAny } from "../src/tools.ts";
@@ -145,7 +146,7 @@ test("a glance extracts plain-language status, reason, PR links, created files a
   ]);
   assert.equal(asks.status, "needs_you");
   assert.equal(asks.reason, "Waiting for your approval to merge its pull request — should I merge it?");
-  assert.deepEqual(asks.prs, [{ url: "https://github.com/Rystic-Inc/flotilla/pull/42", label: "PR #42" }]);
+  assert.equal(asks.prs, undefined, "prose alone cannot prove who opened a PR");
 
   // A URL query string alone does not trigger Needs you.
   const urlOnly = glanceOf("link", [ev.prompt("p1"), ev.response("r1", "Checked https://example.com/docs?v=1 and finished."), ev.done()]);
@@ -162,6 +163,33 @@ test("a glance extracts plain-language status, reason, PR links, created files a
   assert.equal(failed.reason, "Snapshot builder timed out after 300s");
 });
 
+test("PR badges distinguish creation results from searches, views, comments and URLs echoed in the command", () => {
+  const url = (n: number) => "https://github.com/o/r/pull/" + n;
+  const shell = (command: string, content: string, error = false) => ({
+    name: "Bash", input: { command }, result: JSON.stringify({ command, content, error, pending: false }),
+  });
+  const g = glanceOf("worker", [ev.prompt("p"), ev.response("r", "Checked " + url(1), [
+    shell("gh pr list --json url", JSON.stringify(Array.from({ length: 17 }, (_, i) => ({ url: url(i + 1) })))),
+    shell("gh pr view 18 --json url", JSON.stringify({ url: url(18) })),
+    shell("gh api repos/o/r/issues/19/comments -f body=done", url(19) + "#issuecomment-123"),
+    shell("gh api repos/o/r/pulls/20", url(20)),
+    shell("gh pr create", "Already exists\n" + url(21), true),
+    shell("echo gh pr create", url(22)),
+    shell("gh pr create --dry-run", url(25)),
+    shell("gh pr create && gh pr view 26", url(26)),
+    shell("gh pr create", url(27) + "\n" + url(28)),
+    shell("set -e\ngh pr create --body 'See " + url(23) + "'\ngit status", url(30) + "\nclean"),
+    shell("gh api repos/o/r/pulls -X POST -f title=fix --jq '[.number,.html_url,.state]'", '[31,"' + url(31) + '","open"]'),
+    { name: "exec_command", input: { cmd: "gh pr create --draft" }, result: url(30) },
+    { name: "Bash", input: "gh api --method POST /repos/o/r/pulls", result: JSON.stringify({ html_url: url(32), body: url(24) }) },
+    { name: "mcp__github__create_pull_request", input: {}, result: JSON.stringify({ html_url: "https://github.com/o/other/pull/32" }) },
+  ])]);
+  assert.deepEqual(g.prs, [
+    { url: url(30), label: "PR #30" }, { url: url(31), label: "PR #31" },
+    { url: url(32), label: "r#32" }, { url: "https://github.com/o/other/pull/32", label: "other#32" },
+  ]);
+});
+
 test("/api/boats includes each boat's glance and marks boats mentioned in notify_person as needs_you", async () => {
   const dir = mkdtempSync(join(tmpdir(), "flotilla-glance-"));
   const store = new CoordinatorStore(dir);
@@ -173,8 +201,20 @@ test("/api/boats includes each boat's glance and marks boats mentioned in notify
       { seq: 2, kind: "tool", name: "notify_person", input: { text: "alpha needs your approval to merge PR #7" } },
     ],
   });
+  const work = new WorkStore(join(dir, "work.json"));
+  const [item] = work.add([{ title: "Release", coordinator: "c1" }]);
+  const repo = "Rystic-Inc/flotilla";
+  work.update(item.id, {
+    prs: [7, 8, 9].map((number) => ({ repo, number, state: "open", branch: "topic", head: "sha" + number, url: "https://github.com/" + repo + "/pull/" + number })),
+    boatBranches: [
+      { repo, boat: "alpha", sandboxId: "1", branch: "topic", heads: ["sha7"] },
+      { repo, boat: "alpha", sandboxId: "old", branch: "topic", heads: ["sha8"] },
+      { repo, boat: "beta", sandboxId: "2", branch: "different", heads: ["sha9"] },
+    ],
+  });
+  let alphaId = "1";
   const histories: Record<string, AgentEvent[]> = {
-    alpha: [ev.prompt("p1"), ev.response("r1", "Opened https://github.com/Rystic-Inc/flotilla/pull/7."), ev.done()],
+    alpha: [ev.prompt("p1"), ev.response("r1", "Read https://github.com/Rystic-Inc/flotilla/pull/8."), ev.done()],
     beta: [ev.prompt("p2"), ev.response("r2", "All checks green.", [{ name: "Bash", input: { command: "npm test" }, result: "ℹ pass 5\nℹ fail 0" }]), ev.done()],
   };
   const fleet = {
@@ -182,12 +222,12 @@ test("/api/boats includes each boat's glance and marks boats mentioned in notify
     accountProblem: () => undefined,
     catalog: async () => [],
     list: async () => [
-      { id: "1", name: "alpha", state: "idle", harness: "claude", accounts: [], coordinator: "c1" },
-      { id: "2", name: "beta", state: "idle", harness: "claude", accounts: [], coordinator: "c1" },
+      { id: alphaId, name: "alpha", state: "idle", harness: "claude", accounts: [], coordinator: "c1", item: item.id },
+      { id: "2", name: "beta", state: "idle", harness: "claude", accounts: [], coordinator: "c1", item: item.id },
     ],
     history: async (name: string) => histories[name] ?? [],
   } as unknown as Fleet;
-  const ui = await serveUi(fleet, { port: 0, saveConfig: () => {}, coordinators: dir });
+  const ui = await serveUi(fleet, { port: 0, saveConfig: () => {}, coordinators: dir, work });
   try {
     const list = (await (await fetch(`${ui.url}/api/boats`)).json()) as any[];
     const alpha = list.find((b) => b.name === "alpha");
@@ -195,7 +235,13 @@ test("/api/boats includes each boat's glance and marks boats mentioned in notify
     assert.equal(alpha.glance.status, "needs_you");
     assert.deepEqual(alpha.glance.prs, [{ url: "https://github.com/Rystic-Inc/flotilla/pull/7", label: "PR #7" }]);
     assert.equal(beta.glance.status, "done");
+    assert.equal(beta.glance.prs, undefined);
     assert.equal(beta.glance.testsPassed, true);
+    assert.equal(alpha.glance.prHints, undefined);
+    alphaId = "replacement";
+    histories.alpha = [ev.response("new", "New boat", [{ name: "Bash", input: "gh pr create", result: "https://github.com/o/r/pull/10" }])];
+    const next = (await (await fetch(ui.url + "/api/boats")).json()) as any[];
+    assert.deepEqual(next[0].glance.prs, [{ url: "https://github.com/o/r/pull/10", label: "PR #10" }]);
   } finally {
     await ui.close();
   }

@@ -882,6 +882,12 @@ joins the plan. Reading a PR link, fetching a branch or reusing a name does
 not make the boat the owner: the tracker checks the branch and commits made
 in that sandbox.
 
+Boat cards show PRs whose repository, branch and head commit match that
+sandbox's recorded work. They also recognize direct PR creation results
+from the GitHub CLI and GitHub tools, including on boats whose coordinator
+keeps the work item elsewhere. Search results, comments and links in chat
+can prompt a branch check but do not earn a badge or a CI warning.
+
 On the usual work pass the page combines a boat's news into one message. The
 mailbox or relay bridge steers a running turn or starts a new one, and watches
 for a dropped steer. The boat fixes a required failure immediately. For Actions
@@ -899,8 +905,8 @@ On a review notification the boat reads the threads and follows the repository's
 rules for comments and conflicts.
 
 The page warns once at 30 minutes of actual running time, not time queued.
-After 45 minutes without a result or without tracking a PR link from an idle
-boat, it alerts the boat and coordinator. The coordinator still gets reviews
+After 45 minutes without a result or without tracking a PR an idle boat
+created, it alerts the boat and coordinator. The coordinator still gets reviews
 and PR endings, work needing a person, failed delivery and failures or slow
 checks still outstanding ten minutes after delivery. On a failing head the
 ten-minute alert waits while a run is in progress, not for a queued job in

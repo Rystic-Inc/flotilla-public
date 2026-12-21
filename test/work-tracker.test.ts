@@ -167,6 +167,7 @@ test("a pass moves an item through now, you and done from Boat and GitHub, and a
   w.pulls.set(5, pr(5, "open", { branch: "feat/sum" }));
   await settle(w);
   got = w.work.get(item.id)!;
+  assert.equal(got.boatBranches?.[0].sandboxId, "bx_api", "record sandbox identity even with CI push disabled");
   assert.equal(got.state, "you");
   assert.equal(got.pr?.number, 5);
   assert.equal(got.branch, "feat/sum");
@@ -1005,7 +1006,7 @@ function ciWorld(enabled = true, standalone = false) {
     now: () => now, github: read, log: (line) => warnings.push(line), held: () => state.held, onPrNews: (_, n) => news.push(n),
     glance: async (bs) => bs.map((x) => glance(x.name, { working: state.working, ...(standalone ? { promptId: "p1" } : {}), ...(state.named ? { prs: [{ url: pr(9, "open").url, label: "#9" }] } : {}) })),
   });
-  return { state, b, item, work, checks, check, messages, calls, cost, news, warnings, fleet, tracker: tracker(), restart: tracker, advance: (ms: number) => now += ms };
+  return { state, b, item, work, read, checks, check, messages, calls, cost, news, warnings, fleet, tracker: tracker(), restart: tracker, advance: (ms: number) => now += ms };
 }
 
 test("CI push: first required failure while running, no repeat after a restart, new head, PASSING with review, merge", async () => {
@@ -1312,7 +1313,29 @@ test("CI push: a flaky job waits for run completion and a new attempt on the sam
   assert.match(w.messages[2], /98765432102/);
 });
 
-test("CI push: null rollup, queued, optional-only failure and an untracked idle link cannot wait forever", async () => {
+test("CI push: an idle boat that only looks up someone else's PR never gets a coverage warning", async () => {
+  const w = ciWorld(true, true);
+  w.state.branchHead = "other";
+  const url = pr(9, "open").url;
+  const fleet = {
+    ...w.fleet,
+    history: async () => [
+      { kind: "prompt", taskId: "p", status: "finished" },
+      { kind: "response", text: "Reviewed " + url, tools: [{ name: "Bash", input: { command: "gh pr view 9" }, result: url }] },
+    ],
+  };
+  let now = Date.now();
+  const tracker = new WorkTracker(fleet as unknown as Fleet, {
+    github: w.read, now: () => now, onPrNews: (_, n) => w.news.push(n),
+  });
+  await tracker.sync();
+  now += 60 * 60_000;
+  await tracker.sync();
+  assert.deepEqual(w.messages, []);
+  assert.deepEqual(w.news, []);
+});
+
+test("CI push: null rollup, queued, optional-only failure and an untracked creation cannot wait forever", async () => {
   for (const cause of ["empty", "queued", "optional", "link"]) {
     const w = ciWorld(true, cause === "link");
     if (cause === "empty") w.state.empty = true;

@@ -2,7 +2,7 @@
 // worth a model turn is mechanical: only boats that did something, finished,
 // failed or went quiet mid-turn since the last look are worth the coordinator's
 // time, and a fleet where nothing moved costs nothing.
-import type { AgentEvent } from "./boat.ts";
+import type { AgentEvent, ToolCall } from "./boat.ts";
 import type { BoatInfo, Fleet } from "./fleet.ts";
 
 export const DEFAULT_CHECK_IN_MINUTES = 10;
@@ -14,7 +14,7 @@ export const OUTAGE_RETRY_MS = 30_000;
 /** Plain-language status of a boat as shown on its card. */
 export type BoatStatus = "working" | "needs_you" | "done" | "failed" | "stopped";
 
-/** A pull request link found in a boat's messages or tool outputs. */
+/** A pull request the boat opened or whose head it pushed. */
 export interface PullRequestLink {
   url: string;
   label: string;
@@ -34,8 +34,10 @@ export interface Glance {
   reason?: string;
   /** The agent's last message or error, flattened and cut to 300 characters: what it is doing now, for the tree's hover. */
   latest?: string;
-  /** Pull request links found in responses and tool outputs. */
+  /** Creation results and branch-verified pull requests for this sandbox. */
   prs?: PullRequestLink[];
+  /** Other links can prompt a branch read, never a badge or CI warning. */
+  prHints?: string[];
   /** Number of unique files created by the agent. */
   filesCreated?: number;
   /** True when the agent's latest test command passed. */
@@ -45,6 +47,10 @@ export interface Glance {
 }
 
 export interface GlanceOptions {
+  /** Local work tracker matches for this sandbox, including PRs absent from the conversation. */
+  verifiedPrs?: string[];
+  /** Collect discovery hints for the work tracker without exposing them on boat cards. */
+  collectPrHints?: boolean;
   /** True when the coordinator called `notify_person` about this boat. */
   notified?: boolean;
   /** The Boat sandbox state (e.g. "idle", "ready", "running", "stopped", "archived", "failed", "error"). */
@@ -114,19 +120,62 @@ function reasonFromText(text: string, needsYou: boolean): string | undefined {
   return cleanLine(first);
 }
 
-function extractPrs(events: AgentEvent[]): PullRequestLink[] {
-  const seen = new Map<string, { repo: string; num: string }>();
-  const scan = (text: string | undefined) => {
-    if (!text) return;
-    for (const m of text.matchAll(PR_RE)) {
-      const url = `https://github.com/${m[1]}/pull/${m[2]}`;
-      if (!seen.has(url)) seen.set(url, { repo: m[1].split("/")[1] ?? m[1], num: m[2] });
+const EXACT_PR = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)$/;
+
+/** Remote coordinators can keep the work item elsewhere. Accept a direct create result
+ * even without a local branch record. Ignore the echoed command and PR body. */
+function createdPr(t: ToolCall): string | undefined {
+  if (!t.result) return;
+  const name = t.name.toLowerCase();
+  if (CMD_TOOLS.has(name)) {
+    const input = t.input as { command?: unknown; cmd?: unknown } | undefined;
+    const command = typeof t.input === "string" ? t.input : input?.command ?? input?.cmd;
+    if (typeof command !== "string") return;
+    // A batch containing a lookup as well as a create has ambiguous output.
+    const calls = [...command.replace(/\\\n/g, " ").matchAll(/(?:^|[\n;&|])\s*gh\s+([^\n;&|]+)/g)];
+    if (calls.length !== 1) return;
+    const args = calls[0][1];
+    const post = /^api\s/.test(args) && /\s(?:-X\s*|--method[= ]+)POST\b/.test(args)
+      && /\s['"]?\/?repos\/[\w.-]+\/[\w.-]+\/pulls['"]?(?:\s|$)/.test(args);
+    if (/\s--dry-run\b/.test(args) || (!post && !/^pr\s+create(?:\s|$)/.test(args))) return;
+  } else if (!/(?:^|__)create_pull_request$/.test(name)) return;
+
+  let output = t.result.trim();
+  if (output.startsWith("{")) {
+    try {
+      const result = JSON.parse(output);
+      if (result.error || result.isError || result.pending || result.exit_code || result.exitCode) return;
+      output = result.content ?? result.html_url ?? result.url;
+      if (typeof output !== "string") return;
+    } catch { /* A command can print several lines, including JSON. */ }
+  }
+  if (/exit(?:ed with)? code [1-9]|already exists|pull request create failed/i.test(output)) return;
+  const urls = new Set<string>();
+  for (const line of output.split("\n")) {
+    // gh pr create, gh api --jq .html_url, or a projected [number, html_url, ...] row.
+    const text = line.trim().replace(/^Created\s+/i, "");
+    if (EXACT_PR.test(text)) urls.add(text);
+    else if (text.startsWith("[") || text.startsWith("{")) {
+      try {
+        const row = JSON.parse(text);
+        const url = Array.isArray(row) ? row[1] : row.html_url;
+        if (typeof url === "string" && EXACT_PR.test(url) && (!Array.isArray(row) || url.endsWith("/pull/" + row[0]))) urls.add(url);
+      } catch { /* Ordinary shell output. */ }
     }
+  }
+  return urls.size === 1 ? [...urls][0] : undefined;
+}
+
+function extractPrs(events: AgentEvent[], verified: string[] = []): PullRequestLink[] {
+  const seen = new Map<string, { repo: string; num: string }>();
+  const add = (url: string | undefined) => {
+    const m = url?.match(EXACT_PR);
+    if (url && m) seen.set(url, { repo: m[1].split("/")[1], num: m[2] });
   };
+  verified.forEach(add);
   for (const e of events) {
     if (e.kind !== "response") continue;
-    scan(e.text);
-    for (const t of e.tools) scan(t.result);
+    for (const t of e.tools) add(createdPr(t));
   }
   const counts = new Map<string, number>();
   for (const { num } of seen.values()) counts.set(num, (counts.get(num) ?? 0) + 1);
@@ -228,7 +277,14 @@ export function glanceOf(name: string, events: AgentEvent[], opts?: GlanceOption
     latest = cleanLine(lastText, LATEST_MAX);
   }
 
-  const prs = extractPrs(events);
+  const prs = extractPrs(events, opts?.verifiedPrs);
+  const hints = new Set<string>();
+  if (opts?.collectPrHints) for (const e of events) {
+    if (e.kind !== "response") continue;
+    for (const text of [e.text, ...e.tools.map((t) => t.result ?? "")]) {
+      for (const m of text.matchAll(PR_RE)) hints.add(m[0]);
+    }
+  }
   const { filesCreated, testsPassed } = extractResults(events);
   const promptId = latestPromptTaskId(events);
 
@@ -241,6 +297,7 @@ export function glanceOf(name: string, events: AgentEvent[], opts?: GlanceOption
     ...(reason ? { reason } : {}),
     ...(latest ? { latest } : {}),
     ...(prs.length ? { prs } : {}),
+    ...(hints.size ? { prHints: [...hints] } : {}),
     ...(filesCreated > 0 ? { filesCreated } : {}),
     ...(testsPassed ? { testsPassed } : {}),
     ...(promptId ? { promptId } : {}),
@@ -255,12 +312,12 @@ export async function glanceFleet(fleet: Fleet, boats?: BoatInfo[]): Promise<Gla
       // Boat rewrites a turn's prompt event into each steer it continues; that copy carries the turn's status.
       const ev = await fleet.history(b.name, undefined, { echoes: true }).catch(() => undefined);
       if (!ev) return undefined;
-      const initial = glanceOf(b.name, ev, { state: b.state });
+      const initial = glanceOf(b.name, ev, { state: b.state, collectPrHints: true });
       if (initial.working && b.id && typeof fleet.boat?.promptStatus === "function") {
         const taskId = latestPromptTaskId(ev);
         if (taskId) {
           const promptRun = await fleet.boat.promptStatus(b.id, taskId).catch(() => undefined);
-          if (promptRun) return glanceOf(b.name, ev, { state: b.state, promptRun });
+          if (promptRun) return glanceOf(b.name, ev, { state: b.state, promptRun, collectPrHints: true });
         }
       }
       return initial;
