@@ -1806,7 +1806,14 @@ export class Fleet {
       if (shellEnv) await step("setting the pack's keys in the boat's shells", SOURCE_ENV, 60);
       if (kit && forward?.files.length) await step("closing the env files it passes on to other users", `chmod -R go-rwx ~/${FORWARDED_ENV_DIR}`, 60);
       if (sims.length) {
-        const direct = boatDirectHosts(sims, [...DEFAULT_NETWORK_ALLOW, ...hostsOfAccounts(accounts, this.config)]);
+        // The hosts the boat reaches for real: its allow-list, or the one `allow` would give it when its network is open.
+        let reached: string[];
+        try {
+          reached = (childNetwork.mode === "allow" ? childNetwork : resolveNetworkPolicy(this.config, pack, { network: "allow", networkAllow: opts.networkAllow }, attachHosts)).allow ?? [];
+        } catch {
+          reached = [...DEFAULT_NETWORK_ALLOW, ...attachHosts];
+        }
+        const direct = boatDirectHosts(sims, reached);
         await step("starting Rystic simulators", startSimulatorsScript(sims, harness, BOAT_ENV_FILE, SOURCE_ENV, this.config.rystic, direct), 600);
       }
       if (github) await step("signing git in to GitHub", GIT_SETUP, 120);

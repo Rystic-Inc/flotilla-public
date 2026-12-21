@@ -248,16 +248,19 @@ const interceptSpecs = (sims: readonly string[]) =>
 const hostEntries = (hosts: readonly string[]) => [...new Set(hosts.map(noProxyEntry).filter((h): h is string => Boolean(h)))];
 
 /**
- * The NO_PROXY entries for the hosts a boat must reach for real (GitHub, its
- * model and account hosts). The Rystic gateway refuses any host a simulator
- * claims unless that simulator runs, so these skip it; a host a chosen
- * simulator claims stays on the gateway.
+ * The NO_PROXY entries for the hosts a boat reaches for real (its allow-list:
+ * GitHub, model, account and allowed hosts). The Rystic gateway refuses any
+ * host a simulator claims unless that simulator runs, so these skip it. Each
+ * exact host also goes as `.host`, which Node's `https` needs for subdomains.
+ * A host a chosen simulator claims stays on the gateway; the boat drops the
+ * rest of its claims by the simulator's own description (`noProxyScript`).
  */
 export function boatDirectHosts(sims: readonly string[], hosts: readonly string[]): string[] {
   const specs = interceptSpecs(sims);
   if (!specs.length) return [];
   const claimed = specs.flatMap((s) => s.hosts);
-  return hostEntries(hosts).filter((h) => !claimed.some((c) => overlaps(h, c)));
+  const entries = hostEntries(hosts).flatMap((h) => (h.startsWith(".") ? [h] : [h, `.${h}`]));
+  return [...new Set(entries)].filter((h) => !claimed.some((c) => overlaps(h, c)));
 }
 
 /** Warnings when a chosen simulator claims a host the boat itself reaches for real, such as GitHub for git and gh. */
@@ -274,13 +277,22 @@ export function simulatedBoatHosts(sims: readonly string[], hosts: readonly stri
   return warnings;
 }
 
-/** Shell lines that append the boat's direct hosts to NO_PROXY in the simulators' env file. */
-export function noProxyScript(direct: readonly string[]): string {
+// Run on the boat: drops each direct host that a chosen simulator's `rystic describe` claims, then appends the rest to NO_PROXY.
+const NO_PROXY_JS = [
+  "const {execFileSync}=require('child_process'),fs=require('fs');",
+  "const [file,list,...products]=process.argv.slice(1);",
+  "const claimed=[];",
+  "for(const p of products){try{const t=JSON.parse(execFileSync('rystic',['describe',p,'--json'],{encoding:'utf8',stdio:['ignore','pipe','ignore']})).data.twins[0];claimed.push(...(t.service_hosts||[]),...(t.route_hosts||[]));}catch{}}",
+  "const bare=(h)=>String(h).toLowerCase().replace(/^\\*?\\./,'');",
+  "const over=(a,b)=>{a=bare(a);b=bare(b);return a===b||a.endsWith('.'+b)||b.endsWith('.'+a);};",
+  "const keep=list.split(',').filter((h)=>h&&!claimed.some((c)=>over(h,c)));",
+  "if(keep.length){const s=keep.join(',');fs.appendFileSync(file,['NO_PROXY','no_proxy'].map((v)=>'export '+v+'=\"${'+v+':+$'+v+',}'+s+'\"\\n').join(''));}",
+].join("");
+
+/** The shell line that keeps the boat's direct hosts, less what `products` claim, off the gateway through NO_PROXY in the simulators' env file. */
+export function noProxyScript(direct: readonly string[], products: readonly string[]): string {
   if (!direct.length) return "";
-  const list = direct.join(",");
-  return ["NO_PROXY", "no_proxy"]
-    .map((v) => `printf '%s\\n' ${shellQuote(`export ${v}="\${${v}:+$${v},}${list}"`)} >> "$HOME/${RYSTIC_SIMS_ENV_FILE}"`)
-    .join("\n");
+  return `node -e ${shellQuote(NO_PROXY_JS)} "$HOME/${RYSTIC_SIMS_ENV_FILE}" ${shellQuote(direct.join(","))} ${products.map(shellQuote).join(" ")}`.trimEnd();
 }
 
 /** Generates `~/.flotilla/rystic.yaml` for the chosen simulators. */
@@ -424,7 +436,7 @@ export function startSimulatorsScript(sims: readonly string[], harness: string, 
       ? [
           `rystic env --project ${RYSTIC_PROJECT} > "$HOME/${RYSTIC_SIMS_ENV_FILE}"`,
           `chmod 600 "$HOME/${RYSTIC_SIMS_ENV_FILE}"`,
-          ...(direct.length ? [noProxyScript(direct)] : []),
+          ...(direct.length ? [noProxyScript(direct, specs.filter((s) => s.intercept).map((s) => s.product))] : []),
           `touch "$HOME/${envFile}"`,
           `grep -qs '${RYSTIC_SIMS_ENV_FILE}' "$HOME/${envFile}" || printf '\\n[ -r "$HOME/${RYSTIC_SIMS_ENV_FILE}" ] && . "$HOME/${RYSTIC_SIMS_ENV_FILE}"\\n' >> "$HOME/${envFile}"`,
           sourceEnv,

@@ -642,11 +642,47 @@ test("simulatorRules returns empty string when no simulators are chosen", () => 
   assert.equal(simulatorRules([]), "");
 });
 
-test("a boat's own hosts stay off the simulator gateway unless a chosen simulator claims them", () => {
-  const hosts = ["github.com", "api.github.com", "*.githubusercontent.com", "api.openai.com", "api.linear.app", "github.com"];
-  assert.deepEqual(boatDirectHosts(["clerk"], hosts), ["github.com", "api.github.com", ".githubusercontent.com", "api.openai.com", "api.linear.app"]);
-  assert.deepEqual(boatDirectHosts(["github-pulls", "linear"], hosts), [".githubusercontent.com", "api.openai.com"]);
+const GH_DESCRIBE = {
+  "github-pulls-twin": { service_hosts: ["api.github.com", "avatars.githubusercontent.com", "github.com"], route_hosts: ["release-assets.githubusercontent.com"] },
+};
+
+/** Runs a NO_PROXY snippet against a fresh sims-env.sh with a fake `rystic describe`, and returns the NO_PROXY the shell then reads. */
+function noProxyAfter(snippet: string, describes: Record<string, object> = {}): string {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-noproxy-"));
+  mkdirSync(join(home, ".flotilla"));
+  mkdirSync(join(home, "bin"));
+  writeFileSync(join(home, ".flotilla", "sims-env.sh"), "export NO_PROXY=localhost,127.0.0.1,::1\nexport no_proxy=localhost,127.0.0.1,::1\n");
+  const cases = Object.entries(describes)
+    .map(([p, t]) => `  "describe ${p}") printf '%s' '${JSON.stringify({ data: { twins: [{ product: p, ...t }] } })}' ;;`)
+    .join("\n");
+  writeFileSync(join(home, "bin", "rystic"), `#!/bin/sh\ncase "$1 $2" in\n${cases}\n  *) exit 1 ;;\nesac\n`);
+  chmodSync(join(home, "bin", "rystic"), 0o755);
+  const out = execFileSync("bash", ["-c", `${snippet}\n. "$HOME/.flotilla/sims-env.sh"; echo "$NO_PROXY|$no_proxy"`], {
+    env: { PATH: `${join(home, "bin")}:${process.env.PATH}`, HOME: home },
+    encoding: "utf8",
+  }).trim();
+  const [upper, lower] = out.split("|");
+  assert.equal(upper, lower, "NO_PROXY and no_proxy agree");
+  return upper;
+}
+
+const noProxyLine = (calls: Call[]) => scripts(calls).join("\n").split("\n").find((l) => l.startsWith("node -e") && l.includes("sims-env.sh"))!;
+
+test("a boat's direct hosts drop what a chosen simulator claims and cover each host's subdomains", () => {
+  const hosts = ["github.com", "api.github.com", "*.githubusercontent.com", "api.openai.com", "api.linear.app", "github.com", "10.0.0.0/8"];
+  const clerk = boatDirectHosts(["clerk"], hosts);
+  for (const h of ["github.com", ".github.com", "api.github.com", ".githubusercontent.com", "api.openai.com", ".api.openai.com", "api.linear.app"]) {
+    assert.ok(clerk.includes(h), `${h} goes direct`);
+  }
+  assert.equal(new Set(clerk).size, clerk.length);
+  assert.equal(clerk.some((h) => h.includes("/")), false);
+  const gh = boatDirectHosts(["github-pulls", "linear"], hosts);
+  for (const h of ["github.com", ".github.com", "api.github.com", "api.linear.app", ".api.linear.app"]) {
+    assert.equal(gh.includes(h), false, `${h} stays on the gateway`);
+  }
+  assert.ok(gh.includes("api.openai.com"));
   assert.deepEqual(boatDirectHosts([], hosts), []);
+  assert.deepEqual(boatDirectHosts(["modal"], hosts), []);
 
   assert.deepEqual(simulatedBoatHosts(["clerk"], hosts), []);
   const warnings = simulatedBoatHosts(["github", "stripe"], hosts);
@@ -654,45 +690,49 @@ test("a boat's own hosts stay off the simulator gateway unless a chosen simulato
   assert.match(warnings[0], /GitHub intercepts github\.com, api\.github\.com/);
 });
 
-test("the simulator start script adds the boat's direct hosts to NO_PROXY in the shell env it writes", () => {
-  const home = mkdtempSync(join(tmpdir(), "flotilla-noproxy-"));
-  mkdirSync(join(home, ".flotilla"));
-  const envFile = join(home, ".flotilla", "sims-env.sh");
-  writeFileSync(envFile, "export NO_PROXY=localhost,127.0.0.1,::1\nexport no_proxy=localhost,127.0.0.1,::1\n");
-  const snippet = noProxyScript(["github.com", ".githubusercontent.com"]);
-  const out = execFileSync("bash", ["-c", `${snippet}\n. "$HOME/.flotilla/sims-env.sh"; echo "$NO_PROXY|$no_proxy"`], { env: { PATH: process.env.PATH, HOME: home }, encoding: "utf8" });
-  const want = "localhost,127.0.0.1,::1,github.com,.githubusercontent.com";
-  assert.equal(out.trim(), `${want}|${want}`);
-  assert.equal(noProxyScript([]), "");
+test("on the boat, every host a chosen simulator's own description claims stays on the gateway", () => {
+  const snippet = noProxyScript(["api.openai.com", ".githubusercontent.com", "registry.npmjs.org"], ["github-pulls-twin"]);
+  assert.equal(noProxyAfter(snippet, GH_DESCRIBE), "localhost,127.0.0.1,::1,api.openai.com,registry.npmjs.org");
+  // A CLI that cannot describe the simulator leaves flotilla's own list.
+  assert.equal(noProxyAfter(snippet), "localhost,127.0.0.1,::1,api.openai.com,.githubusercontent.com,registry.npmjs.org");
+  // With nothing left, the file is unchanged.
+  assert.equal(noProxyAfter(noProxyScript([".githubusercontent.com"], ["github-pulls-twin"]), GH_DESCRIBE), "localhost,127.0.0.1,::1");
+  assert.equal(noProxyScript([], ["github-pulls-twin"]), "");
 
-  const script = startSimulatorsScript(["clerk"], "codex", BOAT_ENV_FILE, SOURCE_ENV, undefined, ["github.com"]);
+  const script = startSimulatorsScript(["github-pulls"], "codex", BOAT_ENV_FILE, SOURCE_ENV, undefined, ["api.openai.com"]);
   const lines = script.split("\n");
   const envAt = lines.findIndex((l) => l.startsWith("rystic env --project flotilla"));
-  const addAt = lines.findIndex((l) => l.includes("NO_PROXY") && l.includes("github.com"));
+  const addAt = lines.findIndex((l) => l.startsWith("node -e") && l.includes("sims-env.sh"));
   assert.ok(envAt >= 0 && addAt > envAt, "NO_PROXY is extended after rystic env writes the file");
+  assert.ok(lines[addAt].endsWith(" 'github-pulls-twin'"), "the boat asks the chosen simulator for its hosts");
   assert.ok(script.lastIndexOf(SOURCE_ENV) > script.indexOf(lines[addAt]), "the boat's shells read the extended file");
 });
 
-test("a boat launched with simulators keeps GitHub and its accounts' hosts off the gateway", async () => {
+test("a boat launched with simulators keeps GitHub, its accounts' and its allowed hosts off the gateway", async () => {
   const config = configWithRystic("me-");
   config.accounts.linear = { vendor: "linear", env: { LINEAR_API_KEY: { fromEnv: "LINEAR_API_KEY" } } };
   const { fake, fleet } = makeFleet(config, { ANTHROPIC_API_KEY: "sk-ant", RYSTIC_TOKEN: "rys_byok_key", LINEAR_API_KEY: "lin_k" });
-  const info = await fleet.launch({ name: "clerk-sim", agent: "claude", accounts: ["anthropic", "linear"], sims: ["clerk"] });
-  const ran = scripts(fake.calls).join("\n");
-  const add = ran.split("\n").find((l) => l.includes("NO_PROXY") && l.includes("sims-env.sh"));
-  assert.ok(add, "the start script extends NO_PROXY");
-  for (const host of ["github.com", "api.github.com", ".githubusercontent.com", "api.anthropic.com", "api.linear.app"]) {
-    assert.ok(add!.includes(host), `${host} goes direct`);
+  const info = await fleet.launch({ name: "stripe-sim", agent: "claude", accounts: ["anthropic", "linear"], sims: ["stripe"], networkAllow: ["api.notion.com"] });
+  const direct = noProxyAfter(noProxyLine(fake.calls), { "stripe-twin": { service_hosts: ["api.stripe.com"], route_hosts: ["files.stripe.com"] } }).split(",");
+  for (const host of ["github.com", "api.github.com", ".githubusercontent.com", "api.anthropic.com", "api.linear.app", "api.notion.com", ".api.notion.com"]) {
+    assert.ok(direct.includes(host), `${host} goes direct`);
   }
-  assert.equal(info.warnings?.some((w) => w.includes("intercepts github.com")), false);
+  assert.equal(info.warnings?.some((w) => w.includes(" intercepts ")), false);
+
+  const before = fake.calls.length;
+  await fleet.launch({ name: "notion-sim", agent: "claude", sims: ["notion"], networkAllow: ["api.notion.com"] });
+  const notion = noProxyAfter(noProxyLine(fake.calls.slice(before))).split(",");
+  assert.equal(notion.includes("api.notion.com"), false);
+  assert.ok(notion.includes("github.com"));
 });
 
-test("a boat that simulates GitHub routes github.com to the simulator and says so", async () => {
+test("a boat that simulates GitHub keeps every GitHub host the simulator claims on the gateway, and says so", async () => {
   const { fake, fleet } = makeFleet(configWithRystic("me-"), { ANTHROPIC_API_KEY: "sk-ant", RYSTIC_TOKEN: "rys_byok_key" });
   const info = await fleet.launch({ name: "gh-sim", agent: "claude", sims: ["github-pulls"] });
-  const add = scripts(fake.calls).join("\n").split("\n").find((l) => l.includes("NO_PROXY") && l.includes("sims-env.sh"))!;
-  assert.ok(add.includes(".githubusercontent.com"));
-  assert.equal(/[,}]github\.com[,"]/.test(add), false);
-  assert.equal(add.includes("api.github.com"), false);
+  const direct = noProxyAfter(noProxyLine(fake.calls), GH_DESCRIBE).split(",");
+  for (const host of ["github.com", ".github.com", "api.github.com", ".githubusercontent.com"]) {
+    assert.equal(direct.includes(host), false, `${host} stays on the gateway`);
+  }
+  assert.ok(direct.includes("api.anthropic.com"));
   assert.ok(info.warnings?.some((w) => w.includes("GitHub intercepts github.com")));
 });

@@ -1101,9 +1101,10 @@ resolves only allowed names.
   placed on boats launched without them. Such a boat's shells send HTTPS
   through the Rystic gateway, which refuses any host a Rystic simulator claims
   unless that simulator runs. So the boat's `NO_PROXY` names the hosts it reaches
-  for real (the built-in list above and its accounts' hosts, GitHub included)
-  minus any host a chosen simulator claims. Choosing the GitHub simulator sends
-  the boat's own `git` and `gh` to it, and the launch warns.
+  for real (its allow-list: the built-in list above, GitHub included, and its
+  accounts', harness and allowed hosts) minus any host a chosen simulator claims,
+  as `rystic describe` lists them on the boat. Choosing the GitHub simulator
+  sends the boat's own `git` and `gh` to it, and the launch warns.
 
 **A default boat cannot reach:**
 
