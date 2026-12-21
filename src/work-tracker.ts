@@ -102,6 +102,28 @@ export function parsePrUrl(url: string): { repo: string; number: number; url: st
   return m ? { repo: m[1], number: Number(m[2]), url: `https://github.com/${m[1]}/pull/${m[2]}` } : undefined;
 }
 
+function matchesHead(b: BoatBranchRecord, pr: PullRequest): boolean {
+  return b.repo === pr.repo && b.branch === pr.branch && !!pr.head && !!b.heads?.includes(pr.head);
+}
+
+/** An item can have several boats, and a boat name can be reused. Only credit the
+ * sandbox that pushed the matching tip. Legacy records without an id cannot do that. */
+export function verifiedPrsBySandbox(items: WorkItem[]): Map<string, string[]> {
+  const urls = new Map<string, string[]>();
+  for (const item of items) {
+    for (const b of item.boatBranches ?? []) {
+      if (!b.sandboxId) continue;
+      for (const pr of prsOfItem(item)) {
+        if (!matchesHead(b, pr)) continue;
+        const list = urls.get(b.sandboxId) ?? [];
+        list.push(pr.url);
+        urls.set(b.sandboxId, list);
+      }
+    }
+  }
+  return urls;
+}
+
 /** `owner/name` from a git remote, whichever form; any credentials in it are dropped. */
 export function repoOfRemote(remote: string): string | undefined {
   const m = /github\.com[:/]+([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(remote.trim());
@@ -670,7 +692,7 @@ export class WorkTracker {
     const from = Number.isFinite(made) ? Math.max(since, made) : since;
     this.store.update(
       boat.item,
-      { boatBranches: branches.map((b) => ({ repo: b.repo, branch: b.branch, boat: boat!.name, ...(push ? { sandboxId: boat!.id } : {}), since: from, ...(heads.get(branchKey(b))?.size ? { heads: [...heads.get(branchKey(b))!] } : {}) })) },
+      { boatBranches: branches.map((b) => ({ repo: b.repo, branch: b.branch, boat: boat!.name, sandboxId: boat!.id, since: from, ...(heads.get(branchKey(b))?.size ? { heads: [...heads.get(branchKey(b))!] } : {}) })) },
       "flotilla",
     );
     // The page will ask for these in its regular pass. A CI wake ending a turn must not
@@ -757,8 +779,12 @@ export class WorkTracker {
     const listed = new Set(boats.map((b) => b.name));
     const glances = new Map<string, Glance>();
     if (onItems.length) for (const g of await this.glance(onItems)) glances.set(g.name, g);
-    for (const [name, g] of glances) this.glanced.set(name, { glance: g, at: this.now() });
-    for (const name of this.glanced.keys()) if (!listed.has(name)) this.glanced.delete(name);
+    for (const boat of onItems) {
+      const glance = glances.get(boat.name);
+      if (glance) this.glanced.set(boat.id, { glance, at: this.now() });
+    }
+    const ids = new Set(onItems.map((b) => b.id));
+    for (const id of this.glanced.keys()) if (!ids.has(id)) this.glanced.delete(id);
     const items = this.store.list({ includeCi: true });
     // Whose a pull request found by branch can be: the item that already has it, and the item whose boat pushed the branch.
     const claims: Claims = { heldBy: new Map(), branchOf: new Map() };
@@ -789,8 +815,8 @@ export class WorkTracker {
    * How the boat looked at a pass less than `maxAgeMs` ago: what the tree shows of a boat whose own reading is
    * not in yet (a slow history read), so a boat mid-turn does not read as idle or stopped meanwhile.
    */
-  recentGlance(name: string, maxAgeMs = 60_000): Glance | undefined {
-    const g = this.glanced.get(name);
+  recentGlance(sandboxId: string, maxAgeMs = 60_000): Glance | undefined {
+    const g = this.glanced.get(sandboxId);
     return g && this.now() - g.at <= maxAgeMs ? g.glance : undefined;
   }
 
@@ -927,7 +953,8 @@ export class WorkTracker {
       if (!g || l.boat.state === "launching" || this.reading.has(l.boat.name)) continue;
       const turnEnded = !g.working && Boolean(g.promptId) && this.branchReadAt.get(l.boat.name) !== g.promptId;
       const asked = this.linksRead.get(l.boat.name) ?? new Set<string>();
-      const named = (g.prs ?? []).map((p) => parsePrUrl(p.url)?.url).filter((u): u is string => Boolean(u) && !have.has(u!) && !asked.has(u!));
+      const links = [...(g.prHints ?? []), ...(g.prs ?? []).map((p) => p.url)];
+      const named = links.map((url) => parsePrUrl(url)?.url).filter((u): u is string => Boolean(u) && !have.has(u!) && !asked.has(u!));
       if (!turnEnded && !named.length) continue;
       if (turnEnded) this.branchReadAt.set(l.boat.name, g.promptId!);
       for (const u of named) asked.add(u);
@@ -950,9 +977,8 @@ export class WorkTracker {
   private async ciOwner(item: WorkItem, pr: PullRequest, live: ItemEvidence["live"]) {
     const candidates = live.filter(({ boat }) =>
       boat.id && boat.pushCi && boat.coordinator === item.coordinator && KEEP_ALIVE_STATES.has(boat.state));
-    const matches = (b: BoatBranchRecord) => b.repo === pr.repo && b.branch === pr.branch && b.heads?.includes(pr.head!);
     for (const l of candidates) {
-      if (item.boatBranches?.some((b) => b.sandboxId === l.boat.id && matches(b))) return l;
+      if (item.boatBranches?.some((b) => b.sandboxId === l.boat.id && matchesHead(b, pr))) return l;
     }
     for (const l of candidates) {
       const key = l.boat.id + ":" + pr.url;
@@ -1035,8 +1061,8 @@ export class WorkTracker {
       }
     }
 
-    // A link alone is not proof of ownership. Never read or disclose a job log
-    // on this path: tell the idle boat and coordinator that coverage is missing.
+    // Only a creation result warrants a coverage warning. Discovery hints include
+    // other boats' work. Job logs still require a verified head above.
     for (const { boat, glance } of live) {
       if (!boat.pushCi || !glance || glance.working || this.held(boat)) continue;
       for (const link of glance.prs ?? []) {
@@ -1172,7 +1198,8 @@ export class WorkTracker {
     for (const b of ask) {
       // An opted-in worker can be fixing an existing PR. Its own new tip proves
       // ownership even when the PR predates this boat.
-      const since = push && b.sandboxId ? undefined : b.since ?? item.createdAt;
+      const optedIn = push && live.some(({ boat }) => boat.pushCi && boat.id === b.sandboxId);
+      const since = optedIn ? undefined : b.since ?? item.createdAt;
       const p = await this.github.pullForBranch(b.repo, b.branch, since, new Set(b.heads), push);
       if (!p || known.some((x) => x.url === p.url) || (claims.heldBy.get(p.url) ?? item.id) !== item.id) continue;
       observed.add(p.url);
