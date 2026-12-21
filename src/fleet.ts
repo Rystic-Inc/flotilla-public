@@ -8,7 +8,9 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
-import { CREDENTIALS, hostsOfAccounts, isServiceAccount, kindsOf, loadCatalog, planLaunch, type Catalog, type CredentialKind } from "./catalog.ts";
+import { CREDENTIALS, hostsOfAccounts, isServiceAccount, kindsOf, loadCatalog, type Catalog, type CredentialKind } from "./catalog.ts";
+import { parseRoutingSettings, readRoutingLabel, resolveLaunch, routingLabel, routingSettings, type RoutingAsk, type RoutingDecision } from "./routing.ts";
+import { delegationRules, delegationScript } from "./delegation.ts";
 import { cleanPerson, gitEmail, personOf, pushCiFor, type Account, type Config, type Pack } from "./config.ts";
 import { compactConfigScript } from "./compaction.ts";
 import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
@@ -55,6 +57,7 @@ const L = {
   coordinatorIdentity: "flotilla.coordinatorIdentity",
   role: "flotilla.role",
   pushCi: "flotilla.pushCi",
+  routing: "flotilla.routing",
   item: "flotilla.item",
   network: "flotilla.network",
   keyId: "flotilla.keyId",
@@ -173,6 +176,7 @@ export interface ExtendResult {
 }
 
 export interface BoatInfo {
+  routing?: RoutingDecision;
   id: string;
   name: string;
   state: string;
@@ -213,7 +217,7 @@ export interface BoatInfo {
   expiresAt?: string;
 }
 
-export interface LaunchOptions {
+export interface LaunchOptions extends Pick<RoutingAsk, "boatType" | "assessment" | "escalate" | "trialByName"> {
   name: string;
   /** A preset from the config, or a harness name; harness, model, effort and accounts override a preset. */
   agent?: string;
@@ -373,7 +377,9 @@ export function toInfo(s: Sandbox): BoatInfo {
   const l = s.labels ?? {};
   const net = l[L.network];
   const sims = parseSimLabel(l[L.sims]);
+  const routing = readRoutingLabel(l[L.routing]);
   return {
+    ...(routing ? { routing: { ...routing, model: l[L.model], effort: l[L.effort] } } : {}),
     id: s.id,
     name: l[L.name] ?? s.name,
     state: s.state,
@@ -414,6 +420,7 @@ function labelsOf(info: Omit<BoatInfo, "id" | "state">): Record<string, string> 
   if (info.coordinator) out[L.coordinator] = info.coordinator;
   if (info.coordinatorIdentity) out[L.coordinatorIdentity] = info.coordinatorIdentity;
   if (info.pushCi) out[L.pushCi] = "1";
+  if (info.routing) out[L.routing] = routingLabel(info.routing);
   if (info.role) out[L.role] = info.role;
   if (info.item) out[L.item] = info.item;
   if (info.network) out[L.network] = info.network;
@@ -1094,6 +1101,28 @@ export class Fleet {
     return this.config.pushCi;
   }
 
+  get workerRouting() {
+    if (this.env.FLOTILLA_COORDINATOR && this.env.FLOTILLA_DEPTH === "0") {
+      const path = join(this.env.HOME || expandHome("~"), ".flotilla/routing.json");
+      if (existsSync(path)) return parseRoutingSettings(JSON.parse(readFileSync(path, "utf8")));
+    }
+    return routingSettings(this.config);
+  }
+
+  /** Read-only preview. Bind the decision only after check and admission. */
+  async plan(opts: LaunchOptions) {
+    const catalog = await this.catalog();
+    const settings = this.workerRouting;
+    const work = opts.item && opts.role !== "coordinator" &&
+      (settings.routing.mode !== "off" || opts.boatType || opts.escalate) ? this.work.get(opts.item) : undefined;
+    if (work?.coordinator && opts.coordinator && opts.coordinator !== work.coordinator) throw new Error("Work item belongs to another coordinator");
+    const assessment = work?.assessment?.documentation || work?.assessment?.deliverable === "documentation"
+      ? work.assessment : opts.assessment ?? work?.assessment;
+    const result = resolveLaunch({ ...opts, assessment }, { ...this.config, ...settings }, catalog,
+      (name) => this.accountProblem(name) === undefined, work?.routing);
+    return { ...result, work };
+  }
+
   /** Why an account cannot be used right now, or undefined when its secrets are at hand. */
   accountProblem(name: string): string | undefined {
     try {
@@ -1171,7 +1200,8 @@ export class Fleet {
    */
   async check(opts: LaunchOptions) {
     if (!NAME_RE.test(opts.name)) throw new Error(`boat name ${JSON.stringify(opts.name)} must be lower-case letters, digits and dashes, at most 40`);
-    const plan = planLaunch(opts, this.config, await this.catalog(), (name) => this.accountProblem(name) === undefined);
+    const projected = await this.plan(opts);
+    const { plan } = projected;
     // No pack named means the default one; "none" means none.
     const packName = opts.pack === undefined ? this.config.defaultPack : opts.pack === "none" || opts.pack === "" ? undefined : opts.pack;
     const pack = packName ? this.config.packs[packName] : undefined;
@@ -1207,6 +1237,12 @@ export class Fleet {
       ? listed.filter((b) => !(b.name === opts.name && (b.id === opts.replacingSandbox || b.role === "coordinator") && ["deleted", "archived"].includes(b.state)))
       : listed;
     if (fleet.some((b) => b.name === opts.name) || this.admitted.has(opts.name)) throw new Error(`a boat named ${opts.name} is already in the fleet`);
+    if (projected.routing?.recovery && projected.work?.routing?.selected === "worker") {
+      const prior = projected.work.routingAttempts ?? [];
+      if (prior.some((a) => this.admitted.has(a.name) || fleet.some((b) => b.id === a.sandboxId && !["deleted", "archived", "stopped"].includes(b.state)))) {
+        throw new Error("Stop the previous Worker and preserve its changes before escalating");
+      }
+    }
     // A boat's boats work for the coordinator its launcher works for now, which may not be the one it started under.
     const isCoordBoat = opts.role === "coordinator";
     const coordinator = isCoordBoat
@@ -1237,7 +1273,9 @@ export class Fleet {
       ? { FLOTILLA_DEPTH: "0", ...(opts.coordinatorIdentity ? { FLOTILLA_COORDINATOR: opts.coordinatorIdentity } : {}) }
       : { FLOTILLA_BOAT: opts.name, FLOTILLA_DEPTH: String(depth), ...(item ? { FLOTILLA_ITEM: item } : {}) };
     const env = { ...pack?.env, ...resolvedEnv, ...rysticEnv, ...opts.env, ...coordEnv };
-    return { plan, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, item, by, home, mayLaunch: Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth };
+    // A bounded Worker never gets a launch key, even under a launch-capable pack.
+    const mayLaunch = projected.routing?.selected !== "worker" && Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth;
+    return { ...projected, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, item, by, home, mayLaunch };
   }
 
   /**
@@ -1514,6 +1552,8 @@ export class Fleet {
     await before;
     try {
       const checked = await this.check(opts);
+      const { routing, work } = checked;
+      if (routing && work) this.work.bindRouting(work.id, opts.name, routing, work.routing, work.assessment);
       this.admitted.add(opts.name);
       return checked;
     } finally {
@@ -1536,6 +1576,9 @@ export class Fleet {
     const ttlSeconds = opts.ttlSeconds ?? this.config.boat.ttlSeconds;
     const attached = (await this.hooks.onLaunch?.(opts.name)) ?? {};
     const warnings = attached.warning ? [attached.warning] : [];
+    const { routing, workerRole } = checked;
+    if (routing?.delegation === "unsupported") warnings.push("Worker delegation unavailable on this model or account. Senior will continue locally.");
+    if (routing?.fallback) warnings.push(routing.reason);
     if (sims.length) {
       warnings.push(...modelVendorConflicts(sims, accounts.map((a) => this.config.accounts[a])));
       warnings.push(
@@ -1663,6 +1706,7 @@ export class Fleet {
     const pushCi = selected && this.hooks.ciReady?.() === true;
     if (selected && !pushCi) warnings.push("This launcher cannot verify the tracking page. CI delivery is off for this worker; use the repository's usual CI rules.");
     const meta = {
+      ...(routing ? { routing } : {}),
       ...(pushCi ? { pushCi: true } : {}),
       name: opts.name,
       agent: plan.agent,
@@ -1726,9 +1770,14 @@ export class Fleet {
     ];
     const shellEnv = extraEnv?.names.length ? extraEnv.script : "";
     const hasEnvFile = Boolean(shellEnv) || sims.length > 0;
+    const instructions = workerRole
+      ? delegationRules(workerRole.mode, workerRole.model, workerRole.effort, item ?? opts.name)
+      : routing?.selected === "worker"
+        ? "Complete only the assigned work. Do not delegate. Return documentation, changed scope or diagnosis, or a second failed check to the coordinator for a Senior. Preserve the patch and report the failing command."
+        : "";
     const rules = opts.rulesOverride
       ? opts.rulesOverride
-      : houseRules(opts.name, pack, [opts.extraRules, attached.rules, simulatorRules(sims)].filter(Boolean).join("\n\n"), github, extraEnv?.names.length ?? 0, Boolean(kit && (bundle || from?.source)), serviceEnv, harness, pushCi);
+      : houseRules(opts.name, pack, [opts.extraRules, attached.rules, simulatorRules(sims), instructions].filter(Boolean).join("\n\n"), github, extraEnv?.names.length ?? 0, Boolean(kit && (bundle || from?.source)), serviceEnv, harness, pushCi);
     const files = [
       { path: "AGENTS.md", content: rules },
       { path: "CLAUDE.md", content: rules },
@@ -1792,6 +1841,7 @@ export class Fleet {
       throw e;
     }
     try {
+      if (routing && checked.work) this.work.recordSandbox(checked.work.id, opts.name, created.id);
       const ready = await this.boat.waitReady(created.id);
       // Everything below finishes before the first task, so the agent starts on a boat that is ready.
       const run = (script: string, seconds: number) => this.runScript(created.id, script, seconds).catch((e) => ({ exitCode: -1, tail: (e as Error).message }));
@@ -1843,6 +1893,17 @@ export class Fleet {
             warnings.push(e instanceof BoatError ? `${warning} (HTTP ${e.status})` : warning);
           }
           break;
+        }
+      }
+      if (workerRole && !opts.rulesOverride) {
+        const script = delegationScript(workerRole.model, workerRole.effort, workerRole.mode, item ?? opts.name);
+        const setup = await this.boat.exec(created.id, script, 30).catch(() => undefined);
+        if (setup?.exitCode !== 0) {
+          warnings.push("Could not provision the Worker role. Senior will continue locally.");
+          if (meta.routing) {
+            meta.routing = { ...meta.routing, delegation: "unsupported" };
+            await this.boat.setLabels(created.id, labelsOf(meta)).catch(() => warnings.push("Could not refresh delegation status."));
+          }
         }
       }
       if (harness === "antigravity") {

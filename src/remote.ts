@@ -4,6 +4,7 @@ import type { Config } from "./config.ts";
 import type { CoordinatorCloud, ImageAttachment } from "./coordinator.ts";
 import { loadEnv, resolveSecret } from "./env.ts";
 import type { BoatInfo } from "./fleet.ts";
+import type { RoutingAsk, RoutingDecision } from "./routing.ts";
 import type { SimulatorUi } from "./simulators.ts";
 import type { UsageReport } from "./usage/tracker.ts";
 import type { NewOpenItem, OpenItem } from "./open.ts";
@@ -79,6 +80,7 @@ export type RemoteRestartResult =
   | { recovered: RemoteCoordinator; message: string };
 
 export interface RemoteLaunchResult {
+  routing?: RoutingDecision;
   boat: string;
   id: string;
   state: string;
@@ -384,8 +386,9 @@ export class RemoteClient {
     };
   }
 
-  launch(req: {
+  launch(req: Pick<RoutingAsk, "boatType" | "assessment" | "escalate"> & {
     name?: string;
+    item?: string;
     agent?: string;
     harness?: string;
     model?: string;

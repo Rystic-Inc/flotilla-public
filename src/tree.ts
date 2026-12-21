@@ -6,6 +6,7 @@
 import { readFileSync } from "node:fs";
 import { UNKNOWN_PERSON } from "./config.ts";
 import { redactDeep } from "./redact.ts";
+import { classify } from "./routing.ts";
 import { withStyle } from "./style.ts";
 import { treeTitle, withTitle } from "./title.ts";
 import { openSummary, type OpenItem } from "./open.ts";
@@ -30,6 +31,7 @@ export interface TreeCoordinator {
 export interface TreeBoat {
   name: string;
   state: string;
+  routing?: WorkItem["routing"];
   coordinator?: string;
   item?: string;
   role?: string;
@@ -109,6 +111,8 @@ export interface Tree {
 }
 
 export interface TreeInput {
+  /** Preview assessed work before a launcher chooses an account or a trial arm. */
+  routingEnabled?: boolean;
   coordinators: TreeCoordinator[];
   boats: TreeBoat[];
   items: WorkItem[];
@@ -257,10 +261,20 @@ function saidLast(title: string, live: TreeBoat[]): string | undefined {
   return lines(title, ...said.map((b) => (said.length === 1 ? latestOf(b) : `${b.name}: ${latestOf(b)}`)));
 }
 
-function hover(item: WorkItem, live: TreeBoat[], goal: string | undefined, holder?: WorkItem, after: WorkItem[] = []): string {
+function routeLine(r: WorkItem["routing"]): string | undefined {
+  if (!r) return;
+  return [r.selected ?? r.requested, r.model, r.mode === "shadow" && r.suggested && `suggested ${r.suggested}`, r.reason].filter(Boolean).join(" · ");
+}
+
+function hover(item: WorkItem, live: TreeBoat[], goal: string | undefined, holder?: WorkItem, after: WorkItem[] = [], routingEnabled = false): string {
   // Done work keeps its full hover (what merged, and when); work under way shows only what its boats said last.
   const short = item.state === "done" ? undefined : saidLast(item.title, live);
-  if (short) return short;
+  let route = routeLine(item.routing ?? live.find((b) => b.routing)?.routing);
+  if (!route && routingEnabled && item.state === "left" && item.assessment) {
+    const suggestion = classify(item.assessment);
+    route = `Suggested ${suggestion.type} · ${suggestion.reason}`;
+  }
+  if (short) return lines(short, route);
   const last = item.history[item.history.length - 1];
   const boats = item.boats.map((n) => {
     const b = live.find((x) => x.name === n);
@@ -273,6 +287,7 @@ function hover(item: WorkItem, live: TreeBoat[], goal: string | undefined, holde
   return lines(
     item.title,
     `Work item ${item.id} · ${item.group}${goal ? ` · goal: ${goal}` : ""}`,
+    route,
     item.state === "you" && `Waits on you: ${ask(item)}`,
     item.state === "waiting" && `Waiting, not on you: ${item.coordinator ? "its coordinator moves it on" : "nothing here asks for you"}`,
     after.length > 0 && `After: ${after.map((a) => `${a.title} (${a.id}, ${a.state === "done" ? "done" : "not done"})`).join("; ")}`,
@@ -296,9 +311,11 @@ function hover(item: WorkItem, live: TreeBoat[], goal: string | undefined, holde
 function boatItem(b: TreeBoat): TreeItem {
   const pr = b.glance?.prs?.[0];
   const by = byOf(b);
-  const t =
+  const t = lines(
     saidLast(`Boat ${b.name}`, [b]) ??
-    lines(`Boat ${b.name}, on no work item`, `Boat state: ${b.glance?.working ? "working" : b.state}`, `Started by ${by}`, pr && `Pull request: ${pr.url}`, b.createdAt && `Launched ${utc(b.createdAt)}`);
+      lines(`Boat ${b.name}, on no work item`, `Boat state: ${b.glance?.working ? "working" : b.state}`, `Started by ${by}`, pr && `Pull request: ${pr.url}`, b.createdAt && `Launched ${utc(b.createdAt)}`),
+    routeLine(b.routing),
+  );
   const l = clip(b.name, MAX.item);
   if (b.glance?.working) return { l, r: "running", t, lc: "agent", rc: "run", s: "now", by };
   if (FAILED.has(b.state) || b.glance?.failed) return { l, r: "blocked: boat failed", t, lc: "agent", rc: "fail", s: "now", by };
@@ -391,7 +408,7 @@ export function buildTree(raw: TreeInput): Tree {
     branchOf(o, item.group).items.push({
       l: clip(item.title, MAX.item),
       r,
-      t: hover(item, live, goalText ?? item.goal, holder, after),
+      t: hover(item, live, goalText ?? item.goal, holder, after, input.routingEnabled),
       lc: leftStyle(item),
       rc,
       s: item.state,

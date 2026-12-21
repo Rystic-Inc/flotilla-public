@@ -11,6 +11,7 @@ import { parseCatalog } from "../src/catalog.ts";
 import { Fleet, INSTALL_AGY, boatConfig, houseRules, toInfo } from "../src/fleet.ts";
 import { cloudHomeConfig } from "../src/cloud.ts";
 import { LAUNCH_MANY_MAX, fleetTools, launchMany, ontoPr } from "../src/tools.ts";
+import { WorkStore } from "../src/work.ts";
 
 const CATALOG = parseCatalog(JSON.parse(readFileSync(new URL("./fixtures/provider-models.json", import.meta.url), "utf8")));
 
@@ -113,6 +114,73 @@ function fleet(fake = fakeBoat(), extraEnv: Record<string, string> = {}) {
   const env = { ANTHROPIC_API_KEY: "sk-ant", OPENAI_API_KEY: "sk-oai", ...extraEnv };
   return { fake, fleet: new Fleet(config, new BoatClient({ apiKey: "k", fetch: fake.fetchImpl }), env, async () => CATALOG) };
 }
+
+function routingFleet() {
+  const { fake, fleet: original } = fleet();
+  const models = structuredClone(CATALOG);
+  const codex = models.find((h) => h.id === "codex")!;
+  codex.models.push({ ...codex.models.find((m) => m.id === "gpt-6.2-astra")!, id: "gpt-6.3-astra" });
+  const f = new Fleet(original.config, original.boat, { OPENAI_API_KEY: "test", ANTHROPIC_API_KEY: "test" }, async () => models);
+  f.work = new WorkStore(join(mkdtempSync(join(tmpdir(), "routed-")), "work.json"));
+  f.config.routing = { mode: "auto", seniorDelegation: { mode: "auto" } };
+  return { fake, f };
+}
+
+test("Senior installs the selected native role before prompting, shadow installs only the journal", async () => {
+  for (const mode of ["auto", "shadow"] as const) {
+    const { fake, f } = routingFleet();
+    f.config.routing!.seniorDelegation = { mode };
+    f.config.boatTypes = { worker: { effort: "medium" } };
+    const opts = { name: "lead", boatType: "auto" as const, type: "small", task: "diagnose" };
+    const preview = await f.check(opts);
+    assert.equal(fake.calls.some((c) => c.method === "POST"), false);
+    const info = await f.launch(opts);
+    assert.equal(info.model, "gpt-6.3-astra");
+    assert.equal(info.model, preview.plan.model);
+    assert.equal(info.routing?.delegation, mode === "auto" ? "active" : "shadow");
+    const create = fake.calls.find((c) => c.method === "POST" && c.path === "/sandboxes")!.body;
+    assert.equal(create.type, "small");
+    const setup = fake.calls.findIndex((c) => c.path.endsWith("/commands") && c.body.command.includes("FLOTILLA_DELEGATION"));
+    assert.ok(setup >= 0 && setup < fake.calls.findIndex((c) => c.path.endsWith("/prompt")));
+    assert.equal(fake.calls[setup].body.command.includes("model_reasoning_effort"), mode === "auto");
+    assert.match(create.files[0].content, mode === "auto" ? /gpt-6.2-sol, medium/ : /Shadow only/);
+    assert.equal((await f.list())[0].routing?.selected, "senior");
+  }
+});
+
+test("a mixed batch uses recorded work assessments, preserves pins and binds before rerouting once", async () => {
+  const { fake, f } = routingFleet();
+  const tool = (name: string) => fleetTools.find((t) => t.name === name)!;
+  const assessment = { deliverable: "implementation", risk: "low", approach: "known fix", scope: "one test", check: "run test", openDecision: false, documentation: false } as const;
+  const ctx = { coordinator: "c1" };
+  const [work] = await tool("work_add").run(f, { items: [{ title: "Add coverage", assessment }] }, ctx) as { id: string }[];
+  const single = { name: "patch", item: work.id, boat_type: "auto" };
+  const preview = await f.check({ ...single, boatType: "auto", canLaunch: true });
+  assert.equal(preview.mayLaunch, false);
+  assert.equal(f.work.get(work.id)?.initialRouting, undefined);
+  const batch = await tool("fleet_launch_many").run(f, { boats: [
+    single, { name: "doc", assessment: { deliverable: "documentation" } },
+    { name: "design", assessment: { deliverable: "plan" } }, { name: "pinned", agent: "claude", assessment },
+    { name: "conflict", boat_type: "worker", model: "gpt-6.2-sol" },
+  ] }, ctx) as { launched: { model: string; id: string }[]; failed: { name: string }[] };
+  assert.deepEqual(batch.failed.map((r) => r.name), ["conflict"]);
+  assert.deepEqual(batch.launched.map((r) => r.model), ["gpt-6.2-sol", "gpt-6.3-astra", "claude-fable-5-2", "opus-5-5"]);
+  assert.equal(fake.calls.some((c) => c.path.endsWith("/commands") && c.body.command.includes("FLOTILLA_DELEGATION")), false);
+  const initial = f.work.get(work.id)!;
+  assert.equal(initial.initialRouting?.selected, "worker");
+  assert.equal(initial.routingAttempts?.[0].sandboxId, batch.launched[0].id);
+  assert.equal(initial.initialRouting?.model, preview.plan.model);
+  assert.equal(JSON.stringify(fake.boxes.get(batch.launched[0].id).labels).includes("one test"), false);
+  const retry = { name: "repair", item: work.id, escalate: true };
+  await assert.rejects(f.check(retry), /Stop the previous Worker/);
+  await tool("fleet_stop").run(f, { name: "patch" }, ctx);
+  await tool("fleet_launch").run(f, retry, ctx);
+  const after = f.work.get(work.id)!;
+  assert.equal(after.initialRouting?.selected, "worker");
+  assert.equal(after.routing?.selected, "senior");
+  assert.equal(after.routingAttempts?.length, 2);
+  await assert.rejects(tool("fleet_launch").run(f, { ...retry, name: "again" }, ctx), /Worker/);
+});
 
 test("an env file is read with export, quotes and escaped quotes", () => {
   const env = parseEnvFile("# c\nexport A='one'\nB=\"t\\\"wo\"\nC='it'\\''s'\nD=plain\nnot a line\n");

@@ -3,6 +3,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { isDeepStrictEqual } from "node:util";
 import type { query } from "@anthropic-ai/claude-agent-sdk";
 import { isLiveSandbox, type AgentEvent, type CredentialProfile } from "../boat.ts";
 import {
@@ -48,7 +49,8 @@ import {
   type SteerFrom,
   type StoredImage,
 } from "../coordinator.ts";
-import { Fleet, ownedHere, type BoatInfo } from "../fleet.ts";
+import { Fleet, ownedHere, type BoatInfo, type LaunchOptions } from "../fleet.ts";
+import { displayRouting, parseRoutingLaunch, parseRoutingSettings, planBoatType, routingSettings, routingSyncScript, type BoatType, type RoutingDecision } from "../routing.ts";
 import { DELIVERY_TIMING } from "../relay/bridge.ts";
 import { coordinatorDelivery } from "../relay/relaycast.ts";
 import { FLOTILLA, YOU, coordinatorSender } from "../senders.ts";
@@ -992,7 +994,7 @@ export async function serveUi(
   // A launch takes a minute or more, so whoever asked for it through this page (the form, or a coordinator's
   // fleet_launch) is answered or carries on, and the launch is followed here: the boats list shows the boat
   // starting from the first moment, and one that fails stays listed with the reason instead of never appearing.
-  type Launching = { name: string; harness: string; model?: string; accounts: string[]; sims?: string[]; coordinator?: string; by?: string; startedAt: number; error?: string; warnings?: string[]; doneAt?: number };
+  type Launching = { name: string; harness: string; model?: string; accounts: string[]; routing?: RoutingDecision; sims?: string[]; coordinator?: string; by?: string; startedAt: number; error?: string; warnings?: string[]; doneAt?: number };
   const launching = new Map<string, Launching>();
   const LAUNCH_NEWS_MS = 10 * 60_000;
   const follow = (entry: Launching, work: Promise<unknown>): void => {
@@ -1024,10 +1026,12 @@ export async function serveUi(
       const seat = seats.get(id);
       if (seat && !seat.info.goal) throw new Error(GOAL_FIRST);
       if (seat?.info.goal?.met) throw new Error(`your goal "${seat.info.goal.text}" is met, so it has ended: ${GOAL_FIRST}`);
-      const a = (args ?? {}) as { name?: unknown; agent?: unknown; harness?: unknown; model?: unknown; accounts?: unknown; sims?: unknown };
+      const a = (args ?? {}) as Partial<LaunchOptions> & { boat_type?: LaunchOptions["boatType"] };
       const name = typeof a.name === "string" ? a.name.trim() : "";
       // A name the fleet already has, or that is already launching, is refused by the launch itself: that refusal says nothing of the boat that holds the name.
       const trackable = BOAT_NAME_RE.test(name) && !(launching.has(name) && !launching.get(name)!.doneAt) && !(await f.list().then((bs) => bs.some((b) => b.name === name), () => false));
+      // This is only the starting card. Let the tool report any actual refusal in the chat.
+      const planned = trackable ? await f.plan({ ...a, name, boatType: a.boat_type, coordinator: ctx?.coordinator ?? id }).catch(() => undefined) : undefined;
       const work = t.run(f, args, ctx);
       if (trackable) {
         const preset = typeof a.agent === "string" ? f.config.agents?.[a.agent] : undefined;
@@ -1036,9 +1040,10 @@ export async function serveUi(
         follow(
           {
             name,
-            harness: String(a.harness ?? preset?.harness ?? a.agent ?? "claude"),
-            model: typeof a.model === "string" ? a.model : preset?.model,
-            accounts: strings(a.accounts) ?? preset?.accounts ?? [],
+            harness: planned?.plan.harness ?? String(a.harness ?? preset?.harness ?? a.agent ?? "claude"),
+            model: planned?.plan.model ?? (typeof a.model === "string" ? a.model : preset?.model),
+            accounts: planned?.plan.accounts ?? strings(a.accounts) ?? preset?.accounts ?? [],
+            routing: planned?.routing && displayRouting(planned.routing),
             ...(sims?.length ? { sims } : {}),
             coordinator: ctx?.coordinator ?? id,
             ...(f.person ? { by: f.person } : {}),
@@ -1676,8 +1681,26 @@ export async function serveUi(
       ...(why ? { why } : {}),
     };
   };
-  const catalogView = async () => ({
-    ...launchChoices(config, await readCatalog(), problemOf),
+  const routingRevision = (settings = routingSettings(config)) => createHash("sha256").update(JSON.stringify(settings)).digest("hex");
+  // Show only the launch plan. A full Fleet.check includes environment variables and secrets.
+  const routingView = (catalog: Catalog, candidate = config) => {
+    const settings = routingSettings(candidate);
+    const availability = {} as Record<BoatType, { accounts?: string[]; effort?: string; model?: string; error?: string }>;
+    for (const type of Object.keys(settings.boatTypes) as BoatType[]) {
+      try {
+        const { accounts, model, effort } = planBoatType(type, candidate, catalog, (name) => problemOf(name) === undefined);
+        availability[type] = { accounts, model, effort };
+      } catch (e) {
+        availability[type] = { error: (e as Error).message };
+      }
+    }
+    return { ...settings, availability, revision: routingRevision(settings) };
+  };
+  let syncingRouting = false;
+  const catalogView = async () => catalogChoices(await readCatalog());
+  const catalogChoices = (catalog: Catalog) => ({
+    ...launchChoices(config, catalog, problemOf),
+    boatSettings: routingView(catalog),
     presets: config.agents,
     packs: Object.entries(config.packs).map(([name, p]) => ({
       name,
@@ -1932,7 +1955,7 @@ export async function serveUi(
     return [
       ...live,
       // A launch with no boat yet, and one that failed before or after it made one: its boat is gone, the reason stays.
-      ...[...launching.values()].filter((l) => !known.has(l.name) && (!l.doneAt || l.error)).map((l) => ({ id: "", name: l.name, state: l.error ? "failed" : "launching", harness: l.harness, model: l.model, accounts: l.accounts, ...(l.sims?.length ? { sims: l.sims } : {}), ...(l.coordinator ? { coordinator: l.coordinator } : {}), ...(l.by ? { by: l.by } : {}), ...(l.error ? { error: l.error } : {}) })),
+      ...[...launching.values()].filter((l) => !known.has(l.name) && (!l.doneAt || l.error)).map((l) => ({ id: "", name: l.name, state: l.error ? "failed" : "launching", harness: l.harness, model: l.model, accounts: l.accounts, routing: l.routing, ...(l.sims?.length ? { sims: l.sims } : {}), ...(l.coordinator ? { coordinator: l.coordinator } : {}), ...(l.by ? { by: l.by } : {}), ...(l.error ? { error: l.error } : {}) })),
     ];
   };
   // The work tree (src/tree.ts) from the coordinators, the boats and the work items. A boats list that
@@ -1975,6 +1998,7 @@ export async function serveUi(
         createdAt: s.info.createdAt,
       })),
       boats: treeBoats,
+      routingEnabled: config.routing?.mode !== undefined && config.routing.mode !== "off",
       items: workStore().list(),
       open: openNow(),
       now: openStore().now(),
@@ -2196,6 +2220,46 @@ export async function serveUi(
         return send(res, 200, { setup: await setupView(false) });
       }
       if (req.method === "GET" && path === "/api/boats") return send(res, 200, await boatsView());
+      if (path === "/api/options/boat-types" && req.method === "GET") return send(res, 200, routingView(await readCatalog()));
+      if ((path === "/api/options/boat-types" || path === "/api/options/boat-types/preview") && req.method === "POST") {
+        const body = await readJson(req);
+        let settings;
+        try {
+          settings = parseRoutingSettings(body);
+        } catch (e) {
+          return send(res, 400, { error: (e as Error).message });
+        }
+        const catalog = await readCatalog();
+        const previous = routingView(catalog);
+        const next = routingView(catalog, { ...config, ...settings });
+        if (path.endsWith("/preview")) return send(res, 200, next);
+        // Check after the last await, then save and publish as one change. Hold the lock until
+        // every cloud copy settles, so an older update cannot land on top of a newer one.
+        if (syncingRouting || url.searchParams.get("revision") !== previous.revision) {
+          return send(res, 409, { error: "Boat types changed or are still syncing. Reopen Settings and try again." });
+        }
+        for (const type of Object.keys(settings.boatTypes) as BoatType[]) {
+          // An unchanged unavailable preset must never prevent turning routing off.
+          const error = next.availability[type].error;
+          if (error && !isDeepStrictEqual(previous.boatTypes[type], settings.boatTypes[type])) return send(res, 400, { error: `${type}: ${error}` });
+        }
+        save({ ...config, ...settings });
+        Object.assign(config, settings);
+        syncingRouting = true;
+        try {
+          const script = routingSyncScript(config);
+          const missed: string[] = [];
+          await Promise.all([...seats.values()].map(async ({ info }) => {
+            if (!info.cloud || info.retiredAt !== undefined || info.cloud.endedAt !== undefined) return;
+            const id = info.cloud.sandboxId;
+            const result = id && fleet ? await fleet.boat.exec(id, script, 15).catch(() => undefined) : undefined;
+            if (result?.exitCode !== 0) missed.push(info.id);
+          }));
+          return send(res, 200, { ...next, missed: missed.sort() });
+        } finally {
+          syncingRouting = false;
+        }
+      }
       if (req.method === "GET" && path === "/api/options/push-ci") {
         return send(res, 200, { ready: fleet?.hooks.ciReady?.() ?? false, home: config.home, pushCi: config.pushCi });
       }
@@ -2232,13 +2296,20 @@ export async function serveUi(
       }
       if (req.method === "GET" && path === "/api/options") return send(res, 200, await run("fleet_options", {}));
       if (req.method === "GET" && path === "/api/catalog") return send(res, 200, await catalogView());
-      if (req.method === "POST" && path === "/api/boats") {
+      if (req.method === "POST" && (path === "/api/boats" || path === "/api/boats/preview")) {
         if (!fleet) return send(res, 400, { error: "Connect your Boat API key first (open Setup)." });
         const body = await readJson(req);
+        let route;
+        try {
+          route = parseRoutingLaunch(body);
+        } catch (e) {
+          return send(res, 400, { error: (e as Error).message });
+        }
         const coordinator = body.coordinator ? String(body.coordinator) : undefined;
         if (coordinator && !seats.has(coordinator)) return send(res, 400, { error: `no coordinator ${coordinator}` });
         const dailyLimit = config.budget?.dailyUsd;
-        if (dailyLimit && usage && !body.ignoreBudget) {
+        const preview = path.endsWith("/preview");
+        if (!preview && dailyLimit && usage && !body.ignoreBudget) {
           const today = await usage.report(1, false);
           const spent = (today.boatCost ?? 0) + (today.billedCost ?? 0);
           if (spent >= dailyLimit) {
@@ -2251,7 +2322,7 @@ export async function serveUi(
           }
         }
         // A boat with no name given is named after what it runs.
-        const name = String(body.name ?? "").trim() || (await fleet.freeName(String(body.model ?? body.agent ?? body.harness ?? "boat").split(":").at(-1)!));
+        const name = String(body.name ?? "").trim() || (await fleet.freeName(String(body.model ?? body.agent ?? body.harness ?? route.boatType ?? "boat").split(":").at(-1)!));
         if (launching.has(name) && !launching.get(name)!.doneAt) return send(res, 409, { error: `${name} is already launching` });
         const launchArgs: Record<string, unknown> = { name };
         for (const k of ["agent", "harness", "model", "effort", "accounts", "pack", "sims", "task", "type", "item"] as const) {
@@ -2278,6 +2349,8 @@ export async function serveUi(
         try {
           checked = await fleet.check({
             ...launchArgs,
+            ...route,
+            coordinator,
             name,
             ...(launchArgs.ttl_minutes ? { ttlSeconds: Math.round(Number(launchArgs.ttl_minutes) * 60) } : {}),
             ...(launchArgs.network_allow ? { networkAllow: launchArgs.network_allow as string[] } : {}),
@@ -2286,6 +2359,14 @@ export async function serveUi(
         } catch (e) {
           return send(res, 400, { error: (e as Error).message });
         }
+        if (body.routingRevision !== undefined && body.routingRevision !== routingRevision()) {
+          return send(res, 409, { error: "Boat settings changed. Reopen Settings to refresh your choices." });
+        }
+        const routing = checked.routing && displayRouting(checked.routing);
+        if (preview) return send(res, 200, { boat: name, ...checked.plan, accounts: checked.accounts, routing });
+        if (route.boatType) launchArgs.boat_type = route.boatType;
+        if (route.assessment) launchArgs.assessment = route.assessment;
+        if (route.escalate) launchArgs.escalate = true;
         if (body.sync) {
           try {
             const launched = await run("fleet_launch", launchArgs, { coordinator, sender: YOU });
@@ -2294,9 +2375,9 @@ export async function serveUi(
             return send(res, 400, { error: (e as Error).message });
           }
         }
-        const entry: Launching = { name, harness: checked.plan.harness, model: checked.plan.model, accounts: checked.accounts, ...(checked.sims?.length ? { sims: checked.sims } : {}), coordinator, ...(checked.by ? { by: checked.by } : {}), startedAt: Date.now() };
+        const entry: Launching = { name, harness: checked.plan.harness, model: checked.plan.model, accounts: checked.accounts, routing, ...(checked.sims?.length ? { sims: checked.sims } : {}), coordinator, ...(checked.by ? { by: checked.by } : {}), startedAt: Date.now() };
         follow(entry, Promise.resolve().then(() => run("fleet_launch", launchArgs, { coordinator, sender: YOU })));
-        return send(res, 202, { boat: name, launching: true, harness: entry.harness, model: entry.model, accounts: entry.accounts, ...(entry.sims?.length ? { sims: entry.sims } : {}) });
+        return send(res, 202, { boat: name, launching: true, harness: entry.harness, model: entry.model, accounts: entry.accounts, routing: entry.routing, ...(entry.sims?.length ? { sims: entry.sims } : {}) });
       }
 
       if (req.method === "POST" && path === "/api/accounts") {
@@ -2837,6 +2918,7 @@ export async function serveUi(
           const made = workStore().add(
             list.map((i: Record<string, unknown>) => ({
               title: String(i.title ?? ""),
+              ...(i.assessment === undefined ? {} : { assessment: parseRoutingLaunch({ assessment: i.assessment }).assessment }),
               ...(typeof i.group === "string" ? { group: i.group } : {}),
               ...(typeof i.goal === "string" ? { goal: i.goal } : {}),
               ...(typeof i.notes === "string" ? { notes: i.notes } : {}),
@@ -2873,6 +2955,7 @@ export async function serveUi(
         for (const k of ["title", "group", "goal", "notes"] as const) if (typeof body[k] === "string") change[k] = body[k];
         if (body.state !== undefined) change.state = body.state;
         try {
+          if (body.assessment !== undefined) change.assessment = parseRoutingLaunch(body).assessment;
           return send(res, 200, workStore().update(workMatch[1], change, "person", typeof body.why === "string" ? body.why : undefined));
         } catch (e) {
           return send(res, /no work item/.test((e as Error).message) ? 404 : 400, { error: (e as Error).message });

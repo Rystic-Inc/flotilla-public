@@ -2,6 +2,7 @@
 // `/sandboxes/{id}/ai-usage`), the on-boat fallback reader (where the proxy is
 // off), the ledger and the plan limits together for the CLI and the page.
 import { quietly } from "../audit.ts";
+import { handoffSummary, handoffs } from "../delegation.ts";
 import { BoatError, type AccountSandboxAiUsage, type AiUsageRow } from "../boat.ts";
 import { toInfo, type Fleet } from "../fleet.ts";
 import { COORDINATOR_HARNESS, Ledger, dayOf, daysBetween, nextDay, summarize, type MachineDay, type Totals, type UsageSource, type UsageSummary } from "./ledger.ts";
@@ -120,10 +121,13 @@ export class UsageTracker {
   private async readBeforeStop(name: string): Promise<void> {
     const boat = await this.fleet.find(name);
     const now = Date.now();
-    await Promise.all([
+    const capture = boat.routing?.delegation === "active" || boat.routing?.delegation === "shadow";
+    const [, , result] = await Promise.all([
       this.readMachine(boat, true, now).catch(() => {}),
-      this.readAiForBoat(boat, undefined, DEFAULT_AI_USAGE_DAYS, now),
+      this.readAiForBoat(boat, undefined, DEFAULT_AI_USAGE_DAYS, now).catch(() => {}),
+      capture ? quietly(() => this.fleet.boat.exec(boat.id, handoffSummary, 15)).catch(() => undefined) : undefined,
     ]);
+    if (result?.exitCode === 0) this.ledger.recordHandoffs(boat.id, handoffs.parse(JSON.parse(result.stdout)));
   }
 
   /** How long ago every live boat was last read, or Infinity when never. */
@@ -331,6 +335,11 @@ export function renderReport(r: UsageReport): string {
     for (const b of r.boats) {
       const boatTag = b.boatCost > 0 ? ` · Boat ${dollars(b.boatCost)}` : "";
       lines.push(row(b.name, b.harness === COORDINATOR_HARNESS ? "local" : b.live ? "live" : "gone", b, `${costOf(b)}${boatTag}`), ...costDetails(b));
+      if (b.routing) {
+        const r = b.routing;
+        const details = [b.item, r.selected ?? r.requested, r.reason, b.model && `requested ${b.model}`, b.models.length && `used ${b.models.join(", ")}`];
+        lines.push("  " + details.filter(Boolean).join(" · "));
+      }
     }
   }
   const billedBound = r.accounts.some((a) => !a.plan && a.lowerBound);

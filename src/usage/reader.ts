@@ -95,21 +95,25 @@ for path in glob.glob(HOME + "/.claude/projects/**/*.jsonl", recursive=True):
 
 # Use inclusive prompt size for pricing. Keep one row and the original
 # input counter (including writes); subtract writes only when reporting.
+# Native children can repeat parent history. Deduplicate response IDs across
+# the entire boat, without collapsing every ID-less request into one.
 seen = set()
-for path in glob.glob(HOME + "/.codex/sessions/**/rollout-*.jsonl", recursive=True):
+for path in sorted(glob.glob(HOME + "/.codex/sessions/**/rollout-*.jsonl", recursive=True)):
     model = None
     for d in lines(path):
         p = d.get("payload") if isinstance(d.get("payload"), dict) else {}
         if d.get("type") == "turn_context" and p.get("model"):
             model = p["model"]
         u = p.get("usage") if d.get("type") == "token_usage_record" else None
-        if not isinstance(u, dict) or p.get("response_id") in seen:
+        response = p.get("response_id")
+        if not isinstance(u, dict) or (response and response in seen):
             continue
-        seen.add(p.get("response_id"))
+        if response:
+            seen.add(response)
         total = int(u.get("input_tokens") or 0)
         cached = int(u.get("cached_input_tokens") or 0)
         written = int(u.get("cache_write_input_tokens") or 0)
-        r = add("codex", model, total - cached, cached, written, u.get("output_tokens"))
+        r = add("codex", p.get("model") or model, total - cached, cached, written, u.get("output_tokens"))
         r["tieredRequests"] = r.get("tieredRequests", 0) + 1
         if total > 272000:
             if "longContext" not in r:

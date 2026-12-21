@@ -1,7 +1,10 @@
 import type { Config } from "./config.ts";
 
 // Boat overrides Codex's token limit on the command line, but not its post-turn threshold.
-const CODEX_WINDOWS = new Map([["gpt-6.3-astra", 1_050_000]]);
+const CODEX_WINDOWS = new Map([
+  ["gpt-6.3-astra", 1_050_000],
+  ["gpt-6.2-sol", 1_050_000],
+]);
 
 function compactTokens({ autoCompactTokens = 400_000 }: Config): number {
   return Number.isSafeInteger(autoCompactTokens) && autoCompactTokens > 0 ? autoCompactTokens : 0;

@@ -6,6 +6,7 @@ import { localSender } from "./senders.ts";
 import { CONFIG_PATH, defaultConfig, pushCiFor, saveConfig } from "./config.ts";
 import { expandHome } from "./env.ts";
 import { Fleet, ownedHere } from "./fleet.ts";
+import { parseRoutingLaunch } from "./routing.ts";
 import { NPX_COMMAND } from "./setup.ts";
 import { EXTEND_DEFAULT_MINUTES, describeEvent, fleetToolsFor, toText } from "./tools.ts";
 
@@ -25,6 +26,7 @@ Boats
                   [--pack <pack>|none] [--type small|default|large|xlarge] [--ttl <minutes>]
                   [--network allow|open|deny] [--allow-host <host>]... [--allow-env-files]
                   [--coordinator <id>] [--item <work item id>]
+                  [--boat-type auto|worker|senior|scientist] [--assessment <JSON file>] [--escalate]
       Give any of agent, model and account; the rest follows from it.
       flotilla launch --model neon --task "…"          Gemini 4 Neon, on your Google account
       flotilla launch api --agent claude --account claude-plan
@@ -137,6 +139,9 @@ More
   flotilla rystic <on|status|off>                       optional BYOK Rystic simulators (off by default)
   flotilla mcp                                          serve the fleet as an MCP stdio server
   flotilla audit                                        where the audit log is, and whether each month's chain is intact
+  flotilla routing replay [--home <dir> | --input <file>] [--annotations <file>] [--json | --briefs]
+      Replay initial assessments offline. --briefs explicitly prints private task text for local annotation.
+  flotilla routing report [--home <dir>] [--json]       estimated trial cost by original assignment
   flotilla options --push-ci on|off (--boat <name> | --coordinator <id>)   set on the page for new launches
   flotilla options                                      presets, accounts and models, as the coordinator sees them
   flotilla signin <name>                                how to sign in to Google on an Antigravity boat
@@ -199,6 +204,13 @@ async function main(argv: string[]): Promise<void> {
       prefix: { type: "string" },
       "env-file": { type: "string", multiple: true },
       agent: { type: "string" },
+      "boat-type": { type: "string" },
+      assessment: { type: "string" },
+      escalate: { type: "boolean" },
+      home: { type: "string" },
+      input: { type: "string" },
+      annotations: { type: "string" },
+      briefs: { type: "boolean" },
       harness: { type: "string" },
       model: { type: "string" },
       effort: { type: "string" },
@@ -275,6 +287,20 @@ async function main(argv: string[]): Promise<void> {
     },
   });
 
+  if (command === "routing") {
+    if (positionals.length === 1 && positionals[0] === "report") {
+      const { localTrialReport, renderTrialReport } = await import("./routing-report.ts");
+      const report = localTrialReport(values.home);
+      process.stdout.write((values.json ? JSON.stringify(report, null, 2) : renderTrialReport(report)) + "\n");
+      return;
+    }
+    if (positionals.length !== 1 || positionals[0] !== "replay") fail("Use flotilla routing replay or flotilla routing report");
+    if (values.home && values.input) fail("Choose either --home or --input");
+    const { replayRouting, renderReplay } = await import("./routing-replay.ts");
+    const report = replayRouting({ home: values.home, input: values.input, annotations: values.annotations, briefs: values.briefs });
+    process.stdout.write((values.briefs ? JSON.stringify(report.briefs, null, 2) : values.json ? JSON.stringify(report, null, 2) : renderReplay(report)) + "\n");
+    return;
+  }
   if (command === "init") {
     if (existsSync(CONFIG_PATH) && !values.force) fail(`${CONFIG_PATH} exists; pass --force to replace it`);
     const config = defaultConfig(values.prefix ?? "");
@@ -633,6 +659,10 @@ async function main(argv: string[]): Promise<void> {
   }
 
   const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "network", "extend", "sims", "options", "usage", "tree"]);
+  const route = command === "launch" ? parseRoutingLaunch({
+    boatType: values["boat-type"], escalate: values.escalate,
+    assessment: values.assessment ? JSON.parse(readFileSync(expandHome(values.assessment), "utf8")) : undefined,
+  }) : {};
   const { resolveRemoteTarget, RemoteClient, localStartRefusal } = await import("./remote.ts");
   if (command === "options" && values["push-ci"] !== undefined) {
     const mode = values["push-ci"];
@@ -684,9 +714,11 @@ async function main(argv: string[]): Promise<void> {
         return;
       }
       case "launch": {
-        if (!values.agent && !values.harness && !values.model) fail("launch needs --agent, --harness or --model. `flotilla models` lists what your accounts can run.");
+        if (!values.agent && !values.harness && !values.model && !route.boatType && !route.escalate) fail("launch needs --agent, --harness, --model or --boat-type");
         if (values.network && !["allow", "open", "deny"].includes(values.network)) fail("--network must be allow, open or deny");
         const r = await remote.launch({
+          ...route,
+          item: values.item,
           ...(name ? { name } : {}),
           agent: values.agent,
           harness: values.harness,
@@ -704,6 +736,7 @@ async function main(argv: string[]): Promise<void> {
           allow_env_files: values["allow-env-files"],
         });
         process.stdout.write(`${r.boat} is ${r.state}: ${r.harness}${r.model ? ` ${r.model}` : ""}${r.effort ? ` (${r.effort})` : ""} on ${r.accounts.join(", ") || "no account"}${r.sims?.length ? ` · sims: ${r.sims.join(", ")}` : ""}\n`);
+        if (r.routing) process.stdout.write(`  ${r.routing.selected ?? r.routing.requested} · ${r.routing.reason}\n`);
         for (const w of r.warnings ?? []) process.stderr.write(`warning: ${w}\n`);
         if (r.prompt_id && values.wait) {
           const waited = await remote.wait(r.boat, r.prompt_id);
@@ -847,11 +880,12 @@ async function main(argv: string[]): Promise<void> {
     case "options":
       return out(await tool("fleet_options").run(fleet, {}));
     case "launch": {
-      if (!values.agent && !values.harness && !values.model) fail("launch needs --agent, --harness or --model. `flotilla models` lists what your accounts can run.");
+      if (!values.agent && !values.harness && !values.model && !route.boatType && !route.escalate) fail("launch needs --agent, --harness, --model or --boat-type");
       if (values.network && !["allow", "open", "deny"].includes(values.network)) fail("--network must be allow, open or deny");
-      const boatName = name ?? (await fleet.freeName(values.model ?? values.agent ?? values.harness!));
+      const boatName = name ?? (await fleet.freeName(values.model ?? values.agent ?? values.harness ?? route.boatType ?? "senior"));
       const r = await fleet.launch({
         name: boatName,
+        ...route,
         agent: values.agent,
         harness: values.harness,
         model: values.model,
@@ -870,6 +904,7 @@ async function main(argv: string[]): Promise<void> {
         allowEnvFiles: values["allow-env-files"],
       });
       process.stdout.write(`${r.name} is ${r.state}: ${r.harness}${r.model ? ` ${r.model}` : ""}${r.effort ? ` (${r.effort})` : ""} on ${r.accounts.join(", ") || "no account"}${r.sims?.length ? ` · sims: ${r.sims.join(", ")}` : ""}\n`);
+      if (r.routing) process.stdout.write(`  ${r.routing.selected ?? r.routing.requested} · ${r.routing.reason}\n`);
       for (const w of r.warnings ?? []) process.stderr.write(`warning: ${w}\n`);
       if (r.turn && values.wait) await waitFor(r.name, r.turn.promptId);
       else if (!r.turn) process.stdout.write(`  Give it work: flotilla prompt ${r.name} "…"\n`);

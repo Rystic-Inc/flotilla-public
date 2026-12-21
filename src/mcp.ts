@@ -38,6 +38,13 @@ export async function serveMcp(fleet: Fleet, tools: FleetTool[] = fleetToolsFor(
     });
   }
   await server.connect(new StdioServerTransport());
+  // Older cloud MCP processes cannot consume live routing updates. Make
+  // the settings page report them as missed instead of claiming success.
+  if (coordinator && process.env.FLOTILLA_DEPTH === "0") {
+    const dir = join(homedir(), ".flotilla");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, "routing-v1.ready"), "1\n", { mode: 0o600 });
+  }
 }
 
 /**

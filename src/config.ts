@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { expandHome, type SecretRef } from "./env.ts";
 import type { RysticConfig } from "./simulators.ts";
+import type { RoutingConfig } from "./routing.ts";
 import type { Price } from "./usage/prices.ts";
 
 /** One login or key at a model vendor: the variables a boat gets when it uses it. */
@@ -163,7 +164,7 @@ export interface CloudConfig {
   formerKeyIds?: string[];
 }
 
-export interface Config {
+export interface Config extends RoutingConfig {
   /**
    * Who starts the boats and coordinators of this install (e.g. an email). Every boat carries it in its
    * `flotilla.by` label and every coordinator record in `person`. When unset, `git config user.email` is used.

@@ -1,6 +1,7 @@
 // The fleet's operations as tools, defined once: the MCP server and the
 // coordinator embedded in the UI both serve exactly these.
 import { z } from "zod";
+import { assessmentSchema, boatTypeSchema, routingSettings } from "./routing.ts";
 import type { AgentEvent } from "./boat.ts";
 import { launchChoices } from "./catalog.ts";
 import { glanceFleet } from "./checkin.ts";
@@ -170,6 +171,9 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
   const rysticOn = isRysticEnabled(config);
   const launchShape: z.ZodRawShape = {
     name: z.string().describe("Short lower-case name, e.g. api-tests"),
+    boat_type: boatTypeSchema.optional().describe("Auto uses the work assessment in trial/auto mode. Named types override routing. Omit for explicit agent/harness/model choices."),
+    assessment: assessmentSchema.optional().describe("When not already recorded on the work item. A Worker needs a low-risk implementation or run, approach, scope, check, no open decision and no documentation edits."),
+    escalate: z.boolean().optional().describe("Relaunch a Worker assignment as Senior on the same item after scope changes or a second failed check"),
     agent: z.string().optional().describe("Agent preset or harness from fleet_options"),
     harness: z.string().optional().describe("claude, codex, antigravity, pi, opencode, prime or kimi"),
     model: z.string().optional().describe("A model id from fleet_options, or a distinct part of one, e.g. neon"),
@@ -236,6 +240,7 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
         const choices = launchChoices(fleet.config, await fleet.catalog(), (name) => fleet.accountProblem(name));
         return {
           agents: fleet.config.agents,
+          ...(fleet.workerRouting ?? routingSettings(fleet.config)),
           ...(fleet.workerCi ? { push_ci: fleet.workerCi } : {}),
           accounts: Object.fromEntries(
             choices.accounts.map(({ name, label, vendor, billing, ready, why, hosts }) => {
@@ -282,14 +287,16 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
         ? "Launch a new boat (a cloud sandbox running one coding agent). Give a name and any of: an agent preset, a harness, a model. A model alone picks its harness; a harness alone gets its default model; the account is the first that can run the model unless `accounts` names one, and the boat also gets its pack's accounts (the default pack unless `pack` names another), so a launch with no `accounts` still gets the pack's GitHub, Linear and other service accounts. Pass `sims` (e.g. [\"stripe\", \"slack\"]) to include Rystic simulators (using your Rystic API key; no real third-party vendor API keys needed). `task` is sent as the first prompt. Returns the boat and, with a task, the prompt_id to wait on."
         : "Launch a new boat (a cloud sandbox running one coding agent). Give a name and any of: an agent preset, a harness, a model. A model alone picks its harness; a harness alone gets its default model; the account is the first that can run the model unless `accounts` names one, and the boat also gets its pack's accounts (the default pack unless `pack` names another), so a launch with no `accounts` still gets the pack's GitHub, Linear and other service accounts. `task` is sent as the first prompt. Returns the boat and, with a task, the prompt_id to wait on.",
       shape: launchShape,
-      run: async (fleet, a, ctx) => launchOnItem(fleet, a, ctx, async (item, onto) => {
+      run: async (fleet, a, ctx) => launchOnItem(fleet, a, ctx, async (item, onto, made) => {
         const networkAllow = [
           ...(Array.isArray(a.network_allow) ? a.network_allow : []),
           ...(Array.isArray(a.networkAllow) ? a.networkAllow : []),
         ];
-        const { pull_request: _pr, ...rest } = a;
+        const { pull_request: _pr, boat_type, ...rest } = a;
         const r = await fleet.launch({
           ...rest,
+          ...(boat_type ? { boatType: boat_type } : {}),
+          ...(made ? { trialByName: true } : {}),
           // No accounts named, or an empty list: the model's account and the pack's accounts, as a launch with none.
           accounts: Array.isArray(a.accounts) && a.accounts.length ? a.accounts : undefined,
           ttlSeconds: a.ttl_minutes ? Math.round(a.ttl_minutes * 60) : undefined,
@@ -310,6 +317,7 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
           state: r.state,
           harness: r.harness,
           model: r.model,
+          ...(r.routing ? { routing: r.routing } : {}),
           accounts: r.accounts,
           ...(r.sims?.length ? { sims: r.sims } : {}),
           ...(r.network ? { network: r.network } : {}),
@@ -518,7 +526,7 @@ function itemForLaunch(fleet: Fleet, a: { name?: unknown; item?: unknown }, ctx?
  * Launches a boat as a run on its item: the item shows it from the start, and a launch that fails leaves no item made for it.
  * A boat on an item with an open pull request (or the one `pull_request` names) is put on that pull request.
  */
-async function launchOnItem<T>(fleet: Fleet, a: { name?: unknown; item?: unknown; pull_request?: unknown }, ctx: ToolContext | undefined, launch: (item?: string, onto?: OntoPr) => Promise<T>): Promise<T> {
+async function launchOnItem<T>(fleet: Fleet, a: { name?: unknown; item?: unknown; pull_request?: unknown }, ctx: ToolContext | undefined, launch: (item?: string, onto?: OntoPr, made?: boolean) => Promise<T>): Promise<T> {
   const item = itemForLaunch(fleet, a, ctx);
   // A pull request named by number is looked for among the item's; one named by URL may be any.
   if (!item) return launch(undefined, ontoPr(undefined, a.pull_request));
@@ -547,7 +555,7 @@ async function launchOnItem<T>(fleet: Fleet, a: { name?: unknown; item?: unknown
   // The item moves to now when the boat's first turn runs, as Boat shows it; until then it only lists the boat.
   work.update(item.id, { boats: [name] }, "flotilla");
   try {
-    return await launch(item.id, onto);
+    return await launch(item.id, onto, item.made);
   } catch (e) {
     if (item.made) work.remove(item.id);
     else {
@@ -559,6 +567,7 @@ async function launchOnItem<T>(fleet: Fleet, a: { name?: unknown; item?: unknown
 }
 
 const itemShape = {
+  assessment: assessmentSchema.optional().describe("Routing assessment from the brief before launch, without outcomes or secrets"),
   title: z.string().describe("What will exist when it is done, in a few words"),
   group: z.string().optional().describe("The branch of the plan it sits on, named by what the work is: for a ticket, the parent ticket's name, e.g. \"Flotilla UI update\", not its id (defaults to its title)"),
   goal: z.string().optional().describe("The goal it serves"),
@@ -596,6 +605,7 @@ export const workTools: FleetTool[] = [
       "Change one of your work items: its title, group, goal, notes, the items it waits for (after) or state (left, now, waiting, you, done). A state you set holds until flotilla sees something new on Boat or GitHub. Use it to rewrite a plan as it changes, or to mark an item done that needs no pull request.",
     shape: {
       id: z.string(),
+      assessment: assessmentSchema.optional().describe("Revise when the scope changes. A Worker can escalate to Senior."),
       title: z.string().optional(),
       group: z.string().optional(),
       goal: z.string().optional(),
