@@ -50,6 +50,8 @@ The work tree shows suggestions and the chosen route. The work store records the
 
 ## Senior delegation
 
+**Senior delegation defaults to Off**, even when routing is set to Trial or Auto. Leave `routing.seniorDelegation.mode` set to `"off"` to route whole assignments without provisioning a Worker role on Senior boats.
+
 In Trial or Auto routing, choose the separate Senior delegation mode. Shadow asks a Senior to log proposed handoffs and do the implementation locally. Trial splits Seniors 50/50 by item independently of the standalone trial. Auto asks the Senior to delegate each eligible step. Standalone Worker controls, Worker recoveries, documentation-only jobs and custom model pins are excluded. For an ad hoc launch without a work item, Flotilla uses the initial boat name for allocation.
 
 An eligible Senior gets one native Codex role, `flotilla_worker`, using the Worker model and effort. This requires Codex on both sides, a usable account on the Senior, and a harness that supports custom agents. The child inherits its parent's permissions. File ownership and a single active writer are coordination rules. Use a separate environment for work needing different permissions. No child sandbox is started by delegation.

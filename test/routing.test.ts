@@ -29,6 +29,20 @@ function fixture() {
   return { config, resolve };
 }
 
+test("enabling routing alone never enables Senior delegation", () => {
+  const { config, resolve } = fixture();
+  for (const mode of ["auto", "trial"] as const) {
+    config.routing = { mode };
+    assert.equal(routingSettings(config).routing.seniorDelegation.mode, "off");
+    for (const boatType of ["auto", "senior"] as const) {
+      const launch = resolve({ boatType, assessment: { ...bounded, openDecision: true } });
+      assert.equal(launch.routing?.selected, "senior");
+      assert.equal(launch.routing?.delegation, undefined);
+      assert.equal(launch.workerRole, undefined);
+    }
+  }
+});
+
 test("only fully specified low risk steps qualify and documentation always has a Senior", () => {
   assert.equal(classify().type, "senior");
   assert.equal(classify(bounded).type, "worker");
