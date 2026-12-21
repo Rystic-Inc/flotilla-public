@@ -273,7 +273,8 @@ export function simulatedBoatHosts(sims: readonly string[], hosts: readonly stri
     if (spec.modelVendor) continue;
     const taken = entries.filter((h) => spec.hosts.some((c) => overlaps(h, c)));
     if (taken.length) {
-      warnings.push(`simulator ${spec.label} intercepts ${taken.join(", ")}, so this boat's own calls there (git and gh included) reach the simulator, not the real service`);
+      const own = spec.id === "github-pulls" ? "this boat's own calls there, git and gh included," : "this boat's own calls there";
+      warnings.push(`simulator ${spec.label} intercepts ${taken.join(", ")}, so ${own} reach the simulator, not the real service`);
     }
   }
   return warnings;
@@ -287,16 +288,21 @@ const NO_PROXY_JS = [
   "const [file,list,warnFile,...products]=process.argv.slice(1);",
   "const run=(args)=>{let out;try{out=execFileSync('rystic',args,{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:60000,maxBuffer:64<<20});}catch(e){out=e.stdout;}try{return JSON.parse(String(out||'')).data;}catch{return null;}};",
   "const hostsOf=(r)=>[...(r.service_hosts||[]),...(r.route_hosts||[]),...(r.shared_hosts||[]),...((r.regional_hosts&&r.regional_hosts.hosts)||[])];",
-  "const sy=run(['describe','--shipyard',...products,'--json']);",
-  "const reports=sy&&Array.isArray(sy.shipyard)?sy.shipyard:[];",
-  "const claimed=[],unread=[];",
-  "for(const p of products){let r=reports.find((x)=>x&&x.product===p);if(!r){const d=run(['describe',p,'--json']);r=d&&Array.isArray(d.twins)?d.twins[0]:null;}",
-  "if(r&&(Array.isArray(r.service_hosts)||Array.isArray(r.route_hosts)))claimed.push(...hostsOf(r));else unread.push(p);}",
+  "const shipyard=(ps)=>{const d=run(['describe','--shipyard',...ps,'--json']);return d&&Array.isArray(d.shipyard)?d.shipyard:[];};",
+  "const read=(r)=>r&&(Array.isArray(r.service_hosts)||Array.isArray(r.route_hosts));",
+  "const reports=shipyard(products);",
+  "const claimed=[],unread=[],partial=[];",
+  "for(const p of products){const mine=(rs)=>rs.find((x)=>x&&x.product===p);let r=mine(reports);if(!read(r))r=mine(shipyard([p]));",
+  "if(!read(r)){const d=run(['describe',p,'--json']);r=d&&Array.isArray(d.twins)?d.twins[0]:null;if(read(r))partial.push(p);}",
+  "if(read(r))claimed.push(...hostsOf(r));else unread.push(p);}",
   "const bare=(h)=>String(h).toLowerCase().replace(/^\\*?\\./,'');",
   "const over=(a,b)=>{a=bare(a);b=bare(b);return a===b||a.endsWith('.'+b)||b.endsWith('.'+a);};",
   "const keep=list.split(',').filter((h)=>h&&!claimed.some((c)=>over(h,c)));",
   "if(keep.length){const s=keep.join(',');fs.appendFileSync(file,['NO_PROXY','no_proxy'].map((v)=>'export '+v+'=\"${'+v+':+$'+v+',}'+s+'\"\\n').join(''));}",
-  "fs.writeFileSync(warnFile,unread.length?'could not read the hosts '+unread.join(', ')+' claim from rystic describe, so NO_PROXY may let some of them skip the simulator\\n':'');",
+  "const lines=[];",
+  "if(unread.length)lines.push('could not read the hosts '+unread.join(', ')+' claim from rystic describe, so NO_PROXY may let some of them skip the simulator');",
+  "if(partial.length)lines.push('read the hosts '+partial.join(', ')+' claim from plain rystic describe, which leaves out regional and shared hosts; a newer rystic CLI lists them');",
+  "fs.writeFileSync(warnFile,lines.map((l)=>l+'\\n').join(''));",
 ].join("");
 
 /** The shell line that keeps the boat's direct hosts, less what `products` claim, off the gateway through NO_PROXY in the simulators' env file. */
