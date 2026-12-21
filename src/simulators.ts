@@ -287,7 +287,8 @@ const NO_PROXY_JS = [
   "const {execFileSync}=require('child_process'),fs=require('fs');",
   "const [file,list,warnFile,...products]=process.argv.slice(1);",
   "const run=(args)=>{let out;try{out=execFileSync('rystic',args,{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:60000,maxBuffer:64<<20});}catch(e){out=e.stdout;}try{return JSON.parse(String(out||'')).data;}catch{return null;}};",
-  "const hostsOf=(r)=>[...(r.service_hosts||[]),...(r.route_hosts||[]),...(r.shared_hosts||[]),...((r.regional_hosts&&r.regional_hosts.hosts)||[])];",
+  "const arr=(x)=>Array.isArray(x)?x:[];",
+  "const hostsOf=(r)=>[...arr(r.service_hosts),...arr(r.route_hosts),...arr(r.shared_hosts),...arr(r.regional_hosts&&r.regional_hosts.hosts)];",
   "const shipyard=(ps)=>{const d=run(['describe','--shipyard',...ps,'--json']);return d&&Array.isArray(d.shipyard)?d.shipyard:[];};",
   "const read=(r)=>r&&(Array.isArray(r.service_hosts)||Array.isArray(r.route_hosts));",
   "const reports=shipyard(products);",
@@ -300,8 +301,8 @@ const NO_PROXY_JS = [
   "const keep=list.split(',').filter((h)=>h&&!claimed.some((c)=>over(h,c)));",
   "if(keep.length){const s=keep.join(',');fs.appendFileSync(file,['NO_PROXY','no_proxy'].map((v)=>'export '+v+'=\"${'+v+':+$'+v+',}'+s+'\"\\n').join(''));}",
   "const lines=[];",
-  "if(unread.length)lines.push('could not read the hosts '+unread.join(', ')+' claim from rystic describe, so NO_PROXY may let some of them skip the simulator');",
   "if(partial.length)lines.push('read the hosts '+partial.join(', ')+' claim from plain rystic describe, which leaves out regional and shared hosts; a newer rystic CLI lists them');",
+  "if(unread.length)lines.push('could not read the hosts '+unread.join(', ')+' claim from rystic describe, so NO_PROXY may let some of them skip the simulator');",
   "fs.writeFileSync(warnFile,lines.map((l)=>l+'\\n').join(''));",
 ].join("");
 

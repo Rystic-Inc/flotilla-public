@@ -1561,12 +1561,6 @@ export class Fleet {
     if (sims.length) attachHosts.push(...simulatorHosts(this.config.rystic));
     const explicitNetwork = opts.network ?? pack?.network?.mode ?? this.config.boat.network?.mode;
     const childNetwork = resolveNetworkPolicy(this.config, pack, opts, attachHosts);
-    // The hosts the boat reaches for real, which a simulator's gateway must not refuse; the built-in ones even when a
-    // pack replaces them, since an open boat still reaches them.
-    const reached = sims.length
-      ? [...defaultNetworkAllow(), ...(childNetwork.mode === "allow" ? (childNetwork.allow ?? []) : networkAllowList(this.config, pack, opts, attachHosts))]
-      : [];
-    if (sims.length) warnings.push(...simulatedBoatHosts(sims, reached));
     // Boat binds `allow`/`deny` sandboxes to their own sandbox ID (`403 sandbox_bound`),
     // which prevents a `canLaunch` boat from calling `POST /sandboxes` with its launch key.
     // Unless the caller explicitly asked for allow/deny on the launching boat, keep the
@@ -1666,6 +1660,15 @@ export class Fleet {
       boatNetwork = { mode: "open" };
       warnings.push(`${opts.name} uses open outbound networking so its ${kit.keyId ? "launch-scoped " : ""}Boat key can reach the Boat API; boats it launches still use the allow-list`);
     }
+    // The hosts the boat reaches for real, which a simulator's gateway must not refuse: an open boat reaches the
+    // built-in ones even when a pack replaces them.
+    const reached = sims.length
+      ? [
+          ...(boatNetwork.mode === "open" ? defaultNetworkAllow() : []),
+          ...(childNetwork.mode === "allow" ? (childNetwork.allow ?? []) : networkAllowList(this.config, pack, opts, attachHosts)),
+        ]
+      : [];
+    if (sims.length) warnings.push(...simulatedBoatHosts(sims, reached));
     const from = kit && source ? { ...source } : undefined;
     if (from?.source && !isSafeGitSource(from.source)) {
       warnings.push(`flotilla's git address ${JSON.stringify(from.source)} is not an https:// or git@host:path address, so it is not cloned on ${opts.name}`);

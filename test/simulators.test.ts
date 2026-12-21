@@ -740,6 +740,15 @@ test("on the boat, every host a chosen simulator claims stays on the gateway, as
   assert.equal(r.noProxy, all);
   assert.match(r.warning, /could not read the hosts github-pulls-twin, s3-twin claim/);
 
+  // Both kinds: the unread line comes last, so a launch warning that keeps the tail keeps its names.
+  r = noProxyAfter(snippet, {
+    "describe s3-twin --json": { json: { data: { twins: [{ product: "s3-twin", service_hosts: ["s3.amazonaws.com"], route_hosts: {} }] } } },
+  });
+  const warnLines = r.warning.split("\n");
+  assert.equal(warnLines.length, 2);
+  assert.match(warnLines[0], /^read the hosts s3-twin claim from plain rystic describe/);
+  assert.match(warnLines[1], /^could not read the hosts github-pulls-twin claim/);
+
   // With nothing left, the file is unchanged.
   r = noProxyAfter(noProxyScript([".githubusercontent.com"], ["github-pulls-twin"]), {
     "describe --shipyard github-pulls-twin --json": shipyardOut([{ product: "github-pulls-twin", ...GH_HOSTS }]),
@@ -822,4 +831,9 @@ test("a boat that simulates GitHub keeps every GitHub host the simulator claims 
   }
   assert.ok(direct.includes("api.anthropic.com"));
   assert.ok(info.warnings?.some((w) => w.includes("GitHub intercepts github.com")));
+
+  // An allow-mode boat whose pack replaces the built-in list cannot reach real GitHub, so nothing is said of it.
+  fleet.config.boat.network = { replaceDefault: true, allow: ["api.example.com"] };
+  const fenced = await fleet.launch({ name: "gh-fenced", agent: "claude", sims: ["github-pulls"], network: "allow" });
+  assert.equal(fenced.warnings?.some((w) => w.includes("GitHub intercepts")), false);
 });
