@@ -9,6 +9,7 @@ import { dirname } from "node:path";
 import type { CiCheck } from "./ci.ts";
 import { expandHome } from "./env.ts";
 import { withFileLock } from "./file-lock.ts";
+import type { Assessment, RoutingDecision } from "./routing.ts";
 
 export const WORK_PATH = expandHome(process.env.FLOTILLA_WORK ?? "~/.config/flotilla/work.json");
 
@@ -90,6 +91,10 @@ export interface StateChange {
 }
 
 export interface WorkItem {
+  assessment?: Assessment;
+  initialRouting?: RoutingDecision;
+  routing?: RoutingDecision;
+  routingAttempts?: { name: string; sandboxId?: string; at: number; decision: RoutingDecision }[];
   id: string;
   /** The coordinator whose plan it is; unset for an item made by hand. */
   coordinator?: string;
@@ -136,6 +141,7 @@ export interface WorkItem {
 }
 
 export interface NewItem {
+  assessment?: Assessment;
   title: string;
   group?: string;
   goal?: string;
@@ -147,6 +153,7 @@ export interface NewItem {
 }
 
 export interface ItemChange {
+  assessment?: Assessment;
   title?: string;
   group?: string;
   goal?: string;
@@ -258,6 +265,7 @@ export class WorkStore {
       const after = n.after === undefined ? [] : this.afterOf(n.after);
       const item: WorkItem = {
         id: this.newId(),
+        ...(n.assessment ? { assessment: structuredClone(n.assessment) } : {}),
         ...(ciSandbox ? { ciSandbox } : {}),
         ...(n.coordinator ? { coordinator: n.coordinator } : {}),
         ...(n.goal?.trim() ? { goal: n.goal.trim() } : {}),
@@ -276,6 +284,32 @@ export class WorkStore {
     }
     if (made.length) this.save();
     return made;
+  }
+
+  /** Commit the checked assignment before provisioning. Another launcher
+   * may have changed the item while this process was contacting Boat. */
+  bindRouting(id: string, name: string, decision: RoutingDecision, previous?: RoutingDecision, assessment?: Assessment): void {
+    this.locked(() => {
+      const item = this.items.get(id);
+      if (!item || JSON.stringify(item.routing) !== JSON.stringify(previous) ||
+          JSON.stringify(item.assessment) !== JSON.stringify(assessment)) {
+        throw new Error(`Work item ${id} changed during launch. Check its routing and retry.`);
+      }
+      item.initialRouting ??= structuredClone(decision);
+      item.routing = structuredClone(decision);
+      (item.routingAttempts ??= []).push({ name, at: this.now(), decision: structuredClone(decision) });
+      this.save();
+    });
+  }
+
+  recordSandbox(id: string, name: string, sandboxId: string): void {
+    this.locked(() => {
+      const item = this.items.get(id);
+      const attempt = item?.routingAttempts?.findLast((a) => a.name === name && !a.sandboxId);
+      if (!attempt) return;
+      attempt.sandboxId = sandboxId;
+      this.save();
+    });
   }
 
   /**
@@ -304,6 +338,7 @@ export class WorkStore {
     if (change.group !== undefined && change.group.trim()) set("group", change.group.trim());
     if (change.goal !== undefined) set("goal", change.goal.trim());
     if (change.notes !== undefined) set("notes", change.notes.trim());
+    set("assessment", change.assessment);
     if (change.after !== undefined && JSON.stringify(item.after ?? []) !== JSON.stringify(this.afterOf(change.after, id))) set("after", this.afterOf(change.after, id));
     set("branch", change.branch);
     set("repo", change.repo);

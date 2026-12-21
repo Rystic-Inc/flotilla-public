@@ -257,6 +257,28 @@ into a `canLaunch` boat to forward onward, and pack `envFiles` remain off by
 default. The one exception is a GitHub token GitHub itself says is limited to
 the pack's repositories (see `canLaunch` below).
 
+## Boat types and routing
+
+Open **Settings → Boat types** to choose an agent preset, model, effort and optional existing account for each type. **New boat → Preview** shows the model, account and reason without starting a sandbox. Machine size still uses `--type`. Custom launches keep their existing selectors. Routing and Senior delegation both start **Off**.
+
+| Type | Default model | Assignment |
+| --- | --- | --- |
+| Senior | GPT-6.3 Astra | Documentation (including small edits), mixed code and docs, diagnosis, integration and work with missing details |
+| Worker | GPT-6.2 Sol | Low-risk implementation or a routine run with an agreed approach, owned scope, a check, no documentation edits and no open decisions |
+| Scientist | Claude Fable 5.2 | Substantive planning or deep research, with no quota |
+
+The coordinator assesses the deliverable when it records a work item. Flotilla applies deterministic rules without another model call. A raw task with no assessment defaults to Senior in Auto. Explicit model and repository instructions should be passed as custom selections. Automatic routing never interprets model requests embedded in task text.
+
+```sh
+flotilla launch docs --boat-type senior --task "Update the migration guide"
+flotilla launch design --boat-type scientist --task "Compare the proposed storage architectures"
+flotilla launch patch --boat-type auto --assessment assessment.json --task "Implement the agreed parser change"
+flotilla routing replay --input cases.json --json
+flotilla routing report
+```
+
+See [routing, delegation and evaluation](docs/boat-types.md) for the settings, rollout modes, assessment format and offline tools. Launch commands create billable sandboxes. Replay and report read local data only.
+
 ## What a boat starts with
 
 A new boat is Boat's `large` size (8 vCPU, 16 GB) unless `--type`, the page's

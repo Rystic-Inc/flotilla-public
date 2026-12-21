@@ -420,6 +420,8 @@ export function cloudHomeConfig(config: Config, input: CloudHomeConfigInput): Co
     ...(config.defaultPack ? { defaultPack: config.defaultPack } : {}),
     ...(config.defaults ? { defaults: config.defaults } : {}),
     ...(config.pushCi ? { pushCi: config.pushCi } : {}),
+    ...(config.boatTypes ? { boatTypes: config.boatTypes } : {}),
+    ...(config.routing ? { routing: config.routing } : {}),
     ...(config.autoCompactTokens !== undefined ? { autoCompactTokens: config.autoCompactTokens } : {}),
     ...(config.prices ? { prices: config.prices } : {}),
     ...(config.budget ? { budget: config.budget } : {}),

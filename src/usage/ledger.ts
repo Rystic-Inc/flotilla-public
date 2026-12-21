@@ -6,8 +6,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname } from "node:path";
 import { isPlan } from "../catalog.ts";
 import type { Config } from "../config.ts";
+import type { Handoff } from "../delegation.ts";
 import { expandHome } from "../env.ts";
 import { SIM_LABEL, parseSimLabel } from "../fleet.ts";
+import { displayRouting, type RoutingDecision } from "../routing.ts";
 import { billableUsage, estimate, vendorOf, type CostBreakdown, type PriceLimit } from "./prices.ts";
 import { isSubscriptionCredential, vendorOfCredential, type ModelUsage, type UsageCounts } from "./reader.ts";
 
@@ -32,7 +34,15 @@ export interface BoatAiDay {
   usage: ModelUsage[];
 }
 
-export interface UsageRecord {
+/** Keep the launch request with its sandbox, even after the boat stops or its name is reused. */
+interface LaunchMetadata {
+  handoffs?: Handoff[];
+  model?: string;
+  item?: string;
+  routing?: RoutingDecision;
+}
+
+export interface UsageRecord extends LaunchMetadata {
   /** A Boat sandbox id, or `coordinator:<id>:<account>` for a coordinator (`coordinator:<account>` from before there were several). */
   id: string;
   name: string;
@@ -61,7 +71,7 @@ export interface UsageRecord {
   boatAiDays?: Record<string, BoatAiDay>;
 }
 
-export interface UsageSource {
+export interface UsageSource extends LaunchMetadata {
   id: string;
   name: string;
   accounts: string[];
@@ -203,12 +213,23 @@ export function growth(prev: ModelUsage[], next: ModelUsage[]): ModelUsage[] {
   return out;
 }
 
-function mergeMeta(old: UsageRecord | undefined, source: UsageSource): Pick<UsageRecord, "id" | "name" | "accounts" | "harness" | "parent" | "coordinator" | "sims"> {
+function launchMetadata(source: LaunchMetadata): LaunchMetadata {
+  // Only the display fields belong in Usage, never the work assessment or the pinned preset.
+  return {
+    ...(source.model ? { model: source.model } : {}),
+    ...(source.item ? { item: source.item } : {}),
+    ...(source.handoffs ? { handoffs: source.handoffs } : {}),
+    ...(source.routing ? { routing: displayRouting(source.routing) } : {}),
+  };
+}
+
+function mergeMeta(old: UsageRecord | undefined, source: UsageSource): UsageSource {
   const sims = simsOf(source) ?? old?.sims;
   const parent = source.parent ?? old?.parent;
   const coordinator = source.coordinator ?? old?.coordinator;
   return {
     id: source.id,
+    ...launchMetadata(source),
     name: source.name || old?.name || source.id,
     accounts: source.accounts.length ? [...source.accounts] : [...(old?.accounts ?? [])],
     harness: source.harness || old?.harness || "claude",
@@ -243,6 +264,13 @@ export class Ledger {
 
   get(id: string): UsageRecord | undefined {
     return this.records.get(id);
+  }
+
+  recordHandoffs(id: string, handoffs: Handoff[]): void {
+    const record = this.records.get(id);
+    if (!record) return;
+    record.handoffs = handoffs;
+    this.save();
   }
 
   all(): UsageRecord[] {
@@ -390,7 +418,7 @@ export interface AccountSummary extends Totals {
   proxied: boolean;
 }
 
-export interface BoatSummary extends Totals, BoatCosts {
+export interface BoatSummary extends Totals, BoatCosts, LaunchMetadata {
   id: string;
   name: string;
   accounts: string[];
@@ -559,6 +587,7 @@ export function summarize(records: UsageRecord[], config: Pick<Config, "accounts
       ...zero(),
       ...zeroBoat(),
       id: r.id,
+      ...launchMetadata(r),
       name: r.name,
       accounts: r.accounts,
       harness: r.harness,
