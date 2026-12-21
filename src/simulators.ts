@@ -11,6 +11,8 @@ export const FLOTILLA_SIMS_LABEL = "flotilla.sims";
 export const RYSTIC_STACK_FILE = ".flotilla/rystic.yaml";
 export const RYSTIC_SIMS_STATE_FILE = ".flotilla/sims.json";
 export const RYSTIC_SIMS_ENV_FILE = ".flotilla/sims-env.sh";
+/** Names the simulators whose claimed hosts the boat could not read; empty when it read them all. */
+export const NO_PROXY_WARNING_FILE = ".flotilla/noproxy-warning";
 export const RYSTIC_PROJECT = "flotilla";
 
 /** Defaults from the headless Linux CLI contract. */
@@ -277,22 +279,31 @@ export function simulatedBoatHosts(sims: readonly string[], hosts: readonly stri
   return warnings;
 }
 
-// Run on the boat: drops each direct host that a chosen simulator's `rystic describe` claims, then appends the rest to NO_PROXY.
+// Run on the boat: reads each chosen simulator's claimed hosts from the CLI's gateway catalog (`describe --shipyard`,
+// else plain `describe` on an older CLI), drops the direct hosts they cover, appends the rest to NO_PROXY, and names
+// in the warning file each simulator whose claims it could not read.
 const NO_PROXY_JS = [
   "const {execFileSync}=require('child_process'),fs=require('fs');",
-  "const [file,list,...products]=process.argv.slice(1);",
-  "const claimed=[];",
-  "for(const p of products){try{const t=JSON.parse(execFileSync('rystic',['describe',p,'--json'],{encoding:'utf8',stdio:['ignore','pipe','ignore']})).data.twins[0];claimed.push(...(t.service_hosts||[]),...(t.route_hosts||[]));}catch{}}",
+  "const [file,list,warnFile,...products]=process.argv.slice(1);",
+  "const run=(args)=>{let out;try{out=execFileSync('rystic',args,{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:60000,maxBuffer:64<<20});}catch(e){out=e.stdout;}try{return JSON.parse(String(out||'')).data;}catch{return null;}};",
+  "const hostsOf=(r)=>[...(r.service_hosts||[]),...(r.route_hosts||[]),...(r.shared_hosts||[]),...((r.regional_hosts&&r.regional_hosts.hosts)||[])];",
+  "const sy=run(['describe','--shipyard',...products,'--json']);",
+  "const reports=sy&&Array.isArray(sy.shipyard)?sy.shipyard:[];",
+  "const claimed=[],unread=[];",
+  "for(const p of products){let r=reports.find((x)=>x&&x.product===p);if(!r){const d=run(['describe',p,'--json']);r=d&&Array.isArray(d.twins)?d.twins[0]:null;}",
+  "if(r&&(Array.isArray(r.service_hosts)||Array.isArray(r.route_hosts)))claimed.push(...hostsOf(r));else unread.push(p);}",
   "const bare=(h)=>String(h).toLowerCase().replace(/^\\*?\\./,'');",
   "const over=(a,b)=>{a=bare(a);b=bare(b);return a===b||a.endsWith('.'+b)||b.endsWith('.'+a);};",
   "const keep=list.split(',').filter((h)=>h&&!claimed.some((c)=>over(h,c)));",
   "if(keep.length){const s=keep.join(',');fs.appendFileSync(file,['NO_PROXY','no_proxy'].map((v)=>'export '+v+'=\"${'+v+':+$'+v+',}'+s+'\"\\n').join(''));}",
+  "fs.writeFileSync(warnFile,unread.length?'could not read the hosts '+unread.join(', ')+' claim from rystic describe, so NO_PROXY may let some of them skip the simulator\\n':'');",
 ].join("");
 
 /** The shell line that keeps the boat's direct hosts, less what `products` claim, off the gateway through NO_PROXY in the simulators' env file. */
 export function noProxyScript(direct: readonly string[], products: readonly string[]): string {
   if (!direct.length) return "";
-  return `node -e ${shellQuote(NO_PROXY_JS)} "$HOME/${RYSTIC_SIMS_ENV_FILE}" ${shellQuote(direct.join(","))} ${products.map(shellQuote).join(" ")}`.trimEnd();
+  const args = [`"$HOME/${RYSTIC_SIMS_ENV_FILE}"`, shellQuote(direct.join(",")), `"$HOME/${NO_PROXY_WARNING_FILE}"`, ...products.map(shellQuote)];
+  return `node -e ${shellQuote(NO_PROXY_JS)} ${args.join(" ")}`;
 }
 
 /** Generates `~/.flotilla/rystic.yaml` for the chosen simulators. */
@@ -427,6 +438,8 @@ export function mcpConfigScript(harness: string): string {
 export function startSimulatorsScript(sims: readonly string[], harness: string, envFile: string, sourceEnv: string, cfg?: RysticConfig, direct: readonly string[] = []): string {
   const specs = normalizeSims(sims).map((id) => findSimulator(id)!);
   const intercepts = specs.some((s) => s.intercept);
+  // Reported only once the shells and MCP are set up, so a warning never leaves the boat half-wired.
+  const warnUnread = intercepts && direct.length ? [`[ ! -s "$HOME/${NO_PROXY_WARNING_FILE}" ] || { cat "$HOME/${NO_PROXY_WARNING_FILE}" >&2; exit 3; }`] : [];
   return [
     "set -e",
     pullSimulatorsScript(sims, cfg),
@@ -443,6 +456,7 @@ export function startSimulatorsScript(sims: readonly string[], harness: string, 
         ]
       : []),
     mcpConfigScript(harness),
+    ...warnUnread,
   ].join("\n");
 }
 

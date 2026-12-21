@@ -1103,8 +1103,11 @@ resolves only allowed names.
   unless that simulator runs. So the boat's `NO_PROXY` names the hosts it reaches
   for real (its allow-list: the built-in list above, GitHub included, and its
   accounts', harness and allowed hosts) minus any host a chosen simulator claims,
-  as `rystic describe` lists them on the boat. Choosing the GitHub simulator
-  sends the boat's own `git` and `gh` to it, and the launch warns.
+  as the boat's CLI lists them (`rystic describe --shipyard`, regional hosts
+  included). The launch warns when it cannot read a simulator's claims, and,
+  by flotilla's own shorter list of each simulator's hosts, when a chosen
+  simulator claims one of the boat's own hosts: choosing the GitHub simulator
+  sends the boat's own `git` and `gh` to it.
 
 **A default boat cannot reach:**
 

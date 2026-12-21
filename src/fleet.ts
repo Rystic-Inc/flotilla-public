@@ -107,9 +107,6 @@ export const LAUNCH_KEY_ACTIONS = [
   "snapshot.read",
 ] as const;
 
-/** GitHub's hosts, which a boat reaches for git, gh and its pull requests. */
-export const GITHUB_HOSTS: readonly string[] = ["github.com", "api.github.com", "*.githubusercontent.com"];
-
 /** Built-in outbound allow-list: model APIs, GitHub, and package registries. */
 export const DEFAULT_NETWORK_ALLOW: readonly string[] = [
   // Model APIs (proxied keys route via Boat automatically; non-proxied keys such as Gemini reach these directly)
@@ -122,7 +119,10 @@ export const DEFAULT_NETWORK_ALLOW: readonly string[] = [
   "api.x.ai",
   "api.mistral.ai",
   "api.deepseek.com",
-  ...GITHUB_HOSTS,
+  // GitHub
+  "github.com",
+  "api.github.com",
+  "*.githubusercontent.com",
   // Package registries and Ubuntu/Debian mirrors
   "*.npmjs.org",
   "pypi.org",
@@ -461,6 +461,19 @@ export function resolveNetworkPolicy(
 ): NetworkPolicy {
   const mode = opts?.network ?? pack?.network?.mode ?? config.boat.network?.mode ?? "allow";
   if (mode === "open" || mode === "deny") return { mode };
+  const allow = networkAllowList(config, pack, opts, extraHosts);
+  if (!allow.length) throw new Error("network allow-list cannot be empty; use network mode 'deny' to block all outbound traffic");
+  if (allow.length > MAX_NETWORK_ALLOW) throw new Error(`network allow-list has ${allow.length} entries, exceeding Boat's limit of ${MAX_NETWORK_ALLOW}`);
+  return { mode: "allow", allow };
+}
+
+/** The hosts a launch allows, normalized and deduplicated, whatever its network mode and with no size limit. */
+export function networkAllowList(
+  config: Pick<Config, "boat"> & Partial<Pick<Config, "networkAllow">>,
+  pack?: Pack,
+  opts?: Pick<LaunchOptions, "networkAllow">,
+  extraHosts: string[] = [],
+): string[] {
   const replaceDefault = Boolean(pack?.network?.replaceDefault ?? config.boat.network?.replaceDefault);
   const raw = [
     ...(replaceDefault ? [] : defaultNetworkAllow()),
@@ -472,10 +485,7 @@ export function resolveNetworkPolicy(
     ...(opts?.networkAllow ?? []),
     ...extraHosts,
   ];
-  const allow = [...new Set(raw.map(normalizeAllowEntry).filter((x): x is string => Boolean(x)))];
-  if (!allow.length) throw new Error("network allow-list cannot be empty; use network mode 'deny' to block all outbound traffic");
-  if (allow.length > MAX_NETWORK_ALLOW) throw new Error(`network allow-list has ${allow.length} entries, exceeding Boat's limit of ${MAX_NETWORK_ALLOW}`);
-  return { mode: "allow", allow };
+  return [...new Set(raw.map(normalizeAllowEntry).filter((x): x is string => Boolean(x)))];
 }
 
 /** The hosts a policy allows beyond flotilla's built-in list: what a pack, an account, the harness or the launch added. */
@@ -1540,7 +1550,6 @@ export class Fleet {
     const warnings = attached.warning ? [attached.warning] : [];
     if (sims.length) {
       warnings.push(...modelVendorConflicts(sims, accounts.map((a) => this.config.accounts[a])));
-      warnings.push(...simulatedBoatHosts(sims, [...GITHUB_HOSTS, ...hostsOfAccounts(accounts, this.config)]));
       warnings.push(
         `Rystic API key (RYSTIC_TOKEN) is passed directly to ${opts.name} because Boat's custom API proxy covers a single host while rystic calls both www.rystic.ai and lease.rystic.ai; boats launched without simulators do not receive it`,
       );
@@ -1552,6 +1561,9 @@ export class Fleet {
     if (sims.length) attachHosts.push(...simulatorHosts(this.config.rystic));
     const explicitNetwork = opts.network ?? pack?.network?.mode ?? this.config.boat.network?.mode;
     const childNetwork = resolveNetworkPolicy(this.config, pack, opts, attachHosts);
+    // The hosts the boat reaches for real, which a simulator's gateway must not refuse.
+    const reached = sims.length ? (childNetwork.mode === "allow" ? (childNetwork.allow ?? []) : networkAllowList(this.config, pack, opts, attachHosts)) : [];
+    if (sims.length) warnings.push(...simulatedBoatHosts(sims, reached));
     // Boat binds `allow`/`deny` sandboxes to their own sandbox ID (`403 sandbox_bound`),
     // which prevents a `canLaunch` boat from calling `POST /sandboxes` with its launch key.
     // Unless the caller explicitly asked for allow/deny on the launching boat, keep the
@@ -1806,13 +1818,6 @@ export class Fleet {
       if (shellEnv) await step("setting the pack's keys in the boat's shells", SOURCE_ENV, 60);
       if (kit && forward?.files.length) await step("closing the env files it passes on to other users", `chmod -R go-rwx ~/${FORWARDED_ENV_DIR}`, 60);
       if (sims.length) {
-        // The hosts the boat reaches for real: its allow-list, or the one `allow` would give it when its network is open.
-        let reached: string[];
-        try {
-          reached = (childNetwork.mode === "allow" ? childNetwork : resolveNetworkPolicy(this.config, pack, { network: "allow", networkAllow: opts.networkAllow }, attachHosts)).allow ?? [];
-        } catch {
-          reached = [...DEFAULT_NETWORK_ALLOW, ...attachHosts];
-        }
         const direct = boatDirectHosts(sims, reached);
         await step("starting Rystic simulators", startSimulatorsScript(sims, harness, BOAT_ENV_FILE, SOURCE_ENV, this.config.rystic, direct), 600);
       }
