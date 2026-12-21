@@ -1098,7 +1098,12 @@ resolves only allowed names.
   API proxy binds one host per secret while `rystic` sends `RYSTIC_TOKEN` to
   both `www.rystic.ai` and `lease.rystic.ai`, your Rystic API key is passed
   directly to boats launched with simulators (with a warning) and is never
-  placed on boats launched without them.
+  placed on boats launched without them. Such a boat's shells send HTTPS
+  through the Rystic gateway, which refuses any host a Rystic simulator claims
+  unless that simulator runs. So the boat's `NO_PROXY` names the hosts it reaches
+  for real (the built-in list above and its accounts' hosts, GitHub included)
+  minus any host a chosen simulator claims. Choosing the GitHub simulator sends
+  the boat's own `git` and `gh` to it, and the launch warns.
 
 **A default boat cannot reach:**
 

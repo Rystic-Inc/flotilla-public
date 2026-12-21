@@ -23,12 +23,14 @@ import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
 import {
   FLOTILLA_SIMS_LABEL,
   RYSTIC_STACK_FILE,
+  boatDirectHosts,
   dashboardUrl,
   findRysticAccount,
   isRysticEnabled,
   modelVendorConflicts,
   normalizeSims,
   parseRunningSimulators,
+  simulatedBoatHosts,
   simulatorHosts,
   simulatorRules,
   stackFileYaml,
@@ -105,6 +107,9 @@ export const LAUNCH_KEY_ACTIONS = [
   "snapshot.read",
 ] as const;
 
+/** GitHub's hosts, which a boat reaches for git, gh and its pull requests. */
+export const GITHUB_HOSTS: readonly string[] = ["github.com", "api.github.com", "*.githubusercontent.com"];
+
 /** Built-in outbound allow-list: model APIs, GitHub, and package registries. */
 export const DEFAULT_NETWORK_ALLOW: readonly string[] = [
   // Model APIs (proxied keys route via Boat automatically; non-proxied keys such as Gemini reach these directly)
@@ -117,10 +122,7 @@ export const DEFAULT_NETWORK_ALLOW: readonly string[] = [
   "api.x.ai",
   "api.mistral.ai",
   "api.deepseek.com",
-  // GitHub
-  "github.com",
-  "api.github.com",
-  "*.githubusercontent.com",
+  ...GITHUB_HOSTS,
   // Package registries and Ubuntu/Debian mirrors
   "*.npmjs.org",
   "pypi.org",
@@ -1538,6 +1540,7 @@ export class Fleet {
     const warnings = attached.warning ? [attached.warning] : [];
     if (sims.length) {
       warnings.push(...modelVendorConflicts(sims, accounts.map((a) => this.config.accounts[a])));
+      warnings.push(...simulatedBoatHosts(sims, [...GITHUB_HOSTS, ...hostsOfAccounts(accounts, this.config)]));
       warnings.push(
         `Rystic API key (RYSTIC_TOKEN) is passed directly to ${opts.name} because Boat's custom API proxy covers a single host while rystic calls both www.rystic.ai and lease.rystic.ai; boats launched without simulators do not receive it`,
       );
@@ -1802,7 +1805,10 @@ export class Fleet {
       };
       if (shellEnv) await step("setting the pack's keys in the boat's shells", SOURCE_ENV, 60);
       if (kit && forward?.files.length) await step("closing the env files it passes on to other users", `chmod -R go-rwx ~/${FORWARDED_ENV_DIR}`, 60);
-      if (sims.length) await step("starting Rystic simulators", startSimulatorsScript(sims, harness, BOAT_ENV_FILE, SOURCE_ENV, this.config.rystic), 600);
+      if (sims.length) {
+        const direct = boatDirectHosts(sims, [...DEFAULT_NETWORK_ALLOW, ...hostsOfAccounts(accounts, this.config)]);
+        await step("starting Rystic simulators", startSimulatorsScript(sims, harness, BOAT_ENV_FILE, SOURCE_ENV, this.config.rystic, direct), 600);
+      }
       if (github) await step("signing git in to GitHub", GIT_SETUP, 120);
       if (pack?.repos?.length) await step("getting the repositories", reposScript(pack), 1500);
       if (pack?.setup) await step(`pack ${packName}'s setup`, pack.setup, 1500);

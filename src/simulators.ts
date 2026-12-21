@@ -227,6 +227,62 @@ export function modelVendorConflicts(sims: readonly string[], accounts: readonly
 
 const shellQuote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 
+/** A host as a NO_PROXY entry (`*.example.com` becomes `.example.com`), or undefined when it is not a plain host name. */
+function noProxyEntry(host: string): string | undefined {
+  const entry = host.trim().toLowerCase().replace(/^\*\./, ".");
+  return /^\.?[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(entry) ? entry : undefined;
+}
+
+/** Whether two hosts (or `.suffix` entries) name the same host, or one sits under the other. */
+function overlaps(a: string, b: string): boolean {
+  const x = a.replace(/^\./, "");
+  const y = b.replace(/^\./, "");
+  return x === y || x.endsWith(`.${y}`) || y.endsWith(`.${x}`);
+}
+
+const interceptSpecs = (sims: readonly string[]) =>
+  normalizeSims(sims)
+    .map((id) => findSimulator(id)!)
+    .filter((s) => s.intercept);
+
+const hostEntries = (hosts: readonly string[]) => [...new Set(hosts.map(noProxyEntry).filter((h): h is string => Boolean(h)))];
+
+/**
+ * The NO_PROXY entries for the hosts a boat must reach for real (GitHub, its
+ * model and account hosts). The Rystic gateway refuses any host a simulator
+ * claims unless that simulator runs, so these skip it; a host a chosen
+ * simulator claims stays on the gateway.
+ */
+export function boatDirectHosts(sims: readonly string[], hosts: readonly string[]): string[] {
+  const specs = interceptSpecs(sims);
+  if (!specs.length) return [];
+  const claimed = specs.flatMap((s) => s.hosts);
+  return hostEntries(hosts).filter((h) => !claimed.some((c) => overlaps(h, c)));
+}
+
+/** Warnings when a chosen simulator claims a host the boat itself reaches for real, such as GitHub for git and gh. */
+export function simulatedBoatHosts(sims: readonly string[], hosts: readonly string[]): string[] {
+  const entries = hostEntries(hosts);
+  const warnings: string[] = [];
+  for (const spec of interceptSpecs(sims)) {
+    if (spec.modelVendor) continue;
+    const taken = entries.filter((h) => spec.hosts.some((c) => overlaps(h, c)));
+    if (taken.length) {
+      warnings.push(`simulator ${spec.label} intercepts ${taken.join(", ")}, so this boat's own calls there (git and gh included) reach the simulator, not the real service`);
+    }
+  }
+  return warnings;
+}
+
+/** Shell lines that append the boat's direct hosts to NO_PROXY in the simulators' env file. */
+export function noProxyScript(direct: readonly string[]): string {
+  if (!direct.length) return "";
+  const list = direct.join(",");
+  return ["NO_PROXY", "no_proxy"]
+    .map((v) => `printf '%s\\n' ${shellQuote(`export ${v}="\${${v}:+$${v},}${list}"`)} >> "$HOME/${RYSTIC_SIMS_ENV_FILE}"`)
+    .join("\n");
+}
+
 /** Generates `~/.flotilla/rystic.yaml` for the chosen simulators. */
 export function stackFileYaml(sims: readonly string[], runner: "native" | "docker" = "native"): string {
   const specs = normalizeSims(sims).map((id) => findSimulator(id)!);
@@ -353,10 +409,10 @@ export function mcpConfigScript(harness: string): string {
 /**
  * Full boat startup script for simulators: installs the rystic CLI if missing,
  * pulls any missing simulator binaries, starts the stack with `rystic up`,
- * captures `rystic env` into `~/.flotilla/env.sh`, and registers `rystic mcp`
- * for the boat's harness.
+ * captures `rystic env` into `~/.flotilla/env.sh` with `direct` hosts kept off
+ * the gateway, and registers `rystic mcp` for the boat's harness.
  */
-export function startSimulatorsScript(sims: readonly string[], harness: string, envFile: string, sourceEnv: string, cfg?: RysticConfig): string {
+export function startSimulatorsScript(sims: readonly string[], harness: string, envFile: string, sourceEnv: string, cfg?: RysticConfig, direct: readonly string[] = []): string {
   const specs = normalizeSims(sims).map((id) => findSimulator(id)!);
   const intercepts = specs.some((s) => s.intercept);
   return [
@@ -368,6 +424,7 @@ export function startSimulatorsScript(sims: readonly string[], harness: string, 
       ? [
           `rystic env --project ${RYSTIC_PROJECT} > "$HOME/${RYSTIC_SIMS_ENV_FILE}"`,
           `chmod 600 "$HOME/${RYSTIC_SIMS_ENV_FILE}"`,
+          ...(direct.length ? [noProxyScript(direct)] : []),
           `touch "$HOME/${envFile}"`,
           `grep -qs '${RYSTIC_SIMS_ENV_FILE}' "$HOME/${envFile}" || printf '\\n[ -r "$HOME/${RYSTIC_SIMS_ENV_FILE}" ] && . "$HOME/${RYSTIC_SIMS_ENV_FILE}"\\n' >> "$HOME/${envFile}"`,
           sourceEnv,

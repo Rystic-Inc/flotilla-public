@@ -37,14 +37,18 @@ import {
   findSimulator,
   installRysticScript,
   isRysticEnabled,
+  boatDirectHosts,
   mcpConfigScript,
   modelVendorConflicts,
+  noProxyScript,
+  simulatedBoatHosts,
   normalizeSims,
   parseRunningSimulators,
   simulatorCatalog,
   simulatorHosts,
   simulatorRules,
   stackFileYaml,
+  startSimulatorsScript,
 } from "../src/simulators.ts";
 import { fleetTools, fleetToolsFor } from "../src/tools.ts";
 import { serveUi } from "../src/ui/server.ts";
@@ -636,4 +640,59 @@ test("when Rystic is on, coordinator tools and UI routes expose simulators, laun
 
 test("simulatorRules returns empty string when no simulators are chosen", () => {
   assert.equal(simulatorRules([]), "");
+});
+
+test("a boat's own hosts stay off the simulator gateway unless a chosen simulator claims them", () => {
+  const hosts = ["github.com", "api.github.com", "*.githubusercontent.com", "api.openai.com", "api.linear.app", "github.com"];
+  assert.deepEqual(boatDirectHosts(["clerk"], hosts), ["github.com", "api.github.com", ".githubusercontent.com", "api.openai.com", "api.linear.app"]);
+  assert.deepEqual(boatDirectHosts(["github-pulls", "linear"], hosts), [".githubusercontent.com", "api.openai.com"]);
+  assert.deepEqual(boatDirectHosts([], hosts), []);
+
+  assert.deepEqual(simulatedBoatHosts(["clerk"], hosts), []);
+  const warnings = simulatedBoatHosts(["github", "stripe"], hosts);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /GitHub intercepts github\.com, api\.github\.com/);
+});
+
+test("the simulator start script adds the boat's direct hosts to NO_PROXY in the shell env it writes", () => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-noproxy-"));
+  mkdirSync(join(home, ".flotilla"));
+  const envFile = join(home, ".flotilla", "sims-env.sh");
+  writeFileSync(envFile, "export NO_PROXY=localhost,127.0.0.1,::1\nexport no_proxy=localhost,127.0.0.1,::1\n");
+  const snippet = noProxyScript(["github.com", ".githubusercontent.com"]);
+  const out = execFileSync("bash", ["-c", `${snippet}\n. "$HOME/.flotilla/sims-env.sh"; echo "$NO_PROXY|$no_proxy"`], { env: { PATH: process.env.PATH, HOME: home }, encoding: "utf8" });
+  const want = "localhost,127.0.0.1,::1,github.com,.githubusercontent.com";
+  assert.equal(out.trim(), `${want}|${want}`);
+  assert.equal(noProxyScript([]), "");
+
+  const script = startSimulatorsScript(["clerk"], "codex", BOAT_ENV_FILE, SOURCE_ENV, undefined, ["github.com"]);
+  const lines = script.split("\n");
+  const envAt = lines.findIndex((l) => l.startsWith("rystic env --project flotilla"));
+  const addAt = lines.findIndex((l) => l.includes("NO_PROXY") && l.includes("github.com"));
+  assert.ok(envAt >= 0 && addAt > envAt, "NO_PROXY is extended after rystic env writes the file");
+  assert.ok(script.lastIndexOf(SOURCE_ENV) > script.indexOf(lines[addAt]), "the boat's shells read the extended file");
+});
+
+test("a boat launched with simulators keeps GitHub and its accounts' hosts off the gateway", async () => {
+  const config = configWithRystic("me-");
+  config.accounts.linear = { vendor: "linear", env: { LINEAR_API_KEY: { fromEnv: "LINEAR_API_KEY" } } };
+  const { fake, fleet } = makeFleet(config, { ANTHROPIC_API_KEY: "sk-ant", RYSTIC_TOKEN: "rys_byok_key", LINEAR_API_KEY: "lin_k" });
+  const info = await fleet.launch({ name: "clerk-sim", agent: "claude", accounts: ["anthropic", "linear"], sims: ["clerk"] });
+  const ran = scripts(fake.calls).join("\n");
+  const add = ran.split("\n").find((l) => l.includes("NO_PROXY") && l.includes("sims-env.sh"));
+  assert.ok(add, "the start script extends NO_PROXY");
+  for (const host of ["github.com", "api.github.com", ".githubusercontent.com", "api.anthropic.com", "api.linear.app"]) {
+    assert.ok(add!.includes(host), `${host} goes direct`);
+  }
+  assert.equal(info.warnings?.some((w) => w.includes("intercepts github.com")), false);
+});
+
+test("a boat that simulates GitHub routes github.com to the simulator and says so", async () => {
+  const { fake, fleet } = makeFleet(configWithRystic("me-"), { ANTHROPIC_API_KEY: "sk-ant", RYSTIC_TOKEN: "rys_byok_key" });
+  const info = await fleet.launch({ name: "gh-sim", agent: "claude", sims: ["github-pulls"] });
+  const add = scripts(fake.calls).join("\n").split("\n").find((l) => l.includes("NO_PROXY") && l.includes("sims-env.sh"))!;
+  assert.ok(add.includes(".githubusercontent.com"));
+  assert.equal(/[,}]github\.com[,"]/.test(add), false);
+  assert.equal(add.includes("api.github.com"), false);
+  assert.ok(info.warnings?.some((w) => w.includes("GitHub intercepts github.com")));
 });
