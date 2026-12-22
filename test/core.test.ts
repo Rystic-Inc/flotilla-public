@@ -101,6 +101,7 @@ function fakeBoat() {
       return json(200, { events: events ?? [{ id: "e", type: "prompt", taskId: "p1", timestamp: 1, data: { prompt: "x", status: "failed", error: "No API key found for anthropic." } }] });
     }
     // A long script's exit code is polled for; any other command is answered at once.
+    if (m && m[2] === "/commands" && body.command.includes("FLOTILLA_ACTIVITY")) return json(200, { exitCode: 0, stdout: "3:30:3:100 4:40:4:100\n", stderr: "" });
     if (m && m[2] === "/commands") return json(200, { exitCode: 0, stdout: body.command.startsWith("cat ~/.flotilla/step.exit") ? `${scriptExit}\nlast line of output\n` : "1.5.19\n", stderr: "" });
     if (m && m[2] === "/prompt") return json(202, { promptId: "p1", conversationId: body.conversationId ?? "c-new", status: "queued" });
     if (m && m[2] === "/steer") {
@@ -326,6 +327,17 @@ test("Claude workers merge the compact window and cache lifetimes into existing 
       CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "1h",
     },
   });
+});
+
+test("legacy compaction still forwards a small Claude window and ignores invalid counts", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-claude-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  await configureWorker(home, "claude", undefined, 80_000);
+  assert.equal(JSON.parse(readFileSync(join(home, ".claude/settings.json"), "utf8")).env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "80000");
+  const { fake, fleet: f } = fleet();
+  f.config.autoCompactTokens = -1;
+  await f.launch({ name: "worker", agent: "codex" });
+  assert.equal(fake.calls.some(c => c.path.endsWith("/commands")), false);
 });
 
 test("zero disables compaction and cache setup, including on launches from a cloud home or another boat", async () => {
@@ -1134,13 +1146,14 @@ test("live limits do not restart on a failed write or hide a failed stop", async
   }
 });
 
-test("live limits serialize the idle check and stop with prompts through the same fleet", async () => {
+test("live limits serialize the idle check and stop with prompts through other fleet instances", async () => {
   const { fake, fleet: f } = fleet();
+  const peer = fleet(fake).fleet;
   await f.launch({ name: "live", agent: "codex", task: "start" });
   let concurrent: Promise<unknown> | undefined;
   fake.calls.length = 0;
   f.boat.conversations = async () => {
-    concurrent ??= f.prompt("live", "next", { checked: true });
+    concurrent ??= peer.prompt("live", "next", { checked: true });
     return [{ id: "c-new", running: false, prompts: 1 }];
   };
   await f.setCompaction("live", { hardCompactTokens: 350_000 });
@@ -1176,7 +1189,11 @@ test("Codex compaction reload selects only Boat app-servers with config before o
     mkdirSync(dir);
     writeFileSync(join(dir, "cmdline"), args.join("\0") + "\0");
     writeFileSync(join(dir, "comm"), args[0].split("/").at(-1)!);
-    writeFileSync(join(dir, "stat"), `${id} (codex) S ${parent}`);
+    writeFileSync(join(dir, "stat"), [id, "(codex)", "S", parent, ...Array(17).fill(0), id * 10].join(" "));
+    const stdin = join(dir, "task", String(id));
+    mkdirSync(stdin, { recursive: true });
+    writeFileSync(join(stdin, "comm"), "app-server-stdi\n");
+    writeFileSync(join(stdin, "io"), "rchar: 100\nwchar: 60\n");
   };
   proc(1, 0, ["ascii-agents-server"]);
   proc(2, 0, ["bash"]);
@@ -1187,14 +1204,26 @@ test("Codex compaction reload selects only Boat app-servers with config before o
   // Fake both /proc and the signal API, including on hosts without pidfds.
   const code = script.slice(script.indexOf("\n") + 1, script.lastIndexOf("\n")).replace('Path("/proc")', 'Path(".")');
   assert.doesNotMatch(code, /\/proc/);
-  const got = execFileSync("python3", ["-I", "-c", `
+  const reload = () => execFileSync("python3", ["-I", "-c", `
 import os, signal, select
 os.pidfd_open = lambda pid: pid
 os.close = lambda fd: None
 signal.pidfd_send_signal = lambda fd, sig: print(fd, int(sig))
 select.poll = lambda: type("Poll", (), {"register": lambda *a: None, "poll": lambda *a: [1]})()
-${code}`], { cwd: home, encoding: "utf8" });
-  assert.deepEqual(got.trim().split("\n").sort(), ["3 15", "4 15"]);
+${code}`], { cwd: home, encoding: "utf8", stdio: "pipe" });
+  assert.deepEqual(reload().trim().split("\n").sort(), ["3 15", "4 15"]);
+  // A prompt from a different client reached a server after Boat reported idle.
+  const stdin = join(home, "3/task/3");
+  writeFileSync(join(stdin, "io"), "rchar: 101\n");
+  const refused = (e: any) => e.status !== 0 && e.stdout === "";
+  assert.throws(reload, refused);
+  writeFileSync(join(stdin, "comm"), "unknown\n");
+  assert.throws(reload, refused);
+  const first: string = fake.calls.filter(c => c.path.endsWith("/commands")).at(-2)!.body.command;
+  const snapshot = first.slice(first.indexOf("python3 -I - <<'FLOTILLA_ACTIVITY'")).replace('Path("/proc")', 'Path(".")');
+  assert.doesNotMatch(snapshot, /sudo|\/proc|SIGTERM/);
+  writeFileSync(join(stdin, "comm"), "app-server-stdi\n");
+  assert.equal(execFileSync("bash", ["-ec", snapshot], { cwd: home, encoding: "utf8" }).trim(), "3:30:3:101 4:40:4:100");
 });
 
 test("Claude rejects explicit compaction windows below the harness minimum, but legacy zero remains an opt-out", async () => {

@@ -199,9 +199,10 @@ target can trigger compaction first.
 **Claude Code** has no equivalent target for the end of a turn. Flotilla
 uses only the hard limit for
 [`CLAUDE_CODE_AUTO_COMPACT_WINDOW`](https://code.claude.com/docs/en/env-vars)
-(at least 100,000 tokens) and requests a one-hour prompt cache for Claude
-and its subagents. The local coordinator keeps values already set in its
-environment. Other harnesses are unchanged.
+and requests a one-hour prompt cache for Claude and its subagents. Set
+at least 100,000 tokens for Claude. Smaller legacy values are still passed
+through, but Claude may ignore them. The local coordinator keeps values
+already set in its environment. Other harnesses are unchanged.
 
 Set overrides in **New boat → More options**, with the CLI, or with
 `turn_end_compact_tokens` and `hard_compact_tokens` in `fleet_launch`,
@@ -219,11 +220,13 @@ use `flotilla compaction` (also with `--remote`) or
 `POST /api/boats/<name>/compaction` with the same fields. Supply one or
 both positive counts; omitted settings stay as they are. The command checks
 all conversations before writing and again before stopping Boat's Codex
-app-server. The next prompt starts it again with the same conversation.
-If another client starts a turn during the write, the limits can be saved
-without a restart; repeat the command between turns. Avoid sending a prompt
-from another client during the update. Claude Code gets a settings edit
-without a restart.
+app-server. On Boat's Linux images, it also checks the server's stdin
+reader for new input across the last idle check. If the server changed
+or received input, the limits may be saved without a restart; repeat the
+command between turns. The next prompt starts a stopped server again with
+the same conversation. Avoid sending prompts from another client during the
+update: Boat has no atomic check-and-stop operation. Claude Code gets a
+settings edit without a restart.
 
 Which models exist, and which kind of account each needs, comes from Boat's
 live list (`https://boat.dev/api/provider-models`), saved on this machine for

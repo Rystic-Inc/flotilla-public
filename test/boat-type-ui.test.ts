@@ -237,3 +237,28 @@ test("compaction overrides pass through the launch API and invalid previews fail
   assert.equal(launched[0].turnEndCompactTokens, 200000);
   assert.equal(launched[0].hardCompactTokens, 350000);
 });
+
+test("compaction overrides are visible in collapsed options and reset only after an accepted launch", async () => {
+  const page = readFileSync(new URL("../src/ui/index.html", import.meta.url), "utf8");
+  const summary = page.slice(page.indexOf("function showMoreSummary()"), page.indexOf('$("more").addEventListener("change", showMoreSummary)'));
+  const submit = page.slice(page.indexOf('$("launch").onsubmit ='), page.indexOf('$("refresh").onclick = loadBoats'));
+  const fields: Record<string, any> = {};
+  const field = (id: string) => fields[id] ??= { value: "" };
+  field("turnEndCompact").value = "0";
+  field("hardCompact").value = "350000";
+  const noop = () => {};
+  let accept = false;
+  runInNewContext(summary + submit + "showMoreSummary()", {
+    $: field, coordOf: noop, updateLaunchCoordTitle: noop, launchRequest: () => ({}), awaited: new Set(), reveal: new Set(),
+    launchBoat: () => accept && { boat: "new", accounts: [] }, loadBoats: noop, closeLaunch: noop, showLaunchError: noop,
+    fillOptions: noop, fillModelDeps: noop, note: noop,
+  });
+  await field("launch").onsubmit({ preventDefault: noop });
+  assert.equal(field("turnEndCompact").value, "0");
+  assert.equal(field("hardCompact").value, "350000");
+  accept = true;
+  await field("launch").onsubmit({ preventDefault: noop });
+  assert.equal(field("turnEndCompact").value, "");
+  assert.equal(field("hardCompact").value, "");
+  assert.match(field("moreSummary").textContent, /turn.end 0.*hard 350000/i);
+});

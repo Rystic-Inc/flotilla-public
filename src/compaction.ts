@@ -27,11 +27,19 @@ function tokens(value: number, field: string): number {
   return value;
 }
 
-function limits(config: Config, overrides: CompactionOptions = {}) {
-  const { autoCompactTokens: legacy } = config;
+function checkWindow(hard: number | undefined) {
+  if (hard && hard < 100_000) throw new Error("Claude Code requires a compaction window of at least 100000 tokens");
+}
+
+function limits(config: Config, harness: string, overrides: CompactionOptions = {}) {
+  // Old configs treated invalid counts as zero and forwarded even small windows to Claude.
+  const old = config.autoCompactTokens;
+  const legacy = old === undefined ? undefined : Number.isSafeInteger(old) && old > 0 ? old : 0;
+  const hard = overrides.hardCompactTokens ?? config.hardCompactTokens;
+  if (harness === "claude") checkWindow(hard);
   return {
     turnEndCompactTokens: tokens(overrides.turnEndCompactTokens ?? config.turnEndCompactTokens ?? legacy ?? 315_000, "turnEndCompactTokens"),
-    hardCompactTokens: tokens(overrides.hardCompactTokens ?? config.hardCompactTokens ?? legacy ?? 400_000, "hardCompactTokens"),
+    hardCompactTokens: tokens(hard ?? legacy ?? 400_000, "hardCompactTokens"),
   };
 }
 
@@ -45,13 +53,13 @@ function claudeEnv(hard: number) {
 
 /** The SDK coordinator loads no user settings, so give it the same defaults as a Claude boat. */
 export function claudeCompactEnv(config: Config): Record<string, string> {
-  const { hardCompactTokens } = limits(config);
+  const { hardCompactTokens } = limits(config, "claude");
   return hardCompactTokens ? claudeEnv(hardCompactTokens) : {};
 }
 
 /** Safe to repeat before the first prompt. Overrides apply to this boat, not to boats it launches. */
 export function compactConfigScript(config: Config, harness: string, model?: string, overrides?: CompactionOptions): string {
-  return editScript(limits(config, overrides), harness, model, true);
+  return editScript(limits(config, harness, overrides), harness, model, true);
 }
 
 /** On a live boat, never replace an omitted setting with this machine's default. */
@@ -60,18 +68,18 @@ export function compactUpdate(options: CompactionOptions, harness: string, model
   for (const value of [turnEndCompactTokens, hardCompactTokens]) {
     if (value !== undefined && !tokens(value, "compaction limit")) throw new Error("Live limits must be positive token counts");
   }
+  if (harness === "claude") checkWindow(hardCompactTokens);
   const applied = {
     ...(harness === "codex" && CODEX_WINDOWS.has(model ?? "") && turnEndCompactTokens ? { turnEndCompactTokens } : {}),
     ...((harness === "codex" || harness === "claude") && hardCompactTokens ? { hardCompactTokens } : {}),
   };
   const script = editScript(applied, harness, model, false);
   if (!script) throw new Error(`No applicable compaction limit for ${harness} ${model ?? ""}; specify a supported limit`);
-  return { applied, script };
+  return { applied, script: harness === "codex" ? `set -e\n${script}\n${codexActivity}` : script };
 }
 
 function editScript({ hardCompactTokens: hard, turnEndCompactTokens: end }: CompactionOptions, harness: string, model: string | undefined, launch: boolean): string {
   if (harness === "claude" && hard) {
-    if (hard < 100_000) throw new Error("Claude Code requires a compaction window of at least 100000 tokens");
     const env = launch ? claudeEnv(hard) : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(hard) };
     return String.raw`python3 - <<'FLOTILLA_COMPACT'
 import json
@@ -128,35 +136,63 @@ with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp
 FLOTILLA_COMPACT`;
 }
 
-// Stop only Boat's own app-server, not a user's codex exec or a second, unrelated server.
-// A pidfd cannot be redirected to a new process if the server exits during inspection.
-export const stopCodexServer = String.raw`python3 -I - <<'FLOTILLA_RELOAD'
-import os, select, signal
+// Boat uses Codex's stdio transport. Check its dedicated stdin reader's byte
+// count either side of the last idle check: a request from *any* client, or
+// even a different process with the same PID, must invalidate the restart.
+// Linux truncates the app-server-stdin thread name to 15 characters.
+const codexServers = String.raw`import os, select, signal
 from pathlib import Path
 
 proc = Path("/proc")
+
+def activity(p):
+    reader, = [t for t in (p / "task").iterdir() if (t / "comm").read_text().strip() == "app-server-stdi"]
+    start = (p / "stat").read_text().split()[21]
+    io = dict(line.split(": ") for line in (reader / "io").read_text().splitlines())
+    return f"{p.name}:{start}:{reader.name}:{io['rchar']}"
+
+servers = {}
 for p in proc.glob("[0-9]*"):
     try:
         if p.stat().st_uid != os.getuid() or (p / "comm").read_text().strip() != "codex":
             continue
-        fd = os.pidfd_open(int(p.name))
-        try:
-            args = (p / "cmdline").read_bytes().split(b"\0")
-            command = args[1:]
-            while command and command[0] in (b"--config", b"-c"):
-                command = command[2:]
-            if os.path.basename(args[0]) != b"codex" or command[:1] != [b"app-server"]:
-                continue
-            parent = proc / (p / "stat").read_text().split()[3]
-            if os.path.basename((parent / "cmdline").read_bytes().split(b"\0")[0]) != b"ascii-agents-server":
-                continue
-            signal.pidfd_send_signal(fd, signal.SIGTERM)
-            wait = select.poll()
-            wait.register(fd, select.POLLIN)
-            if not wait.poll(10000):
-                raise TimeoutError("Codex app-server did not stop")
-        finally:
-            os.close(fd)
+        args = (p / "cmdline").read_bytes().split(b"\0")
+        command = args[1:]
+        while command and command[0] in (b"--config", b"-c"):
+            command = command[2:]
+        if os.path.basename(args[0]) != b"codex" or command[:1] != [b"app-server"]:
+            continue
+        parent = proc / (p / "stat").read_text().split()[3]
+        if os.path.basename((parent / "cmdline").read_bytes().split(b"\0")[0]) == b"ascii-agents-server":
+            servers[p] = activity(p)
     except (FileNotFoundError, ProcessLookupError):
-        continue
+        if p.exists():
+            raise
+
+snapshot = " ".join(sorted(servers.values())) or "none"`;
+
+const codexActivity = `python3 -I - <<'FLOTILLA_ACTIVITY'
+${codexServers}
+print(snapshot)
+FLOTILLA_ACTIVITY`;
+
+// A pidfd cannot be redirected if a server exits during inspection.
+export function stopCodexServer(snapshot: string): string {
+  return `python3 -I - <<'FLOTILLA_RELOAD'
+${codexServers}
+if snapshot != ${JSON.stringify(snapshot.trim())}:
+    raise RuntimeError("Codex received input or restarted; retry between turns")
+for p, before in servers.items():
+    fd = os.pidfd_open(int(p.name))
+    try:
+        if activity(p) != before:
+            raise RuntimeError("Codex received input; retry between turns")
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        wait = select.poll()
+        wait.register(fd, select.POLLIN)
+        if not wait.poll(10000):
+            raise TimeoutError("Codex app-server did not stop")
+    finally:
+        os.close(fd)
 FLOTILLA_RELOAD`;
+}

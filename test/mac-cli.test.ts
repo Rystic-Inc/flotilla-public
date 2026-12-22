@@ -492,6 +492,9 @@ test("compaction CLI launch and live updates reach the remote home box", async (
   const start = await m.run(["launch", "small", "--agent", "claude", "--turn-end-compact-tokens", "240000", "--hard-compact-tokens", "310000"]);
   assert.equal(start.code, 0, start.stderr);
   assert.deepEqual(launch, [240000, 310000]);
+  for (const flag of ["--hard-compact-tokens", "--turn-end-compact-tokens"]) {
+    assert.notEqual((await m.run(["launch", "empty", "--agent", "claude", flag, ""])).code, 0);
+  }
   home.boat.add("bx_test", "me-small");
   const update = await m.run(["compaction", "me-small", "--hard-compact-tokens", "275000"]);
   assert.equal(update.code, 0, update.stderr);

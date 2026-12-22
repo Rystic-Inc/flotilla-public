@@ -644,12 +644,19 @@ test("the local coordinator passes compaction and cache defaults to the SDK with
       captured = Object.fromEntries(keys.filter((k) => k in options.env).map((k) => [k, options.env[k]!]));
       yield { type: "result", subtype: "success", modelUsage: {} };
     }) as any;
-    for await (const _ of new Coordinator({ config } as Fleet, [], fakeQuery).send("hi")) void _;
+    for await (const event of new Coordinator({ config } as Fleet, [], fakeQuery).send("hi")) {
+      if (event.kind === "error") throw new Error(event.message);
+    }
     return captured;
   };
   assert.deepEqual(await turn(), defaults);
   config.autoCompactTokens = 0;
   assert.deepEqual(await turn(), {});
+  config.autoCompactTokens = 80_000;
+  assert.deepEqual(await turn(), { ...defaults, CLAUDE_CODE_AUTO_COMPACT_WINDOW: "80000" });
+  config.hardCompactTokens = 99_999;
+  await assert.rejects(turn(), /100000/);
+  delete config.hardCompactTokens;
   config.autoCompactTokens = 250_000;
   process.env.CLAUDE_CODE_PROMPT_CACHE_TTL = "5m";
   assert.deepEqual(await turn(), { ...defaults, CLAUDE_CODE_AUTO_COMPACT_WINDOW: "250000", CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" });

@@ -1314,7 +1314,8 @@ function updateLaunchCoordTitle() {
 function showMoreSummary() {
   const pack = $("pack").value, coord = coordOf($("launchCoord").value);
   updateLaunchCoordTitle();
-  $("moreSummary").textContent = [$("size").value, pack && pack !== "none" ? pack : "", Number($("ttl").value) > 0 ? `stops after ${$("ttl").value} min` : "", $("network").value !== "allow" ? `network ${$("network").value}` : "", coord ? `for ${compactCoord(coord.name)}` : ""].filter(Boolean).join(" · ");
+  const end = $("turnEndCompact").value, hard = $("hardCompact").value;
+  $("moreSummary").textContent = [$("size").value, pack && pack !== "none" ? pack : "", Number($("ttl").value) > 0 ? `stops after ${$("ttl").value} min` : "", $("network").value !== "allow" ? `network ${$("network").value}` : "", end && `turn-end ${end}`, hard && `hard ${hard}`, coord ? `for ${compactCoord(coord.name)}` : ""].filter(Boolean).join(" · ");
 }
 $("more").addEventListener("change", showMoreSummary);
 
@@ -1372,7 +1373,7 @@ $("launch").onsubmit = async (ev) => {
     note(`Launching ${r.boat}: ${r.model} on ${r.accounts.join(", ") || "no account"}${r.sims?.length ? ` with ${r.sims.join(", ")}` : ""}. It takes a minute or so; it opens here when it is ready.`);
     $("launchName").value = ""; $("launchTask").value = ""; closeLaunch(false);
     $("launchPreview").hidden = true; $("deliverable").value = "other";
-    for (const id of ["scope", "approach", "check"]) $(id).value = "";
+    for (const id of ["scope", "approach", "check", "turnEndCompact", "hardCompact"]) $(id).value = "";
     for (const id of ["needsDocs", "lowRisk", "settled"]) $(id).checked = false;
     fillOptions();
     await loadBoats();

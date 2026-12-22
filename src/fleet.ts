@@ -2232,19 +2232,19 @@ export class Fleet {
   }
 
   // A tell that falls back to a prompt, including a relay wake, must not race an idle restart.
-  private readonly turnStarts = new Map<string, Promise<void>>();
+  private static readonly turnStarts = new Map<string, Promise<void>>();
 
   private async withTurnStart<T>(id: string, run: () => Promise<T>): Promise<T> {
-    const previous = this.turnStarts.get(id);
+    const previous = Fleet.turnStarts.get(id);
     let release!: () => void;
     const current = new Promise<void>((r) => (release = r));
-    this.turnStarts.set(id, current);
+    Fleet.turnStarts.set(id, current);
     await previous;
     try {
       return await run();
     } finally {
       release();
-      if (this.turnStarts.get(id) === current) this.turnStarts.delete(id);
+      if (Fleet.turnStarts.get(id) === current) Fleet.turnStarts.delete(id);
     }
   }
 
@@ -2266,8 +2266,8 @@ export class Fleet {
       if (b.harness === "codex") {
         // A separate client could have started a turn while the file was being written.
         await requireIdle();
-        const stop = await this.boat.exec(b.id, stopCodexServer, 30);
-        if (stop.exitCode !== 0) throw new Error(`Limits saved but Codex reload failed on ${b.name} (exit ${stop.exitCode})`);
+        const stop = await this.boat.exec(b.id, stopCodexServer(edit.stdout), 30);
+        if (stop.exitCode !== 0) throw new Error(`Limits saved but Codex reload failed on ${b.name} (exit ${stop.exitCode}); retry between turns`);
       }
       return { boat: b.name, ...applied };
     });

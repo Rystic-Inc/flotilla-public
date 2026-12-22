@@ -664,9 +664,14 @@ async function main(argv: string[]): Promise<void> {
   }
 
   const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "compaction", "network", "extend", "sims", "options", "usage", "tree"]);
+  function tokenCount(value?: string) {
+    if (value === undefined) return;
+    if (!/^\d+$/.test(value)) fail("Compaction limits must be whole numbers of tokens");
+    return Number(value);
+  }
   const compact = compactArgs.parse({
-    turn_end_compact_tokens: values["turn-end-compact-tokens"] === undefined ? undefined : Number(values["turn-end-compact-tokens"]),
-    hard_compact_tokens: values["hard-compact-tokens"] === undefined ? undefined : Number(values["hard-compact-tokens"]),
+    turn_end_compact_tokens: tokenCount(values["turn-end-compact-tokens"]),
+    hard_compact_tokens: tokenCount(values["hard-compact-tokens"]),
   });
   const route = command === "launch" ? parseRoutingLaunch({
     boatType: values["boat-type"], escalate: values.escalate,
