@@ -5,6 +5,7 @@ import { assessmentSchema, boatTypeSchema, routingSettings } from "./routing.ts"
 import type { AgentEvent } from "./boat.ts";
 import { launchChoices } from "./catalog.ts";
 import { glanceFleet } from "./checkin.ts";
+import { compactOptions } from "./compaction.ts";
 import type { Config } from "./config.ts";
 import type { BoatInfo, Fleet } from "./fleet.ts";
 import { redactDeep } from "./redact.ts";
@@ -169,7 +170,12 @@ export function describeEvent(e: AgentEvent): string | null {
 /** Builds the fleet tools for the current config; Rystic simulator params and tools appear only when enabled. */
 export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
   const rysticOn = isRysticEnabled(config);
+  const compactShape = {
+    turn_end_compact_tokens: z.number().int().nonnegative().optional().describe("Codex turn-end target in tokens"),
+    hard_compact_tokens: z.number().int().nonnegative().optional().describe("Codex in-turn limit or Claude Code auto-compact window in tokens"),
+  };
   const launchShape: z.ZodRawShape = {
+    ...compactShape,
     name: z.string().describe("Short lower-case name, e.g. api-tests"),
     boat_type: boatTypeSchema.optional().describe("Auto uses the work assessment in trial/auto mode. Named types override routing. Omit for explicit agent/harness/model choices."),
     assessment: assessmentSchema.optional().describe("When not already recorded on the work item. A Worker needs a low-risk implementation or run, approach, scope, check, no open decision and no documentation edits."),
@@ -300,6 +306,7 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
           // No accounts named, or an empty list: the model's account and the pack's accounts, as a launch with none.
           accounts: Array.isArray(a.accounts) && a.accounts.length ? a.accounts : undefined,
           ttlSeconds: a.ttl_minutes ? Math.round(a.ttl_minutes * 60) : undefined,
+          ...compactOptions(a),
           allowEnvFiles: a.allow_env_files,
           ...(networkAllow.length ? { networkAllow } : {}),
           ...(ctx?.coordinator ? { coordinator: ctx.coordinator } : {}),
@@ -413,6 +420,12 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
         const r = await fleet.exec(a.name, a.command, a.timeout_seconds);
         return { exit_code: r.exitCode, stdout: clip(r.stdout, 6000), stderr: clip(r.stderr, 2000) };
       },
+    },
+    {
+      name: "fleet_compaction",
+      description: "Change one or both limits on an idle Codex boat. Give positive token counts. Codex reloads on the next prompt.",
+      shape: { name: z.string(), ...compactShape },
+      run: async (fleet, a, ctx) => fleet.setCompaction(a.name, compactOptions(a), ctx?.coordinator),
     },
     {
       name: "fleet_extend",

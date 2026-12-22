@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { compactConfigScript } from "../src/compaction.ts";
-import type { Config } from "../src/config.ts";
+import { testManagedScript } from "./setup.ts";
 import { delegationRules, delegationScript, handoffSummary, handoffs } from "../src/delegation.ts";
 import { parseUsageOutput, usageCommand } from "../src/usage/reader.ts";
 
@@ -35,7 +35,7 @@ function boat(t: TestContext) {
     ];
     writeFileSync(join(sessions, "rollout-today-" + thread + ".jsonl"), rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
   };
-  return { run, agents, role, config, data, session, handoff };
+  return { run, agents, role, config, data, session, handoff, home };
 }
 
 test("the active role is an idempotent standalone TOML file with explicit model and effort", (t) => {
@@ -163,13 +163,13 @@ test("recursive Codex reader counts each identified request once across parent a
 });
 
 test("Sol and Astra get the same effective post-turn compaction threshold", (t) => {
-  const { run, config, agents } = boat(t);
-  mkdirSync(agents, { recursive: true });
+  const { run, home } = boat(t);
+  const managed = join(home, "managed_config.toml");
   for (const model of [sol, astra]) {
-    writeFileSync(config, "");
-    assert.equal(run(compactConfigScript({} as Config, "codex", model)).status, 0);
-    const text = readFileSync(config, "utf8");
-    assert.match(text, /model_post_turn_compact_threshold_percent = 38/);
-    assert.match(text, /model_auto_compact_token_limit = 400000/);
+    writeFileSync(managed, "");
+    assert.equal(run(testManagedScript(compactConfigScript({}, "codex", model))).status, 0);
+    const text = readFileSync(managed, "utf8");
+    assert.match(text, /model_post_turn_compact_threshold_percent = 24/);
+    assert.match(text, /model_auto_compact_token_limit = 255000/);
   }
 });
