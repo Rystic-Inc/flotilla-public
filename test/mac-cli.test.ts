@@ -479,3 +479,25 @@ test("coordinator restart resolves a name or id, sends every account and TTL, an
   assert.match(background.stdout, /restarting/i);
   assert.match((await m.run(["coordinator", "restart", id, "--ttl", "1441"])).stderr, /--ttl/);
 });
+
+test("the remote CLI sends per-boat compaction overrides on launch and only the requested change later", async (t) => {
+  const home = await homeBox();
+  const m = mac(home.ui.url);
+  t.after(() => m.cleanup());
+  t.after(() => home.close());
+  let launched, updated;
+  home.fleet.launch = async (opts) => {
+    launched = [opts.postTurnCompactTokens, opts.hardCompactTokens];
+    return { name: opts.name, harness: "codex", accounts: [], id: "bx_job", state: "ready" };
+  };
+  home.fleet.setCompaction = async (name, changes) => {
+    updated = [name, changes.postTurnCompactTokens, changes.hardCompactTokens];
+    return { boat: name, note: "Updated" };
+  };
+  const launchedCli = await m.run(["launch", "job", "--agent", "claude", "--post-turn-compact-tokens", "180000", "--hard-compact-tokens", "350000"]);
+  assert.equal(launchedCli.code, 0, launchedCli.stderr);
+  assert.deepEqual(launched, [180000, 350000]);
+  const changed = await m.run(["compaction", "job", "--hard-compact-tokens", "370000"]);
+  assert.equal(changed.code, 0, changed.stderr);
+  assert.deepEqual(updated, ["job", undefined, 370000]);
+});

@@ -422,6 +422,8 @@ export function cloudHomeConfig(config: Config, input: CloudHomeConfigInput): Co
     ...(config.pushCi ? { pushCi: config.pushCi } : {}),
     ...(config.boatTypes ? { boatTypes: config.boatTypes } : {}),
     ...(config.routing ? { routing: config.routing } : {}),
+    ...(config.postTurnCompactTokens !== undefined ? { postTurnCompactTokens: config.postTurnCompactTokens } : {}),
+    ...(config.hardCompactTokens !== undefined ? { hardCompactTokens: config.hardCompactTokens } : {}),
     ...(config.autoCompactTokens !== undefined ? { autoCompactTokens: config.autoCompactTokens } : {}),
     ...(config.prices ? { prices: config.prices } : {}),
     ...(config.budget ? { budget: config.budget } : {}),

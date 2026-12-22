@@ -2333,7 +2333,7 @@ export async function serveUi(
         const name = String(body.name ?? "").trim() || (await fleet.freeName(String(body.model ?? body.agent ?? body.harness ?? route.boatType ?? "boat").split(":").at(-1)!));
         if (launching.has(name) && !launching.get(name)!.doneAt) return send(res, 409, { error: `${name} is already launching` });
         const launchArgs: Record<string, unknown> = { name };
-        for (const k of ["agent", "harness", "model", "effort", "accounts", "pack", "sims", "task", "type", "item"] as const) {
+        for (const k of ["agent", "harness", "model", "effort", "accounts", "pack", "sims", "task", "type", "item", "post_turn_compact_tokens", "hard_compact_tokens"] as const) {
           if (body[k] !== undefined) launchArgs[k] = body[k];
         }
         if (body.network !== undefined) {
@@ -2357,6 +2357,8 @@ export async function serveUi(
         try {
           checked = await fleet.check({
             ...launchArgs,
+            postTurnCompactTokens: body.post_turn_compact_tokens,
+            hardCompactTokens: body.hard_compact_tokens,
             ...route,
             coordinator,
             name,
@@ -2570,7 +2572,7 @@ export async function serveUi(
         return send(res, 200, { simulators });
       }
 
-      const m = /^\/api\/boats\/([a-z0-9-]+)\/(tell|prompt|interrupt|stop|stream|read|exec|wait|extend)$/.exec(path);
+      const m = /^\/api\/boats\/([a-z0-9-]+)\/(tell|prompt|interrupt|stop|stream|read|exec|wait|extend|compaction)$/.exec(path);
       if (m) {
         if (!fleet) return send(res, 400, { error: "Connect your Boat API key first (open Setup)." });
         const [, name, action] = m;
@@ -2600,6 +2602,9 @@ export async function serveUi(
             if (match) simUiCache.delete(match.id);
           }
           if (action === "stop" && failed && !(await fleet.list()).some((b) => b.name === name)) return send(res, 200, { stopped: name });
+          if (action === "compaction") {
+            return send(res, 200, await fleet.setCompaction(name, { postTurnCompactTokens: body.post_turn_compact_tokens, hardCompactTokens: body.hard_compact_tokens }));
+          }
           const result = await run(`fleet_${action}`, { ...body, name }, { sender: YOU });
           if (action === "tell" || action === "prompt" || action === "interrupt") watches.get(name)?.refresh();
           return send(res, 200, result);

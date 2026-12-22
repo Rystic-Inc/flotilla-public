@@ -195,6 +195,8 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
       : {}),
     task: z.string().optional().describe("First prompt for the agent"),
     type: z.enum(["small", "default", "large", "xlarge"]).optional(),
+    post_turn_compact_tokens: z.number().int().nonnegative().optional().describe("Codex turn-end compaction target in tokens for this boat"),
+    hard_compact_tokens: z.number().int().nonnegative().optional().describe("Codex hard compaction limit or Claude Code auto-compact window in tokens for this boat"),
     ttl_minutes: z.number().positive().max(1440).optional().describe("Minutes before the boat is removed (at most 1440)"),
     network: z.enum(["allow", "open", "deny"]).optional().describe("Outbound network policy: allow (default allow-list), open (unrestricted, opt-in), or deny"),
     network_allow: z
@@ -299,6 +301,8 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
           ...(made ? { trialByName: true } : {}),
           // No accounts named, or an empty list: the model's account and the pack's accounts, as a launch with none.
           accounts: Array.isArray(a.accounts) && a.accounts.length ? a.accounts : undefined,
+          postTurnCompactTokens: a.post_turn_compact_tokens,
+          hardCompactTokens: a.hard_compact_tokens,
           ttlSeconds: a.ttl_minutes ? Math.round(a.ttl_minutes * 60) : undefined,
           allowEnvFiles: a.allow_env_files,
           ...(networkAllow.length ? { networkAllow } : {}),

@@ -829,8 +829,11 @@ export class BoatClient {
   }
 
   /** The conversations on a boat, and whether a turn is running in each. */
-  async conversations(id: string): Promise<ConversationInfo[]> {
+  async conversations(id: string, strict = false): Promise<ConversationInfo[]> {
     const d = await this.call("GET", `/sandboxes/${id}/conversations`, undefined, `list conversations of boat ${id}`);
+    if (strict && (!Array.isArray(d.conversations) || d.conversations.some((c: any) => typeof c?.running !== "boolean") || d.pageInfo?.hasMore)) {
+      throw new Error("could not confirm all conversations are idle");
+    }
     return ((d.conversations ?? []) as any[]).map((c) => ({ id: String(c.id), running: Boolean(c.running), prompts: Number(c.prompts ?? 0) }));
   }
 

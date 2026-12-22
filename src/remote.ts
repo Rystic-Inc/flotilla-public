@@ -398,6 +398,8 @@ export class RemoteClient {
     pack?: string;
     type?: string;
     ttl_minutes?: number;
+    post_turn_compact_tokens?: number;
+    hard_compact_tokens?: number;
     task?: string;
     coordinator?: string;
     network?: "allow" | "open" | "deny";
@@ -435,6 +437,10 @@ export class RemoteClient {
 
   stop(name: string): Promise<{ stopped: string }> {
     return this.call("POST", `/api/boats/${encodeURIComponent(name)}/stop`, {});
+  }
+
+  setCompaction(name: string, changes: { post_turn_compact_tokens?: number; hard_compact_tokens?: number }): Promise<{ boat: string; note: string }> {
+    return this.call("POST", `/api/boats/${encodeURIComponent(name)}/compaction`, changes);
   }
 
   extend(name: string, minutes?: number): Promise<{ boat: string; expiresAt: string; ttlSeconds: number; capped: boolean; note?: string }> {

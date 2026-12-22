@@ -1,3 +1,4 @@
+import { editManaged } from "./compact-fixture.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -322,7 +323,7 @@ test("a Codex cloud coordinator gets its 38% threshold even if Boat drops the co
       if (mcp) run(mcp[0]);
       if (cmd.includes("FLOTILLA_COMPACT")) {
         if (++attempts === 1) return new Response("unavailable", { status: 503 });
-        run(cmd);
+        editManaged(home, cmd);
       }
     },
   });
@@ -335,8 +336,10 @@ test("a Codex cloud coordinator gets its 38% threshold even if Boat drops the co
   assert.equal(cc.starting, false);
   const config = JSON.parse(execFileSync("python3", ["-c", "import json, sys, tomllib; print(json.dumps(tomllib.load(open(sys.argv[1], 'rb'))))", join(home, ".codex/config.toml")], { encoding: "utf8" }));
   assert.equal(config.mcp_servers.flotilla.env.FLOTILLA_COORDINATOR, cc.id);
-  assert.equal(config.model_post_turn_compact_threshold_percent, 38);
-  assert.equal(config.model_auto_compact_token_limit, 400_000);
+  assert.equal(config.model_auto_compact_token_limit, undefined);
+  const managed = readFileSync(join(home, "codex/managed_config.toml"), "utf8");
+  assert.match(managed, /model_post_turn_compact_threshold_percent = 38/);
+  assert.match(managed, /model_auto_compact_token_limit = 400000/);
   assert.equal(attempts, 2);
   assert.ok(!created.body.warnings?.some((w: string) => w.includes("compaction")));
 });

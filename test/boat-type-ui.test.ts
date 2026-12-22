@@ -192,6 +192,11 @@ test("The launch form sends custom selectors only when visible, including in sha
   assert.equal(body("auto").model, undefined);
   assert.equal(body("trial").accounts, undefined);
   assert.equal(body("trial").type, "large");
+  assert.equal(body("auto").post_turn_compact_tokens, undefined);
+  field("postTurnCompact").value = "240000";
+  field("hardCompact").value = "0";
+  assert.equal(body("auto").post_turn_compact_tokens, 240000);
+  assert.equal(body("auto").hard_compact_tokens, 0);
   field("boatType").value = "worker";
   assert.equal(body("shadow").assessment, undefined);
   assert.equal(body("shadow").harness, undefined);
