@@ -1,6 +1,6 @@
 // The fleet: boats that flotilla launched, found again by their Boat labels,
 // so no local state file has to stay in step with the account.
-import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isTransient, waitingNote, waitingRule, type AgentEvent, type CreateSandbox, type CredentialProfile, type NetworkPolicy, type Sandbox } from "./boat.ts";
+import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isLiveSandbox, isTransient, waitingNote, waitingRule, type AgentEvent, type CreateSandbox, type CredentialProfile, type NetworkPolicy, type Sandbox } from "./boat.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -12,7 +12,7 @@ import { CREDENTIALS, hostsOfAccounts, isServiceAccount, kindsOf, loadCatalog, t
 import { parseRoutingSettings, readRoutingLabel, resolveLaunch, routingLabel, routingSettings, type RoutingAsk, type RoutingDecision } from "./routing.ts";
 import { delegationRules, delegationScript } from "./delegation.ts";
 import { cleanPerson, gitEmail, personOf, pushCiFor, type Account, type Config, type Pack } from "./config.ts";
-import { compactConfigScript } from "./compaction.ts";
+import { compactConfigScript, compactLimits, compactEdit, compactUpdateScript, promptAdmission, restartCodex, type CompactOverrides } from "./compaction.ts";
 import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
 import { normalizeRepo } from "./packs.ts";
 import { githubTokenReach, reachWithin, type GitHubReach } from "./github-reach.ts";
@@ -217,7 +217,7 @@ export interface BoatInfo {
   expiresAt?: string;
 }
 
-export interface LaunchOptions extends Pick<RoutingAsk, "boatType" | "assessment" | "escalate" | "trialByName"> {
+export interface LaunchOptions extends CompactOverrides, Pick<RoutingAsk, "boatType" | "assessment" | "escalate" | "trialByName"> {
   name: string;
   /** A preset from the config, or a harness name; harness, model, effort and accounts override a preset. */
   agent?: string;
@@ -1200,6 +1200,7 @@ export class Fleet {
    */
   async check(opts: LaunchOptions) {
     if (!NAME_RE.test(opts.name)) throw new Error(`boat name ${JSON.stringify(opts.name)} must be lower-case letters, digits and dashes, at most 40`);
+    const compaction = compactLimits(this.config, opts);
     const projected = await this.plan(opts);
     const { plan } = projected;
     // No pack named means the default one; "none" means none.
@@ -1275,7 +1276,7 @@ export class Fleet {
     const env = { ...pack?.env, ...resolvedEnv, ...rysticEnv, ...opts.env, ...coordEnv };
     // A bounded Worker never gets a launch key, even under a launch-capable pack.
     const mayLaunch = projected.routing?.selected !== "worker" && Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth;
-    return { ...projected, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, item, by, home, mayLaunch };
+    return { ...projected, compaction, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, item, by, home, mayLaunch };
   }
 
   /**
@@ -1877,7 +1878,7 @@ export class Fleet {
       if (kit && opts.registerFlotillaMcp) {
         await step("registering flotilla MCP tools", flotillaMcpConfigScript(harness, opts.coordinatorIdentity), 60);
       }
-      const compact = compactConfigScript(this.config, harness, plan.model);
+      const compact = compactConfigScript(checked.compaction, harness, plan.model);
       if (compact) {
         // Boat does not retry a POST. This edit is idempotent even if only the reply was lost.
         const warning = `could not configure ${harness} context compaction on ${opts.name}`;
@@ -2085,6 +2086,58 @@ export class Fleet {
     return theirs.map((b) => b.name);
   }
 
+  // A local prompt (including a relay wake) must not start during a live edit.
+  private turnStarts = new Map<string, Promise<void>>();
+
+  private async betweenTurns<T>(id: string, action: () => Promise<T>): Promise<T> {
+    const prior = this.turnStarts.get(id);
+    let release!: () => void;
+    const next = new Promise<void>(resolve => { release = resolve; });
+    this.turnStarts.set(id, next);
+    try {
+      if (prior) await prior;
+      return await action();
+    } finally {
+      release();
+      if (this.turnStarts.get(id) === next) this.turnStarts.delete(id);
+    }
+  }
+
+  async setCompaction(name: string, changes: CompactOverrides) {
+    const b = await this.find(name);
+    const script = compactUpdateScript(changes, b.harness, b.model);
+    if (!isLiveSandbox(b.state) || this.admitted.has(b.name)) throw new Error(`${name} must be running and idle`);
+    const requireIdle = async () => {
+      const conversations = await this.boat.conversations(b.id, { strict: true });
+      const known = b.conversationId ? conversations.some(c => c.id === b.conversationId) : !conversations.length;
+      if (!known || conversations.some(c => c.running !== false)) {
+        throw new Error(`${name} is busy or cannot be confirmed idle`);
+      }
+    };
+    return this.betweenTurns(b.id, async () => {
+      await requireIdle();
+      const ticket = b.harness === "codex" && b.conversationId ? randomBytes(16).toString("hex") : undefined;
+      const edit = await this.boat.exec(b.id, compactEdit(script, ticket), 30);
+      if (edit.exitCode === 75) throw new Error("A prompt is starting or an abandoned ~/.flotilla/compaction/starting-* marker remains. See README for recovery.");
+      if (edit.exitCode !== 0) throw new Error(`Compaction update failed (exit ${edit.exitCode})`);
+      if (ticket) {
+        // Other clients can start turns during the file edit.
+        try {
+          await requireIdle();
+        } catch {
+          throw new Error("Settings saved but cannot confirm idle; retry the update between turns to restart Codex");
+        }
+        const stop = await this.boat.exec(b.id, restartCodex(ticket), 30);
+        if (stop.exitCode !== 0) throw new Error(`Settings saved but Codex restart failed (exit ${stop.exitCode}); retry when idle`);
+        const status = stop.stdout.trim();
+        if (status !== "stopped" && status !== "absent") throw new Error("Settings saved but cannot confirm Codex restart");
+        const note = status === "stopped" ? "Codex stopped; the next prompt starts it with the new settings." : "No Boat Codex app-server found. Settings saved for its next start.";
+        return { boat: b.name, harness: b.harness, note };
+      }
+      return { boat: b.name, harness: b.harness, note: "Settings saved for the next turn." };
+    });
+  }
+
   /**
    * Starts a turn. Continues the boat's conversation unless `fresh`; when that
    * conversation is stuck, resets it first and says so in the turn (unless the
@@ -2097,12 +2150,26 @@ export class Fleet {
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
     const reset = Boolean(resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
     if (!resume && b.role !== "coordinator") text += waitingNote(b.harness, b.pushCi);
-    const run = await this.boat.prompt(b.id, {
+    const send = () => this.boat.prompt(b.id, {
       prompt: reset ? STUCK_NOTE + text : text,
       provider: b.harness,
       ...(b.model ? { model: b.model } : {}),
       ...(b.effort ? { reasoningEffort: b.effort } : {}),
       ...(resume ? { conversationId: resume } : { new: true }),
+    });
+    const run = b.harness !== "codex" ? await send() : await this.betweenTurns(b.id, async () => {
+      // Before the first conversation exists no update can stop a server.
+      if (!b.conversationId) return send();
+      const { enter, leave } = promptAdmission(randomBytes(16).toString("hex"));
+      try {
+        const result = await this.boat.exec(b.id, enter, 30);
+        if (result.exitCode !== 0) throw new Error(`Could not reserve Codex prompt on ${b.name} (exit ${result.exitCode})`);
+        return await send();
+      } finally {
+        // Removing our marker is idempotent; resubmitting an accepted prompt is not.
+        const clean = await this.boat.exec(b.id, leave, 30).catch(() => undefined);
+        if (clean?.exitCode !== 0) await this.boat.exec(b.id, leave, 30).catch(() => {});
+      }
     });
     this.senders.prompt(b.id, run.promptId, opts.sender);
     if (run.conversationId !== b.conversationId) {

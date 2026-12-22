@@ -2348,6 +2348,8 @@ export async function serveUi(
           launchArgs.network_allow = rawNetAllow;
         }
         if (body.allow_env_files !== undefined) launchArgs.allow_env_files = Boolean(body.allow_env_files);
+        if (body.turnEndCompactTokens !== undefined) launchArgs.turn_end_compact_tokens = body.turnEndCompactTokens;
+        if (body.hardCompactTokens !== undefined) launchArgs.hard_compact_tokens = body.hardCompactTokens;
         if (body.ttl_minutes !== undefined) {
           const ttl = Number(body.ttl_minutes);
           if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 1440) return send(res, 400, { error: "ttl_minutes must be between 1 and 1440" });
@@ -2360,6 +2362,8 @@ export async function serveUi(
             ...route,
             coordinator,
             name,
+            turnEndCompactTokens: body.turnEndCompactTokens,
+            hardCompactTokens: body.hardCompactTokens,
             ...(launchArgs.ttl_minutes ? { ttlSeconds: Math.round(Number(launchArgs.ttl_minutes) * 60) } : {}),
             ...(launchArgs.network_allow ? { networkAllow: launchArgs.network_allow as string[] } : {}),
             ...(launchArgs.allow_env_files ? { allowEnvFiles: true } : {}),
@@ -2531,6 +2535,17 @@ export async function serveUi(
         if (coordinator && !seats.has(String(coordinator))) return send(res, 400, { error: `no coordinator ${coordinator}` });
         try {
           return send(res, 200, { moved: await fleet.assign(move[1], coordinator ? String(coordinator) : undefined), coordinator: coordinator || null });
+        } catch (e) {
+          return send(res, 400, { error: (e as Error).message });
+        }
+      }
+
+      const compact = /^\/api\/boats\/([a-z0-9-]+)\/compaction$/.exec(path);
+      if (compact && req.method === "POST") {
+        if (!fleet) return send(res, 400, { error: "Connect your Boat API key first (open Setup)." });
+        const body = await readJson(req);
+        try {
+          return send(res, 200, await fleet.setCompaction(compact[1], body));
         } catch (e) {
           return send(res, 400, { error: (e as Error).message });
         }

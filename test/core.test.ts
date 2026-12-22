@@ -1,5 +1,6 @@
+import { localCompactScript } from "./setup.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -215,20 +216,20 @@ test("launch routes model keys through Boat's AI proxy, applies the default allo
 });
 
 /** Run just the compaction script that a plain worker gets before its first prompt. */
-async function configureWorker(home: string, agent: string, model?: string, tokens?: number) {
+async function configureWorker(home: string, agent: string, model?: string, tokens?: number, overrides = {}) {
   const { fake, fleet: f } = fleet();
   if (tokens !== undefined) f.config.autoCompactTokens = tokens;
-  await f.launch({ name: "worker", agent, model, task: "start" });
+  await f.launch({ name: "worker", agent, model, task: "start", ...overrides });
   const setup = fake.calls.findIndex((c) => c.path.endsWith("/commands") && c.body.command.includes("FLOTILLA_COMPACT"));
   assert.ok(setup >= 0 && setup < fake.calls.findIndex((c) => c.path.endsWith("/prompt")));
-  execFileSync("bash", ["-euc", fake.calls[setup].body.command], { cwd: home, env: { PATH: process.env.PATH, HOME: home } });
+  execFileSync("bash", ["-euc", localCompactScript(fake.calls[setup].body.command)], { cwd: home, env: { PATH: process.env.PATH, HOME: home } });
 }
 
 test("Codex compaction updates top-level keys without touching tables or duplicating lines", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "flotilla-codex-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(join(home, ".codex"));
-  const file = join(home, ".codex/config.toml");
+  const file = join(home, "managed_config.toml");
   const tables = '[mcp_servers.flotilla]\ncommand = "flotilla"\n[profiles.test]\nmodel_auto_compact_token_limit = 123\n';
   writeFileSync(file, 'model = "gpt-6.3-astra"\nmodel_auto_compact_token_limit=900000\n' + tables);
   const check = (tokens: number, percent: number) => {
@@ -245,7 +246,13 @@ test("Codex compaction updates top-level keys without touching tables or duplica
   await configureWorker(home, "codex", "gpt-6.3-astra");
   assert.equal(readFileSync(file, "utf8"), once);
   await configureWorker(home, "codex", "gpt-6.3-astra", 300_000);
-  check(300_000, 29);
+  check(300_000, 36);
+  await configureWorker(home, "codex", "gpt-6.2-sol", 500_000, { turnEndCompactTokens: 200_000 });
+  check(500_000, 24);
+  await configureWorker(home, "codex", "gpt-6.3-astra", 400_000, { hardCompactTokens: 650_000 });
+  check(650_000, 48);
+  await configureWorker(home, "codex", "gpt-6.3-astra", undefined, { turnEndCompactTokens: 1 });
+  check(400_000, 1);
   await configureWorker(home, "codex", "gpt-6.3-astra", 2_000_000);
   check(2_000_000, 100);
 });
@@ -254,7 +261,7 @@ test("Codex gets only a token limit when the model's window is unknown", async (
   const home = mkdtempSync(join(tmpdir(), "flotilla-codex-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   await configureWorker(home, "codex", "unknown-model");
-  assert.equal(readFileSync(join(home, ".codex/config.toml"), "utf8").trim(), "model_auto_compact_token_limit = 400000");
+  assert.equal(readFileSync(join(home, "managed_config.toml"), "utf8").trim(), "model_auto_compact_token_limit = 400000");
 });
 
 test("Claude workers merge the compact window and cache lifetimes into existing settings", async (t) => {
@@ -282,6 +289,233 @@ test("zero disables compaction and cache setup, including on launches from a clo
   assert.equal(fake.calls.some((c) => c.path.endsWith("/commands")), false);
   assert.equal(cloudHomeConfig(f.config, { proxiedEnvs: {} }).autoCompactTokens, 0);
   assert.equal(boatConfig(f.config, []).autoCompactTokens, 0);
+});
+
+test("compaction settings travel to child launchers; launch overrides are local and validated before create", async () => {
+  const { fake, fleet: f } = fleet();
+  const limits = { turnEndCompactTokens: 200_000, hardCompactTokens: 510_000 };
+  Object.assign(f.config, limits);
+  for (const cfg of [cloudHomeConfig(f.config, { proxiedEnvs: {} }), boatConfig(f.config, [])]) {
+    assert.equal(cfg.turnEndCompactTokens, limits.turnEndCompactTokens);
+    assert.equal(cfg.hardCompactTokens, limits.hardCompactTokens);
+  }
+  for (const invalid of [-1, NaN, 0.1, Infinity, Number.MAX_SAFE_INTEGER + 1, "400000", null]) {
+    await assert.rejects(f.launch({ name: "bad", agent: "codex", hardCompactTokens: invalid as number }), /hardCompactTokens/);
+  }
+  assert.ok(!fake.calls.some(c => c.method === "POST"));
+  const tool = fleetTools.find(t => t.name === "fleet_launch")!;
+  assert.ok(tool.shape.turn_end_compact_tokens && tool.shape.hard_compact_tokens);
+  await tool.run(f, { name: "one", agent: "codex", model: "gpt-6.3-astra", turn_end_compact_tokens: 400_000, hard_compact_tokens: 700_000 });
+  await f.launch({ name: "two", agent: "codex", model: "gpt-6.3-astra" });
+  const scripts = fake.calls.filter(c => c.body?.command?.includes("FLOTILLA_COMPACT")).map(c => c.body.command);
+  assert.match(scripts[0], /"model_post_turn_compact_threshold_percent":48/);
+  assert.match(scripts[0], /"model_auto_compact_token_limit":700000/);
+  assert.match(scripts[1], /"model_post_turn_compact_threshold_percent":24/);
+  assert.match(scripts[1], /"model_auto_compact_token_limit":510000/);
+});
+
+test("before a boat has a conversation there is no Codex server to restart or reserve", async () => {
+  const { fleet: f, fake } = fleet();
+  await f.launch({ name: "new", agent: "codex" });
+  fake.calls.length = 0;
+  f.boat.conversations = async () => [];
+  await f.setCompaction("new", { hardCompactTokens: 500_000 });
+  await f.prompt("new", "first prompt");
+  const edits = fake.calls.filter(c => c.path.endsWith("/commands"));
+  assert.equal(edits.length, 1);
+  assert.match(edits[0].body.command, /500000/);
+});
+
+test("a live compaction update checks every conversation, edits only requested keys and rechecks before restart", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "one", agent: "codex", model: "gpt-6.3-astra", task: "hi" });
+  const commands: string[] = [];
+  let reads = 0;
+  let busyAt = 1;
+  f.boat.conversations = async () => [
+    { id: "c-new", running: false, prompts: 1 },
+    { id: "another", running: ++reads === busyAt, prompts: 1 },
+  ];
+  f.boat.exec = async (id, command) => {
+    assert.equal(id, "bx_1");
+    commands.push(command);
+    return { exitCode: 0, stdout: "stopped", stderr: "" };
+  };
+  const edit = () => f.setCompaction("one", { turnEndCompactTokens: 200_000 });
+  await assert.rejects(edit(), /idle|busy/);
+  assert.deepEqual(commands, []);
+  busyAt = 3;
+  await assert.rejects(edit(), /idle|busy/);
+  assert.equal(commands.length, 1);
+  assert.match(commands[0], /"model_post_turn_compact_threshold_percent":24/);
+  assert.doesNotMatch(commands[0], /model_auto_compact_token_limit/);
+  await edit();
+  assert.equal(commands.length, 3);
+  assert.match(commands[2], /app-server/);
+  assert.doesNotMatch(commands[2], /SIGKILL|pkill/);
+  assert.equal(fake.calls.filter(c => c.path.endsWith("/prompt")).length, 1);
+  f.boat.exec = async () => ({ exitCode: 1, stderr: "private output", stdout: "" });
+  await assert.rejects(edit(), /exit 1/);
+  await assert.rejects(f.setCompaction("one", {}), /specify/i);
+  await assert.rejects(f.setCompaction("one", { hardCompactTokens: 0 }), /positive/);
+});
+
+test("reload addresses only Boat's Codex app-server, never an exec or another client's server", async t => {
+  const { fleet: f } = fleet();
+  await f.launch({ name: "idle", agent: "codex", task: "first" });
+  const commands: string[] = [];
+  f.boat.conversations = async () => [{ id: "c-new", running: false, prompts: 1 }];
+  f.boat.exec = async (_id, cmd) => {
+    commands.push(cmd);
+    return { exitCode: 0, stdout: "stopped", stderr: "" };
+  };
+  await f.setCompaction("idle", { hardCompactTokens: 480_000 });
+  const home = mkdtempSync(join(tmpdir(), "flotilla-proc-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  for (const [pid, parent, name, arg] of [
+    [1, 0, "ascii-agents-server", ""], [2, 0, "shell", ""],
+    [3, 1, "codex", "app-server"], [4, 1, "codex", "exec"], [5, 2, "codex", "app-server"],
+    [6, 1, "other", "app-server"],
+  ]) {
+    const dir = join(home, String(pid));
+    mkdirSync(dir);
+    writeFileSync(join(dir, "stat"), `${pid} (${name}) S ${parent}`);
+    writeFileSync(join(dir, "comm"), `${name}\n`);
+    writeFileSync(join(dir, "cmdline"), `/bin/${name}\0${arg}\0`);
+  }
+  // Exercise selection in a synthetic proc tree. No real PID is opened or signalled.
+  const script = commands[1].slice(commands[1].indexOf("python3 -I - <<'FLOTILLA_RELOAD'")).replace('Path("/proc")', 'Path(".")').replace("import os, select, signal", `import os, select, signal
+from unittest.mock import Mock
+os.pidfd_open = lambda pid: pid
+os.close = Mock()
+signal.pidfd_send_signal = lambda fd, sig: print(fd, sig)
+select.poll = Mock()`);
+  assert.ok(!script.includes("/proc") && script.includes("signal.pidfd_send_signal ="));
+  assert.equal(execFileSync("bash", ["-ec", script], { cwd: home, encoding: "utf8" }).trim(), "3 15\nstopped");
+});
+
+test("Codex admission cleanup takes the edit lock, retries a lost cleanup and reports abandoned starts", async () => {
+  const { fleet: f } = fleet();
+  await f.launch({ name: "old", agent: "codex", task: "first" });
+  let cleanups = 0;
+  f.boat.exec = async (_id, cmd) => {
+    if (cmd.includes("starting-") && !cmd.includes("touch")) {
+      cleanups++;
+      assert.match(cmd, /flock -x/);
+      if (cleanups === 1) throw new Error("lost connection");
+    }
+    return { exitCode: 0, stdout: "", stderr: "" };
+  };
+  await f.prompt("old", "next");
+  assert.equal(cleanups, 2);
+  f.boat.conversations = async () => [{ id: "c-new", running: false, prompts: 2 }];
+  f.boat.exec = async () => ({ exitCode: 75, stderr: "", stdout: "" });
+  await assert.rejects(f.setCompaction("old", { hardCompactTokens: 500_000 }), /prompt.*starting-/);
+});
+
+test("a second Flotilla client starting a turn invalidates an idle client's pending restart", async t => {
+  const { fake, fleet: first } = fleet();
+  const { fleet: other } = fleet(fake);
+  const home = mkdtempSync(join(tmpdir(), "flotilla-admission-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  await first.launch({ name: "shared", agent: "codex", model: "gpt-6.3-astra", task: "first" });
+  let reads = 0;
+  first.boat.conversations = async () => {
+    if (++reads === 2) await other.prompt("shared", "start after the idle snapshot");
+    return [{ id: "c-new", running: false, prompts: 1 }];
+  };
+  let stopAttempted = false;
+  first.boat.exec = other.boat.exec = async (_id, cmd) => {
+    if (cmd.includes("FLOTILLA_RELOAD")) {
+      // Keep the real lock guard, replacing the entire server operation.
+      cmd = cmd.slice(0, cmd.indexOf("python3 -I - <<'FLOTILLA_RELOAD'")) + "echo would-stop";
+      assert.ok(!cmd.includes("/proc"));
+    }
+    const script = localCompactScript(cmd);
+    const r = spawnSync("bash", ["-ec", script], { cwd: home, env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8" });
+    stopAttempted ||= r.stdout.includes("would-stop");
+    return { exitCode: r.status ?? -1, stdout: r.stdout, stderr: r.stderr };
+  };
+  await assert.rejects(first.setCompaction("shared", { hardCompactTokens: 560_000 }), /restart/);
+  assert.equal(stopAttempted, false);
+  assert.ok(fake.calls.some(c => c.path.endsWith("/prompt")));
+});
+
+test("live compaction reports no server separately from an unconfirmed restart", async () => {
+  const { fleet: f } = fleet();
+  await f.launch({ name: "worker", agent: "codex", task: "first" });
+  f.boat.conversations = async () => [{ id: "c-new", running: false, prompts: 1 }];
+  let stdout = "";
+  f.boat.exec = async () => ({ exitCode: 0, stdout, stderr: "" });
+  const update = () => f.setCompaction("worker", { hardCompactTokens: 560_000 });
+  await assert.rejects(update(), /confirm.*restart/i);
+  stdout = "absent\n";
+  assert.match((await update()).note, /no .*server/i);
+  stdout = "stopped\n";
+  assert.match((await update()).note, /stopped/i);
+});
+
+test("a live Claude edit keeps existing cache choices and never restarts Codex", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "claude", agent: "claude", task: "first" });
+  f.boat.conversations = async () => [{ id: "c-new", running: false, prompts: 1 }];
+  fake.calls.length = 0;
+  await f.setCompaction("claude", { hardCompactTokens: 360_000 });
+  const cmds = fake.calls.filter(c => c.path.endsWith("/commands"));
+  assert.equal(cmds.length, 1);
+  assert.match(cmds[0].body.command, /360000/);
+  assert.doesNotMatch(cmds[0].body.command, /CACHE_TTL|app-server/);
+});
+
+test("strict idle reads refuse missing flags, incomplete pages and malformed responses", async () => {
+  for (const raw of [{}, { conversations: [{ id: "a" }] }, { conversations: [], pageInfo: { hasMore: true } }]) {
+    const boat = new BoatClient({ apiKey: "test", fetch: async () => Response.json(raw) });
+    await assert.rejects(boat.conversations("bx_1", { strict: true }), /idle/);
+  }
+});
+
+test("a prompt cannot slip between a compaction idle check and the restart", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "idle", agent: "codex", task: "first" });
+  fake.calls.length = 0;
+  let start!: () => void, release!: () => void;
+  const writing = new Promise<void>(resolve => { start = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  f.boat.conversations = async () => [{ id: "c-new", running: false, prompts: 1 }];
+  f.boat.exec = async (_id, script) => {
+    if (script.includes("FLOTILLA_COMPACT")) {
+      start();
+      await resume;
+    }
+    return { exitCode: 0, stderr: "", stdout: "absent" };
+  };
+  const update = f.setCompaction("idle", { hardCompactTokens: 590_000 });
+  await writing;
+  const prompt = f.prompt("idle", "new work");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!fake.calls.some(c => c.path.endsWith("/prompt")));
+  release();
+  await update;
+  await prompt;
+  assert.ok(fake.calls.some(c => c.path.endsWith("/prompt")));
+});
+
+test("missing or unreadable idle state cannot trigger compaction", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "test", agent: "codex", task: "hi" });
+  fake.calls.length = 0;
+  const update = () => f.setCompaction("test", { hardCompactTokens: 510_000 });
+  await assert.rejects(update());
+  f.boat.conversations = async () => [];
+  await assert.rejects(update(), /idle/);
+  assert.ok(!fake.calls.some(c => c.path.endsWith("/commands")));
+});
+
+test("Claude uses the hard window, not a fictitious second turn-end threshold", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-claude-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  await configureWorker(home, "claude", undefined, undefined, { turnEndCompactTokens: 150_000, hardCompactTokens: 600_000 });
+  assert.equal(JSON.parse(readFileSync(join(home, ".claude/settings.json"), "utf8")).env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "600000");
 });
 
 test("launch refuses an account whose secret is missing, before creating anything", async () => {

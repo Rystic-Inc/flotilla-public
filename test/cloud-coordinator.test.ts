@@ -1,5 +1,7 @@
+import { localCompactScript } from "./setup.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -96,7 +98,7 @@ function fakeCloudBoat(opts: FakeBoatOptions = {}) {
       }
       if (sub === "/commands" && method === "POST") {
         commands.push({ id, command: String(body.command ?? "") });
-        return opts.command?.(body.command) ?? json(200, { exitCode: 0, stdout: "0\nok\n", stderr: "" });
+        return opts.command?.(body.command) ?? json(200, { exitCode: 0, stdout: body.command.includes("FLOTILLA_RELOAD") ? "absent\n" : "0\nok\n", stderr: "" });
       }
       if (sub === "/prompt" && method === "POST") {
         prompts.push({ id, body });
@@ -322,7 +324,7 @@ test("a Codex cloud coordinator gets its 38% threshold even if Boat drops the co
       if (mcp) run(mcp[0]);
       if (cmd.includes("FLOTILLA_COMPACT")) {
         if (++attempts === 1) return new Response("unavailable", { status: 503 });
-        run(cmd);
+        run(localCompactScript(cmd));
       }
     },
   });
@@ -335,10 +337,45 @@ test("a Codex cloud coordinator gets its 38% threshold even if Boat drops the co
   assert.equal(cc.starting, false);
   const config = JSON.parse(execFileSync("python3", ["-c", "import json, sys, tomllib; print(json.dumps(tomllib.load(open(sys.argv[1], 'rb'))))", join(home, ".codex/config.toml")], { encoding: "utf8" }));
   assert.equal(config.mcp_servers.flotilla.env.FLOTILLA_COORDINATOR, cc.id);
-  assert.equal(config.model_post_turn_compact_threshold_percent, 38);
-  assert.equal(config.model_auto_compact_token_limit, 400_000);
+  const managed = readFileSync(join(home, "managed_config.toml"), "utf8");
+  assert.match(managed, /model_post_turn_compact_threshold_percent = 38/);
+  assert.match(managed, /model_auto_compact_token_limit = 400000/);
   assert.equal(attempts, 2);
   assert.ok(!created.body.warnings?.some((w: string) => w.includes("compaction")));
+});
+
+test("the remote CLI accepts per-boat compaction flags at launch and between turns", async t => {
+  const fake = fakeCloudBoat();
+  const p = await openUi(fake);
+  t.after(() => p.ui.close());
+  const file = join(p.dir, "test-config.json");
+  writeFileSync(file, "{}");
+  const cli = (...args: string[]) => promisify(execFile)(process.execPath, ["bin/flotilla.mjs", "--remote", ...args], {
+    env: { PATH: process.env.PATH, HOME: p.dir, FLOTILLA_CONFIG: file, FLOTILLA_AUTH_TOKEN: "example", FLOTILLA_REMOTE_URL: p.ui.url },
+  });
+  await cli("launch", "custom", "--model", "gpt-6.3-astra", "--harness", "codex", "--turn-end-compact-tokens", "200000", "--hard-compact-tokens", "500000", "--task", "first");
+  assert.match(fake.commands.find(c => c.command.includes("FLOTILLA_COMPACT"))!.command, /"model_post_turn_compact_threshold_percent":24/);
+  p.fleet.boat.conversations = async () => [{ id: "c_bx_1", running: false, prompts: 1 }];
+  await cli("compaction", "custom", "--hard-compact-tokens", "550000");
+  assert.match(fake.commands.at(-2)!.command, /"model_auto_compact_token_limit":550000/);
+  await assert.rejects(cli("compaction", "custom", "--hard-compact-tokens", "2.5"), /integer/);
+});
+
+test("remote launch and live compaction forward both limits without changing the fleet defaults", async (t) => {
+  const fake = fakeCloudBoat();
+  const p = await openUi(fake);
+  t.after(() => p.ui.close());
+  const client = new RemoteClient({ url: p.ui.url });
+  const settings = { turnEndCompactTokens: 200_000, hardCompactTokens: 600_000 };
+  const result = await client.launch({ name: "custom", agent: "codex", model: "gpt-6.3-astra", task: "first", ...settings });
+  const script = fake.commands.find(c => c.command.includes("FLOTILLA_COMPACT"))!.command;
+  assert.match(script, /"model_auto_compact_token_limit":600000/);
+  assert.match(script, /"model_post_turn_compact_threshold_percent":24/);
+  assert.equal(p.fleet.config.hardCompactTokens, undefined);
+  p.fleet.boat.conversations = async () => [{ id: "c_bx_1", running: false, prompts: 1 }];
+  await client.setCompaction(result.boat, { hardCompactTokens: 550_000 });
+  assert.match(fake.commands.at(-2)!.command, /"model_auto_compact_token_limit":550000/);
+  assert.match(fake.commands.at(-1)!.command, /app-server/);
 });
 
 test("compaction warns after a second outage and does not retry a refusal", async (t) => {

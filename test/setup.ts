@@ -17,3 +17,13 @@ process.env.FLOTILLA_RELAY_STATE ??= join(mkdtempSync(join(tmpdir(), "flotilla-t
 const { fleetDefaults } = await import("../src/fleet.ts");
 fleetDefaults.commitCheck = async () => "unknown";
 fleetDefaults.githubReach = async () => ({ why: "was not checked (tests never ask GitHub)" });
+
+/** Never run the privileged boat command or write the host's Codex settings. */
+export function localCompactScript(command: string): string {
+  if (!command.includes("model_auto_compact_token_limit") && !command.includes("model_post_turn_compact_threshold_percent")) return command;
+  const managed = "/etc/codex/managed_config.toml";
+  if (!command.includes(managed)) throw new Error("expected managed Codex configuration");
+  const script = command.replace("sudo -n /usr/bin/python3 -I", "python3 -I").replace(managed, "managed_config.toml");
+  if (script.includes("sudo") || script.includes("/etc/")) throw new Error("unsafe test command");
+  return script;
+}
