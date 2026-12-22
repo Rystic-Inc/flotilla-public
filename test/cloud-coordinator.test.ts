@@ -249,7 +249,7 @@ test("cloud coordinator launches a dedicated coordinator boat with coordinator p
     assert.match(allCmds, /bundle\.gz\.b64/);
     assert.match(allCmds, /\.claude\.json/);
     assert.match(allCmds, /FLOTILLA_COORDINATOR/);
-    assert.ok(allCmds.includes("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), "the coordinator's own boat gets compaction too");
+    assert.match(allCmds, /CLAUDE_CODE_AUTO_COMPACT_WINDOW":\s*"400000"/);
 
     // Cloud coordinator boat is hidden from the worker boats sidebar, fleet_list, and waitAny, and guarded against coordinator actions.
     assert.deepEqual((await p.get("/api/boats")).body, []);
@@ -311,7 +311,7 @@ test("cloud coordinator launches a dedicated coordinator boat with coordinator p
   }
 });
 
-test("a Codex cloud coordinator gets its 38% threshold even if Boat drops the compaction command once", async (t) => {
+test("a Codex cloud coordinator gets its 24% threshold even if Boat drops the compaction command once", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "flotilla-cc-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const run = (script: string) => execFileSync("bash", ["-ec", script], { cwd: home, env: { HOME: home, PATH: process.env.PATH } });
@@ -337,8 +337,8 @@ test("a Codex cloud coordinator gets its 38% threshold even if Boat drops the co
   const config = JSON.parse(execFileSync("python3", ["-c", "import json, sys, tomllib; print(json.dumps(tomllib.load(open(sys.argv[1], 'rb'))))", join(home, ".codex/config.toml")], { encoding: "utf8" }));
   assert.equal(config.mcp_servers.flotilla.env.FLOTILLA_COORDINATOR, cc.id);
   const managed = readFileSync(join(home, "managed_config.toml"), "utf8");
-  assert.match(managed, /model_post_turn_compact_threshold_percent = 38/);
-  assert.match(managed, /model_auto_compact_token_limit = 400000/);
+  assert.match(managed, /model_post_turn_compact_threshold_percent = 24/);
+  assert.match(managed, /model_auto_compact_token_limit = 255000/);
   assert.equal(attempts, 2);
   assert.ok(!created.body.warnings?.some((w: string) => w.includes("compaction")));
 });

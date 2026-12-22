@@ -169,7 +169,7 @@ test("Sol and Astra get the same effective post-turn compaction threshold", (t) 
     writeFileSync(managed, "");
     assert.equal(run(testManagedScript(compactConfigScript({}, "codex", model))).status, 0);
     const text = readFileSync(managed, "utf8");
-    assert.match(text, /model_post_turn_compact_threshold_percent = 38/);
-    assert.match(text, /model_auto_compact_token_limit = 400000/);
+    assert.match(text, /model_post_turn_compact_threshold_percent = 24/);
+    assert.match(text, /model_auto_compact_token_limit = 255000/);
   }
 });

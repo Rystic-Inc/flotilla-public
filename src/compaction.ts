@@ -1,4 +1,5 @@
 import type { Config } from "./config.ts";
+import { logLine } from "./redact.ts";
 
 // Codex applies the percentage to the usable window, not the advertised context.
 // Both Boat models have max_context_window 872,000 and effective_context_window_percent 95.
@@ -20,30 +21,40 @@ export function compactOptions(args: CompactArgs): CompactOptions {
   return { turnEndCompactTokens: args.turn_end_compact_tokens, hardCompactTokens: args.hard_compact_tokens };
 }
 
-function validate(options: CompactOptions, live = false) {
-  for (const key of ["turnEndCompactTokens", "hardCompactTokens"] as const) {
+const keys = ["turnEndCompactTokens", "hardCompactTokens"] as const;
+
+function invalidLimits(options: CompactOptions, live = false) {
+  return keys.filter((key) => {
     const value = options[key];
-    if (value !== undefined && (!Number.isSafeInteger(value) || value < (live ? 1 : 0))) {
-      throw new Error(`${key} must be a ${live ? "positive" : "non-negative"} whole number of tokens`);
-    }
-  }
+    return value !== undefined && (!Number.isSafeInteger(value) || value < (live ? 1 : 0));
+  });
 }
+
+function validate(options: CompactOptions, live = false) {
+  const [key] = invalidLimits(options, live);
+  if (key) throw new Error(`${key} must be a ${live ? "positive" : "non-negative"} whole number of tokens`);
+}
+
+// Launch previews and coordinator turns reuse the same config. Warn once, without logging its values.
+const warned = new WeakMap<CompactConfig, string>();
 
 function launchLimits(config: CompactConfig, overrides: CompactOptions) {
   validate(overrides);
+  const invalid = invalidLimits(config);
+  const fields = invalid.join(", ");
+  if (fields && warned.get(config) !== fields) {
+    logLine(`warning: ignoring ${fields} in config; each limit must be a non-negative whole number of tokens`);
+    warned.set(config, fields);
+  }
+  const setting = (key: keyof CompactOptions) => overrides[key] ?? (invalid.includes(key) ? undefined : config[key]);
   const old = config.autoCompactTokens;
   const legacy = old === undefined ? undefined : Number.isSafeInteger(old) && old > 0 ? old : 0;
-  const limits = {
-    turnEndCompactTokens: overrides.turnEndCompactTokens ?? config.turnEndCompactTokens ?? legacy ?? 315_000,
-    hardCompactTokens: overrides.hardCompactTokens ?? config.hardCompactTokens ?? legacy ?? 400_000,
-  };
-  validate(limits);
-  return limits;
+  return { turnEnd: setting("turnEndCompactTokens"), hard: setting("hardCompactTokens") ?? legacy, legacy };
 }
 
 /** Claude has one auto-compact window, not a separate end-of-turn trigger. */
 export function claudeCompactEnv(config: CompactConfig, overrides: CompactOptions = {}): Record<string, string> {
-  const { hardCompactTokens } = launchLimits(config, overrides);
+  const hardCompactTokens = launchLimits(config, overrides).hard ?? 400_000;
   if (!hardCompactTokens) return {};
   return {
     CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(hardCompactTokens),
@@ -69,8 +80,12 @@ settings.setdefault("env", {}).update(${JSON.stringify(env)})
 path.write_text(json.dumps(settings, indent=2) + "\n")
 FLOTILLA_COMPACT`;
   }
+  const { turnEnd, hard, legacy } = launchLimits(config, overrides);
   if (harness !== "codex") return "";
-  return codexScript(launchLimits(config, overrides), model);
+  const percent = turnEnd === undefined && legacy !== undefined
+    ? legacyPercent(model, legacy)
+    : turnEndPercent(model, turnEnd ?? 199_000);
+  return codexScript(hard ?? 255_000, percent);
 }
 
 /** A live edit must not reset an omitted limit to today's fleet defaults. */
@@ -85,16 +100,23 @@ python3 -I - <<'FLOTILLA_CODEX_CHECK'
 ${CODEX_SERVERS}
 print(json.dumps(servers()))
 FLOTILLA_CODEX_CHECK
-${codexScript(options, model)}`;
+${codexScript(options.hardCompactTokens, turnEndPercent(model, options.turnEndCompactTokens))}`;
 }
 
-function codexScript({ hardCompactTokens, turnEndCompactTokens }: CompactOptions, model?: string): string {
+function turnEndPercent(model?: string, tokens?: number): number | undefined {
   const window = CODEX_WINDOWS.get(model ?? "");
+  return window && tokens ? Math.max(1, Math.min(100, Math.round((tokens / window) * 100))) : undefined;
+}
+
+// Existing autoCompactTokens configs used the advertised window, even rounding tiny limits to 0%.
+function legacyPercent(model: string | undefined, tokens: number): number | undefined {
+  return CODEX_WINDOWS.has(model ?? "") && tokens ? Math.min(100, Math.round((tokens / 1_050_000) * 100)) : undefined;
+}
+
+function codexScript(hardCompactTokens: number | undefined, percent: number | undefined): string {
   const limits = {
     ...(hardCompactTokens ? { model_auto_compact_token_limit: hardCompactTokens } : {}),
-    ...(window && turnEndCompactTokens
-      ? { model_post_turn_compact_threshold_percent: Math.max(1, Math.min(100, Math.round((turnEndCompactTokens / window) * 100))) }
-      : {}),
+    ...(percent !== undefined ? { model_post_turn_compact_threshold_percent: percent } : {}),
   };
   if (!Object.keys(limits).length) return "";
   // Only the managed layer beats Boat's --config. Don't run user Python startup

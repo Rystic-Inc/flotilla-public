@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BoatClient, dropSteerEchoes, normalizeEvent, parseStreamLine, unwrapSteer, type AgentEvent } from "../src/boat.ts";
-import type { CompactOptions } from "../src/compaction.ts";
+import { claudeCompactEnv, compactConfigScript, liveCompactScript, type CompactOptions } from "../src/compaction.ts";
 import { testManagedScript } from "./setup.ts";
 import { defaultConfig } from "../src/config.ts";
 import { parseEnvFile, resolveSecret } from "../src/env.ts";
@@ -232,13 +232,58 @@ async function configureWorker(home: string, agent: string, model?: string, toke
   execFileSync("bash", ["-euc", agent === "codex" ? testManagedScript(script) : script], { cwd: home, env: { PATH: process.env.PATH, HOME: home } });
 }
 
-test("an explicit 400k target is 48% of the usable Codex window, not the default 38%", async () => {
+test("autoCompactTokens preserves the old percentage, hard limit and Claude window", () => {
   for (const model of ["gpt-6.3-astra", "gpt-6.2-sol"]) {
-    const { fake, fleet: f } = fleet();
-    f.config.autoCompactTokens = 400_000;
-    await f.launch({ name: "worker", agent: "codex", model });
-    const script = fake.calls.find((c) => c.body?.command?.includes("FLOTILLA_COMPACT"))!.body.command;
-    assert.match(script, /threshold_percent"\s*:\s*48/);
+    for (const [tokens, percent] of [[400_000, 38], [300_000, 29], [1, 0], [5_250, 1], [2_000_000, 100]] as const) {
+      const config = { autoCompactTokens: tokens };
+      const script = compactConfigScript(config, "codex", model);
+      const limits = JSON.parse(script.match(/^limits = (.+)$/m)![1]);
+      assert.deepEqual(limits, { model_auto_compact_token_limit: tokens, model_post_turn_compact_threshold_percent: percent });
+      assert.equal(claudeCompactEnv(config).CLAUDE_CODE_AUTO_COMPACT_WINDOW, String(tokens));
+    }
+  }
+  for (const autoCompactTokens of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "400000" as any]) {
+    assert.equal(compactConfigScript({ autoCompactTokens }, "codex", "gpt-6.3-astra"), "");
+    assert.deepEqual(claudeCompactEnv({ autoCompactTokens }), {});
+  }
+});
+
+test("new compaction keys override the old key independently, including zero", () => {
+  const config = { autoCompactTokens: 400_000 };
+  const model = "gpt-6.3-astra";
+  const hard = compactConfigScript({ ...config, hardCompactTokens: 255_000 }, "codex", model);
+  assert.match(hard, /threshold_percent":38/);
+  assert.match(hard, /token_limit":255000/);
+  const end = compactConfigScript({ ...config, turnEndCompactTokens: 400_000 }, "codex", model);
+  assert.match(end, /threshold_percent":48/);
+  assert.match(end, /token_limit":400000/);
+  assert.match(compactConfigScript(config, "codex", model, { turnEndCompactTokens: 1 }), /threshold_percent":1/);
+  assert.doesNotMatch(compactConfigScript(config, "codex", model, { turnEndCompactTokens: 0 }), /threshold_percent/);
+  assert.deepEqual(claudeCompactEnv({ ...config, hardCompactTokens: 0 }), {});
+});
+
+test("bad compaction config warns once, falls back per harness and never weakens launch or live validation", (t) => {
+  const warnings: string[] = [];
+  t.mock.method(process.stderr, "write", (line: string) => { warnings.push(line); return true; });
+  const model = "gpt-6.3-astra";
+  for (const key of ["turnEndCompactTokens", "hardCompactTokens"] as const) {
+    for (const value of ["not-a-token-count", 1.5, -1, null]) {
+      const bad = { [key]: value } as CompactOptions;
+      const config = { turnEndCompactTokens: 400_000, hardCompactTokens: 350_000, ...bad };
+      warnings.length = 0;
+      for (let i = 0; i < 2; i++) {
+        const script = compactConfigScript(config, "codex", model);
+        assert.match(script, key === "turnEndCompactTokens" ? /threshold_percent":24/ : /threshold_percent":48/);
+        assert.match(script, key === "hardCompactTokens" ? /token_limit":255000/ : /token_limit":350000/);
+        assert.equal(claudeCompactEnv(config).CLAUDE_CODE_AUTO_COMPACT_WINDOW, key === "hardCompactTokens" ? "400000" : "350000");
+      }
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], new RegExp(key));
+      assert.match(warnings[0], /non-negative whole number/);
+      assert.doesNotMatch(warnings[0], /not-a-token-count/);
+      for (const harness of ["codex", "claude", "antigravity"]) assert.throws(() => compactConfigScript({}, harness, model, bad), new RegExp(key));
+      assert.throws(() => liveCompactScript(bad, model), new RegExp(key));
+    }
   }
 });
 
@@ -258,17 +303,17 @@ test("Codex compaction updates top-level keys without touching tables or duplica
     return text;
   };
   await configureWorker(home, "codex", "gpt-6.3-astra");
-  const once = check(400_000, 38);
+  const once = check(255_000, 24);
   const inode = statSync(file).ino;
   await configureWorker(home, "codex", "gpt-6.3-astra");
   assert.equal(readFileSync(file, "utf8"), once);
   assert.equal(statSync(file).ino, inode, "a retry should not replace an unchanged file");
   await configureWorker(home, "codex", "gpt-6.3-astra", 300_000);
-  check(300_000, 36); // legacy setting feeds both, now relative to the usable window
+  check(300_000, 29);
   await configureWorker(home, "codex", "gpt-6.2-sol", 300_000, { turnEndCompactTokens: 200_000 });
   check(300_000, 24);
   await configureWorker(home, "codex", "gpt-6.3-astra", undefined, { hardCompactTokens: 500_000 });
-  check(500_000, 38);
+  check(500_000, 24);
   await configureWorker(home, "codex", "gpt-6.3-astra", 0, { turnEndCompactTokens: 400_000, hardCompactTokens: 450_000 });
   check(450_000, 48);
   await configureWorker(home, "codex", "gpt-6.3-astra", 2_000_000);
@@ -279,7 +324,7 @@ test("Codex gets only a token limit when the model's window is unknown", async (
   const home = mkdtempSync(join(tmpdir(), "flotilla-codex-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   await configureWorker(home, "codex", "unknown-model");
-  assert.equal(readFileSync(join(home, "managed_config.toml"), "utf8").trim(), "model_auto_compact_token_limit = 400000");
+  assert.equal(readFileSync(join(home, "managed_config.toml"), "utf8").trim(), "model_auto_compact_token_limit = 255000");
 });
 
 test("Claude workers merge the compact window and cache lifetimes into existing settings", async (t) => {
@@ -288,6 +333,8 @@ test("Claude workers merge the compact window and cache lifetimes into existing 
   mkdirSync(join(home, ".claude"));
   const file = join(home, ".claude/settings.json");
   writeFileSync(file, JSON.stringify({ theme: "dark", env: { KEEP: "yes", CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000" } }));
+  await configureWorker(home, "claude");
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "400000");
   await configureWorker(home, "claude", undefined, 300_000, { turnEndCompactTokens: 150_000, hardCompactTokens: 250_000 });
   assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
     theme: "dark",
