@@ -829,8 +829,13 @@ export class BoatClient {
   }
 
   /** The conversations on a boat, and whether a turn is running in each. */
-  async conversations(id: string): Promise<ConversationInfo[]> {
+  async conversations(id: string, requireComplete = false): Promise<ConversationInfo[]> {
     const d = await this.call("GET", `/sandboxes/${id}/conversations`, undefined, `list conversations of boat ${id}`);
+    // A missing running flag is not evidence that it is safe to stop an app-server.
+    if (requireComplete && (!Array.isArray(d.conversations) || d.pageInfo?.hasMore ||
+        d.conversations.some((c: ConversationInfo) => !c?.id || typeof c.running !== "boolean"))) {
+      throw new Error("Boat did not confirm that every conversation is idle");
+    }
     return ((d.conversations ?? []) as any[]).map((c) => ({ id: String(c.id), running: Boolean(c.running), prompts: Number(c.prompts ?? 0) }));
   }
 

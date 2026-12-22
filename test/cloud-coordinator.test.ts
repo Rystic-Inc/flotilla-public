@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { BoatClient, BoatError, normalizeEvent, type AgentEvent } from "../src/boat.ts";
 import { parseCatalog } from "../src/catalog.ts";
+import { localManagedScript } from "./setup.ts";
 import { defaultConfig } from "../src/config.ts";
 import {
   COORDINATOR_NAMES,
@@ -322,7 +323,7 @@ test("a Codex cloud coordinator gets its 38% threshold even if Boat drops the co
       if (mcp) run(mcp[0]);
       if (cmd.includes("FLOTILLA_COMPACT")) {
         if (++attempts === 1) return new Response("unavailable", { status: 503 });
-        run(cmd);
+        run(localManagedScript(cmd));
       }
     },
   });
@@ -335,10 +336,25 @@ test("a Codex cloud coordinator gets its 38% threshold even if Boat drops the co
   assert.equal(cc.starting, false);
   const config = JSON.parse(execFileSync("python3", ["-c", "import json, sys, tomllib; print(json.dumps(tomllib.load(open(sys.argv[1], 'rb'))))", join(home, ".codex/config.toml")], { encoding: "utf8" }));
   assert.equal(config.mcp_servers.flotilla.env.FLOTILLA_COORDINATOR, cc.id);
-  assert.equal(config.model_post_turn_compact_threshold_percent, 38);
-  assert.equal(config.model_auto_compact_token_limit, 400_000);
+  const managed = readFileSync(join(home, "managed_config.toml"), "utf8");
+  assert.match(managed, /^model_post_turn_compact_threshold_percent = 38$/m);
+  assert.match(managed, /^model_auto_compact_token_limit = 400000$/m);
   assert.equal(attempts, 2);
   assert.ok(!created.body.warnings?.some((w: string) => w.includes("compaction")));
+});
+
+test("the home page verifies compaction overrides before launch and sends them through fleet_launch", async (t) => {
+  const fake = fakeCloudBoat();
+  const p = await openUi(fake);
+  t.after(() => p.ui.close());
+  const req = { name: "custom", agent: "codex", turn_end_compact_tokens: 400_000, hard_compact_tokens: 550_000 };
+  assert.equal((await p.post("/api/boats", { ...req, hard_compact_tokens: "oops" })).status, 400);
+  assert.equal(fake.createdRequests.length, 0);
+  const result = await new RemoteClient({ url: p.ui.url }).launch(req);
+  const edit = fake.commands.find((c) => c.id === result.id && c.command.includes("FLOTILLA_COMPACT"));
+  assert.ok(edit);
+  assert.match(edit.command, /model_auto_compact_token_limit.*550000/);
+  assert.match(edit.command, /model_post_turn_compact_threshold_percent.*48/);
 });
 
 test("compaction warns after a second outage and does not retry a refusal", async (t) => {

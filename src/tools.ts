@@ -3,6 +3,7 @@
 import { z } from "zod";
 import { assessmentSchema, boatTypeSchema, routingSettings } from "./routing.ts";
 import type { AgentEvent } from "./boat.ts";
+import { compactOptions } from "./compaction.ts";
 import { launchChoices } from "./catalog.ts";
 import { glanceFleet } from "./checkin.ts";
 import type { Config } from "./config.ts";
@@ -195,6 +196,8 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
       : {}),
     task: z.string().optional().describe("First prompt for the agent"),
     type: z.enum(["small", "default", "large", "xlarge"]).optional(),
+    turn_end_compact_tokens: z.number().int().nonnegative().optional().describe("Codex turn-end target in tokens on this boat (0 skips setup)"),
+    hard_compact_tokens: z.number().int().nonnegative().optional().describe("Codex hard limit or Claude Code auto-compact window in tokens on this boat (0 skips setup)"),
     ttl_minutes: z.number().positive().max(1440).optional().describe("Minutes before the boat is removed (at most 1440)"),
     network: z.enum(["allow", "open", "deny"]).optional().describe("Outbound network policy: allow (default allow-list), open (unrestricted, opt-in), or deny"),
     network_allow: z
@@ -299,6 +302,7 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
           ...(made ? { trialByName: true } : {}),
           // No accounts named, or an empty list: the model's account and the pack's accounts, as a launch with none.
           accounts: Array.isArray(a.accounts) && a.accounts.length ? a.accounts : undefined,
+          ...compactOptions(a),
           ttlSeconds: a.ttl_minutes ? Math.round(a.ttl_minutes * 60) : undefined,
           allowEnvFiles: a.allow_env_files,
           ...(networkAllow.length ? { networkAllow } : {}),
@@ -413,6 +417,16 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
         const r = await fleet.exec(a.name, a.command, a.timeout_seconds);
         return { exit_code: r.exitCode, stdout: clip(r.stdout, 6000), stderr: clip(r.stderr, 2000) };
       },
+    },
+    {
+      name: "fleet_compaction",
+      description: "Change one or both compaction limits on an idle Codex boat. The next prompt reloads Codex with the same conversation.",
+      shape: {
+        name: z.string(),
+        turn_end_compact_tokens: z.number().int().positive().optional(),
+        hard_compact_tokens: z.number().int().positive().optional(),
+      },
+      run: async (fleet, a, ctx) => fleet.setCompaction(a.name, compactOptions(a), ctx?.coordinator),
     },
     {
       name: "fleet_extend",

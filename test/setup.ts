@@ -17,3 +17,12 @@ process.env.FLOTILLA_RELAY_STATE ??= join(mkdtempSync(join(tmpdir(), "flotilla-t
 const { fleetDefaults } = await import("../src/fleet.ts");
 fleetDefaults.commitCheck = async () => "unknown";
 fleetDefaults.githubReach = async () => ({ why: "was not checked (tests never ask GitHub)" });
+
+/** Exercise the actual managed TOML edit under a test HOME. Never run sudo or write to /etc. */
+export function localManagedScript(command: string): string {
+  const prefix = "sudo -n python3 -I - /etc/codex/managed_config.toml <<'FLOTILLA_COMPACT'";
+  // Discard the live process probe, which has its own fake /proc test.
+  command = command.split("\nFLOTILLA_SERVERS\n").at(-1)!;
+  if (!command.startsWith(prefix)) throw new Error("expected a Codex managed config edit");
+  return command.replace(prefix, "python3 -I - managed_config.toml <<'FLOTILLA_COMPACT'");
+}

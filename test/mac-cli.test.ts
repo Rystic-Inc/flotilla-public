@@ -147,6 +147,26 @@ function mac(url: string, cloud: Partial<CloudConfig> = {}) {
   return { dir, env, run, local: new WorkStore(join(dir, "work.json")), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
+test("compaction flags reach a remote idle boat and reject malformed input", async (t) => {
+  const home = await homeBox();
+  const m = mac(home.ui.url);
+  t.after(async () => { m.cleanup(); await home.close(); });
+  home.boat.add("bx_one", "me-one");
+  home.boat.boxes.get("bx_one").labels["flotilla.harness"] = "codex";
+  const commands: string[] = [];
+  home.fleet.boat.exec = async (_id, command) => {
+    commands.push(command);
+    return { exitCode: 0, stdout: "11:456:100", stderr: "" };
+  };
+  const bad = await m.run(["launch", "bad", "--agent", "claude", "--turn-end-compact-tokens", "abc"]);
+  assert.match(bad.stderr, /integer/);
+  const r = await m.run(["compaction", "me-one", "--hard-compact-tokens", "520000"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /520000/);
+  assert.match(commands[0], /model_auto_compact_token_limit.*520000/);
+  assert.match(commands[1], /app-server/);
+});
+
 test("work ls, add, set, attach and rm, and stop, go through the home box when the default is remote; this machine's items stay its own", async () => {
   const home = await homeBox();
   const m = mac(home.ui.url);

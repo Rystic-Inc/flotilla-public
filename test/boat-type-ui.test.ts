@@ -187,6 +187,11 @@ test("The launch form sends custom selectors only when visible, including in sha
     });
   }
   assert.equal(body("off").model, "astra");
+  assert.equal(body("off").hard_compact_tokens, undefined);
+  field("hardCompactTokens").value = "510000";
+  field("turnEndCompactTokens").value = "0";
+  assert.equal(body("auto").hard_compact_tokens, 510_000);
+  assert.equal(body("auto").turn_end_compact_tokens, 0);
   assert.equal(body("shadow").assessment.scope, "parse.ts");
   assert.equal(body("shadow").model, "astra");
   assert.equal(body("auto").model, undefined);

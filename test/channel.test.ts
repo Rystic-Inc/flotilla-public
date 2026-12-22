@@ -653,6 +653,9 @@ test("the local coordinator passes compaction and cache defaults to the SDK with
   config.autoCompactTokens = 250_000;
   process.env.CLAUDE_CODE_PROMPT_CACHE_TTL = "5m";
   assert.deepEqual(await turn(), { ...defaults, CLAUDE_CODE_AUTO_COMPACT_WINDOW: "250000", CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" });
+  config.turnEndCompactTokens = -1; // Codex-only settings do not affect Claude.
+  config.hardCompactTokens = 500_000;
+  assert.deepEqual(await turn(), { ...defaults, CLAUDE_CODE_AUTO_COMPACT_WINDOW: "500000", CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" });
   process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = "300000";
   process.env.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL = "5m";
   assert.deepEqual(await turn(), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "300000", CLAUDE_CODE_PROMPT_CACHE_TTL: "5m", CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "5m" });
