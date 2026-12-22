@@ -12,7 +12,7 @@ import { CREDENTIALS, hostsOfAccounts, isServiceAccount, kindsOf, loadCatalog, t
 import { parseRoutingSettings, readRoutingLabel, resolveLaunch, routingLabel, routingSettings, type RoutingAsk, type RoutingDecision } from "./routing.ts";
 import { delegationRules, delegationScript } from "./delegation.ts";
 import { cleanPerson, gitEmail, personOf, pushCiFor, type Account, type Config, type Pack } from "./config.ts";
-import { compactConfigScript } from "./compaction.ts";
+import { compactConfigScript, compactPatchScript, reserveCodex, stopCodexServer, type CompactOptions, type CompactionResult } from "./compaction.ts";
 import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
 import { normalizeRepo } from "./packs.ts";
 import { githubTokenReach, reachWithin, type GitHubReach } from "./github-reach.ts";
@@ -217,7 +217,7 @@ export interface BoatInfo {
   expiresAt?: string;
 }
 
-export interface LaunchOptions extends Pick<RoutingAsk, "boatType" | "assessment" | "escalate" | "trialByName"> {
+export interface LaunchOptions extends CompactOptions, Pick<RoutingAsk, "boatType" | "assessment" | "escalate" | "trialByName"> {
   name: string;
   /** A preset from the config, or a harness name; harness, model, effort and accounts override a preset. */
   agent?: string;
@@ -1202,6 +1202,7 @@ export class Fleet {
     if (!NAME_RE.test(opts.name)) throw new Error(`boat name ${JSON.stringify(opts.name)} must be lower-case letters, digits and dashes, at most 40`);
     const projected = await this.plan(opts);
     const { plan } = projected;
+    const compact = compactConfigScript(this.config, plan.harness, plan.model, opts);
     // No pack named means the default one; "none" means none.
     const packName = opts.pack === undefined ? this.config.defaultPack : opts.pack === "none" || opts.pack === "" ? undefined : opts.pack;
     const pack = packName ? this.config.packs[packName] : undefined;
@@ -1275,7 +1276,7 @@ export class Fleet {
     const env = { ...pack?.env, ...resolvedEnv, ...rysticEnv, ...opts.env, ...coordEnv };
     // A bounded Worker never gets a launch key, even under a launch-capable pack.
     const mayLaunch = projected.routing?.selected !== "worker" && Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth;
-    return { ...projected, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, item, by, home, mayLaunch };
+    return { ...projected, compact, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, item, by, home, mayLaunch };
   }
 
   /**
@@ -1877,7 +1878,7 @@ export class Fleet {
       if (kit && opts.registerFlotillaMcp) {
         await step("registering flotilla MCP tools", flotillaMcpConfigScript(harness, opts.coordinatorIdentity), 60);
       }
-      const compact = compactConfigScript(this.config, harness, plan.model);
+      const { compact } = checked;
       if (compact) {
         // Boat does not retry a POST. This edit is idempotent even if only the reply was lost.
         const warning = `could not configure ${harness} context compaction on ${opts.name}`;
@@ -2085,6 +2086,47 @@ export class Fleet {
     return theirs.map((b) => b.name);
   }
 
+  private async requireIdle(b: BoatInfo) {
+    const [current, last, conversations] = await Promise.all([
+      this.boat.get(b.id), this.boat.latestPrompt(b.id), this.boat.conversations(b.id, true),
+    ]);
+    const conversation = toInfo(current).conversationId ?? b.conversationId;
+    if (!["ready", "idle"].includes(current.state) || conversations.some((c) => c.running) ||
+        (conversation && !conversations.some((c) => c.id === conversation)) ||
+        (last && !["finished", "failed", "cancelled", "canceled", "interrupted"].includes(last.status ?? ""))) {
+      throw new Error(`${b.name} must be idle to change compaction`);
+    }
+  }
+
+  async setCompaction(name: string, options: CompactOptions): Promise<CompactionResult> {
+    const b = await this.find(name);
+    const script = compactPatchScript(b.harness, b.model, options);
+    if (this.admitted.has(b.name)) {
+      throw new Error(`${name} must be idle to change compaction`);
+    }
+    const release = b.harness === "codex" ? reserveCodex(this.senders.dir, b.id) : undefined;
+    try {
+      await this.requireIdle(b);
+      const edit = await this.boat.exec(b.id, script, 30);
+      if (edit.exitCode !== 0) throw new Error(`could not configure compaction on ${name} (exit ${edit.exitCode})`);
+      const result: CompactionResult = { boat: b.name, harness: b.harness, postTurnCompactTokens: options.postTurnCompactTokens, hardCompactTokens: options.hardCompactTokens };
+      if (b.harness === "codex") {
+        try {
+          await this.requireIdle(b);
+          const stop = await this.boat.exec(b.id, stopCodexServer, 30);
+          const status = stop.stdout.trim().split("\n").at(-1);
+          if (stop.exitCode !== 0 || (status !== "stopped" && status !== "not-running")) throw new Error(`could not stop Codex app-server (exit ${stop.exitCode})`);
+          result.codexServer = status;
+        } catch (error) {
+          throw new Error(`compaction written on ${name}; retry when idle to reload Codex: ${(error as Error).message}`);
+        }
+      }
+      return result;
+    } finally {
+      release?.();
+    }
+  }
+
   /**
    * Starts a turn. Continues the boat's conversation unless `fresh`; when that
    * conversation is stuck, resets it first and says so in the turn (unless the
@@ -2093,22 +2135,27 @@ export class Fleet {
   async prompt(name: string, text: string, opts: { fresh?: boolean; checked?: boolean; sender?: string; expectedId?: string } = {}): Promise<Turn> {
     const b = await this.find(name);
     if (opts.expectedId && b.id !== opts.expectedId) throw new Error(`boat ${name} was replaced`);
-    const resume = opts.fresh ? undefined : b.conversationId;
-    // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
-    const reset = Boolean(resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
-    if (!resume && b.role !== "coordinator") text += waitingNote(b.harness, b.pushCi);
-    const run = await this.boat.prompt(b.id, {
-      prompt: reset ? STUCK_NOTE + text : text,
-      provider: b.harness,
-      ...(b.model ? { model: b.model } : {}),
-      ...(b.effort ? { reasoningEffort: b.effort } : {}),
-      ...(resume ? { conversationId: resume } : { new: true }),
-    });
-    this.senders.prompt(b.id, run.promptId, opts.sender);
-    if (run.conversationId !== b.conversationId) {
-      await this.boat.setLabels(b.id, labelsOf({ ...b, conversationId: run.conversationId }));
+    const release = b.harness === "codex" ? reserveCodex(this.senders.dir, b.id) : undefined;
+    try {
+      const resume = opts.fresh ? undefined : b.conversationId;
+      // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
+      const reset = Boolean(resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
+      if (!resume && b.role !== "coordinator") text += waitingNote(b.harness, b.pushCi);
+      const run = await this.boat.prompt(b.id, {
+        prompt: reset ? STUCK_NOTE + text : text,
+        provider: b.harness,
+        ...(b.model ? { model: b.model } : {}),
+        ...(b.effort ? { reasoningEffort: b.effort } : {}),
+        ...(resume ? { conversationId: resume } : { new: true }),
+      });
+      this.senders.prompt(b.id, run.promptId, opts.sender);
+      if (run.conversationId !== b.conversationId) {
+        await this.boat.setLabels(b.id, labelsOf({ ...b, conversationId: run.conversationId }));
+      }
+      return { promptId: run.promptId, conversationId: run.conversationId, ...(reset ? { reset: true as const } : {}) };
+    } finally {
+      release?.();
     }
-    return { promptId: run.promptId, conversationId: run.conversationId, ...(reset ? { reset: true as const } : {}) };
   }
 
   /** Interrupts the boat's conversation when its last turn shows it is stuck; true when it was. */

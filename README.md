@@ -173,27 +173,57 @@ file only you can read when no keyring is available. The config,
 - **`packs`**: house rules, files and a setup script every boat of a kind starts with.
 - **`defaults`**: per harness, the model a boat gets when none is named and the
   effort it gets when the model takes it. Out of the box Claude Code starts on
-  Opus 5.5 and Codex on GPT-6.2 Astra, both at `xhigh`:
+  Opus 5.5 and Codex on GPT-6.3 Astra, both at `xhigh`:
   `"defaults": { "claude": { "model": "opus-5-5", "effort": "xhigh" } }`.
   The page offers these first, and what you pick or pass wins.
-- **`autoCompactTokens`**: the context size to aim for before compacting a
-  conversation on new boats and coordinators (default `400000`). Set this
-  top-level field to `0` to skip both compaction and cache defaults. Changing
-  it does not reconfigure running boats. If the connection breaks or Boat
-  returns a server error while setting up compaction, Flotilla tries that
-  step once more before the first prompt. A failed setup warns but does
-  not stop the launch.
+- **`postTurnCompactTokens`**: Codex's target at the end of a turn (default
+  `315000`). Flotilla rounds to the nearest whole percent of the working
+  window, from 1% to 100%. For `gpt-6.3-astra` and `gpt-6.2-sol` that's
+  828,400 tokens: 38% by default (314,792 tokens), or 24% for a target of
+  200,000. For other models Flotilla sets only the hard limit.
+- **`hardCompactTokens`**: Codex's limit even in the middle of a turn
+  (default `400000`). Set it above the turn-end target if you want room to
+  finish the turn. Flotilla writes both settings to
+  `/etc/codex/managed_config.toml` with noninteractive sudo, so the image's
+  command-line limit cannot override them.
 
-Flotilla requests that window and a one-hour prompt cache for Claude Code
-and its subagents. The local coordinator keeps any values you set in its
-environment.
+These are top-level settings for new boats and coordinators. The old
+`autoCompactTokens` still supplies either value you haven't set; an explicit
+`400000`, for example, now requests 48% at turn end and 400,000 hard. Zero
+in the config skips setting that limit. With neither new key,
+`"autoCompactTokens": 0` still skips all compaction and cache setup.
+On a connection or server error during setup Flotilla tries once more
+before the first prompt. A failed setup warns but doesn't stop launch.
 
-Flotilla writes a token limit for Codex, but Boat's command-line limit takes
-precedence. **The Codex turn-end compaction threshold applies only to models
-in Flotilla's context window table.** Currently that table lists only
-`gpt-6.3-astra`, which gets a threshold of 38% by default. Flotilla's built-in
-Codex default, `gpt-6.2-astra`, is not in the table yet, so it gets only the
-token limit that Boat overrides. Other harnesses are unchanged.
+Claude Code has [one auto-compact window](https://code.claude.com/docs/en/env-vars),
+not an independent end-of-turn trigger. Flotilla uses `hardCompactTokens`
+for `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (use at least 100,000) and requests a
+one-hour prompt cache for Claude Code and its subagents. The local coordinator
+keeps values already in its environment. Other harnesses are unchanged.
+
+Override either value for one launch under **More options**, in
+`fleet_launch` or `fleet_launch_many` (`post_turn_compact_tokens`,
+`hard_compact_tokens`), or on the CLI. Editing the config doesn't touch
+running boats. To change an existing boat, use `compaction` between turns:
+
+```sh
+flotilla launch docs --agent codex --post-turn-compact-tokens 200000 --hard-compact-tokens 350000
+flotilla compaction docs --hard-compact-tokens 380000
+```
+
+Both commands also work with `--remote`. Overrides take positive token
+counts. A turn-end override requires a known Codex window and must be in
+the range 8,284–828,400. On Claude boats override only the hard limit.
+`compaction` leaves omitted limits alone. It refuses a busy boat or an
+incomplete conversation list. For Codex it checks again after writing,
+then stops Boat's Codex app-server. The next prompt starts it with the
+new settings and the same conversation. The result says `stopped` or
+`not-running` if there was no server to stop. Flotilla serializes prompt
+submission and restart within one home. Don't send prompts from outside
+that home during the update: Boat's idle check and stop aren't atomic.
+If the second check or stop fails, the file has changed; retry the command
+when idle. On Claude boats the command edits the settings without stopping
+a process.
 
 Which models exist, and which kind of account each needs, comes from Boat's
 live list (`https://boat.dev/api/provider-models`), saved on this machine for

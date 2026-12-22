@@ -360,11 +360,13 @@
           <span class="sims-list" id="simsExtra" hidden></span>
         </div>
         <details class="more-opts wide" id="moreOpts">
-          <summary title="Machine size, starter workspace, auto-stop time, network and coordinator">More options <span class="sub" id="moreSummary"></span></summary>
+          <summary title="Machine size, starter workspace, auto-stop time, compaction, network and coordinator">More options <span class="sub" id="moreSummary"></span></summary>
           <div id="more">
             <label class="fld"><span class="fl">Machine size</span><select id="size" title="The boat's machine. Larger sizes use Boat time faster.">
               <option value="small">small · 2 vCPU, 4 GB</option><option value="default">default · 4 vCPU, 8 GB</option><option value="large">large · 8 vCPU, 16 GB</option><option value="xlarge">xlarge · 16 vCPU, 32 GB</option></select></label>
             <label class="fld"><span class="fl">Auto-stop after (minutes)</span><input id="ttl" type="number" min="5" max="1440" step="5" title="Minutes before the boat is automatically stopped"></label>
+            <label class="fld"><span class="fl">Codex turn-end target (tokens)</span><input id="postTurnCompactTokens" type="number" min="1" placeholder="Fleet default"></label>
+            <label class="fld"><span class="fl">Hard limit / Claude window (tokens)</span><input id="hardCompactTokens" type="number" min="1" placeholder="Fleet default"></label>
             <label class="fld"><span class="fl">Starter workspace</span><select id="pack" title="Repositories, accounts, and setup a boat starts with"></select></label>
             <label class="fld"><span class="fl">Network</span><select id="network" title="Outbound network policy. Allow-list covers model APIs, package registries and GitHub; choose Open on purpose for unrestricted internet.">
               <option value="allow">allow-list (default)</option><option value="open">open (unrestricted internet)</option><option value="deny">deny (offline)</option></select></label>
@@ -1339,6 +1341,7 @@ function launchRequest() {
   if (sims.length) body.sims = sims;
   if ($("launchCoord").value) body.coordinator = $("launchCoord").value;
   if (Number($("ttl").value) > 0) body.ttl_minutes = Number($("ttl").value);
+  for (const key of ["postTurnCompactTokens", "hardCompactTokens"]) if ($(key).value) body[key] = Number($(key).value);
   if (name) body.name = name; if (task) body.task = task;
   return body;
 }
@@ -1368,7 +1371,7 @@ $("launch").onsubmit = async (ev) => {
     note(`Launching ${r.boat}: ${r.model} on ${r.accounts.join(", ") || "no account"}${r.sims?.length ? ` with ${r.sims.join(", ")}` : ""}. It takes a minute or so; it opens here when it is ready.`);
     $("launchName").value = ""; $("launchTask").value = ""; closeLaunch(false);
     $("launchPreview").hidden = true; $("deliverable").value = "other";
-    for (const id of ["scope", "approach", "check"]) $(id).value = "";
+    for (const id of ["scope", "approach", "check", "postTurnCompactTokens", "hardCompactTokens"]) $(id).value = "";
     for (const id of ["needsDocs", "lowRisk", "settled"]) $(id).checked = false;
     fillOptions();
     await loadBoats();

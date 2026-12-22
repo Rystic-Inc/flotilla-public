@@ -2333,7 +2333,7 @@ export async function serveUi(
         const name = String(body.name ?? "").trim() || (await fleet.freeName(String(body.model ?? body.agent ?? body.harness ?? route.boatType ?? "boat").split(":").at(-1)!));
         if (launching.has(name) && !launching.get(name)!.doneAt) return send(res, 409, { error: `${name} is already launching` });
         const launchArgs: Record<string, unknown> = { name };
-        for (const k of ["agent", "harness", "model", "effort", "accounts", "pack", "sims", "task", "type", "item"] as const) {
+        for (const k of ["agent", "harness", "model", "effort", "accounts", "pack", "sims", "task", "type", "item", "postTurnCompactTokens", "hardCompactTokens"] as const) {
           if (body[k] !== undefined) launchArgs[k] = body[k];
         }
         if (body.network !== undefined) {
@@ -2531,6 +2531,17 @@ export async function serveUi(
         if (coordinator && !seats.has(String(coordinator))) return send(res, 400, { error: `no coordinator ${coordinator}` });
         try {
           return send(res, 200, { moved: await fleet.assign(move[1], coordinator ? String(coordinator) : undefined), coordinator: coordinator || null });
+        } catch (e) {
+          return send(res, 400, { error: (e as Error).message });
+        }
+      }
+
+      const compact = /^\/api\/boats\/([a-z0-9-]+)\/compaction$/.exec(path);
+      if (compact && req.method === "POST") {
+        if (!fleet) return send(res, 400, { error: "Connect your Boat API key first (open Setup)." });
+        try {
+          const { postTurnCompactTokens, hardCompactTokens } = await readJson(req);
+          return send(res, 200, await fleet.setCompaction(compact[1], { postTurnCompactTokens, hardCompactTokens }));
         } catch (e) {
           return send(res, 400, { error: (e as Error).message });
         }

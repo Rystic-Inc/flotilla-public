@@ -198,6 +198,11 @@ test("The launch form sends custom selectors only when visible, including in sha
   field("boatType").value = "";
   assert.equal(body("auto").model, "astra");
   assert.equal(body("auto").boatType, undefined);
+  assert.equal(body("auto").hardCompactTokens, undefined);
+  field("hardCompactTokens").value = "350000";
+  field("postTurnCompactTokens").value = "190000";
+  assert.equal(body("auto").hardCompactTokens, 350_000);
+  assert.equal(body("auto").postTurnCompactTokens, 190_000);
 });
 
 test("Tree and Usage retain the assignment with the sandbox after a restart and name reuse", () => {

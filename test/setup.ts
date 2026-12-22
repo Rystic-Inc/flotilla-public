@@ -17,3 +17,10 @@ process.env.FLOTILLA_RELAY_STATE ??= join(mkdtempSync(join(tmpdir(), "flotilla-t
 const { fleetDefaults } = await import("../src/fleet.ts");
 fleetDefaults.commitCheck = async () => "unknown";
 fleetDefaults.githubReach = async () => ({ why: "was not checked (tests never ask GitHub)" });
+
+/** Never run privileged commands, touch the real managed file or stop a server in tests. */
+export function tempCompactScript(script: string, file: string): string {
+  const local = script.replace("sudo -n /usr/bin/python3 -I", "python3 -I").replaceAll("/etc/codex/managed_config.toml", file);
+  if (/sudo|\/etc\/codex|\/proc|SIGTERM/.test(local)) throw new Error("unsafe compaction test");
+  return local;
+}

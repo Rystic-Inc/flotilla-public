@@ -1,3 +1,4 @@
+import { tempCompactScript } from "./setup.ts";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -167,9 +168,9 @@ test("Sol and Astra get the same effective post-turn compaction threshold", (t) 
   mkdirSync(agents, { recursive: true });
   for (const model of [sol, astra]) {
     writeFileSync(config, "");
-    assert.equal(run(compactConfigScript({} as Config, "codex", model)).status, 0);
+    assert.equal(run(tempCompactScript(compactConfigScript({ postTurnCompactTokens: 400_000 } as Config, "codex", model), config)).status, 0);
     const text = readFileSync(config, "utf8");
-    assert.match(text, /model_post_turn_compact_threshold_percent = 38/);
+    assert.match(text, /model_post_turn_compact_threshold_percent = 48/);
     assert.match(text, /model_auto_compact_token_limit = 400000/);
   }
 });

@@ -24,6 +24,7 @@ Boats
   flotilla launch [name] [--agent <preset|harness>] [--model <model>] [--account <name>]...
                   [--effort <level>] [--sim <name>]... [--task "<first prompt>"] [--wait]
                   [--pack <pack>|none] [--type small|default|large|xlarge] [--ttl <minutes>]
+                  [--post-turn-compact-tokens <n>] [--hard-compact-tokens <n>]
                   [--network allow|open|deny] [--allow-host <host>]... [--allow-env-files]
                   [--coordinator <id>] [--item <work item id>]
                   [--boat-type auto|worker|senior|scientist] [--assessment <JSON file>] [--escalate]
@@ -40,6 +41,7 @@ Boats
   flotilla follow <name>                                live events until interrupted
   flotilla interrupt <name>
   flotilla exec <name> "<command>"
+  flotilla compaction <name> [--post-turn-compact-tokens <n>] [--hard-compact-tokens <n>]  change limits while idle
   flotilla network <name> <allow|open|deny> [--allow-host <host>]...  change a boat's outbound network policy
   flotilla extend <name> [--hours <n> | --minutes <n>] [--json]  give a boat more time: it now ends that long from now
       (default 1 hour), never past boat.maxLifetimeSeconds after it started (12 hours by default); says when that caps it
@@ -129,7 +131,7 @@ Cloud
       Coordinator turns the restart cuts short carry on once the page is back.
   flotilla cloud use <remote|local|name>                choose whether CLI commands target cloud by default, or which home boat
       this machine points at (one \`cloud up <name>\` brought up; each home boat's tokens are kept under its own name).
-      Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, extend, sims, options, usage, tree, work, open.
+      Pass --remote (or --local) on ls, launch, prompt, tell, read, exec, interrupt, stop, network, compaction, extend, sims, options, usage, tree, work, open.
       With a home boat configured, up, ui and launch start nothing on this machine unless --local is passed;
       up --remote (or ui --remote) opens the home boat's page.
 
@@ -225,6 +227,8 @@ async function main(argv: string[]): Promise<void> {
       type: { type: "string" },
       "max-boats": { type: "string" },
       ttl: { type: "string" },
+      "post-turn-compact-tokens": { type: "string" },
+      "hard-compact-tokens": { type: "string" },
       hours: { type: "string" },
       minutes: { type: "string" },
       task: { type: "string" },
@@ -658,7 +662,11 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
 
-  const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "network", "extend", "sims", "options", "usage", "tree"]);
+  const REMOTE_COMMANDS = new Set(["ls", "launch", "prompt", "tell", "read", "interrupt", "exec", "stop", "network", "compaction", "extend", "sims", "options", "usage", "tree"]);
+  const compact = {
+    ...(values["post-turn-compact-tokens"] !== undefined ? { postTurnCompactTokens: Number(values["post-turn-compact-tokens"]) } : {}),
+    ...(values["hard-compact-tokens"] !== undefined ? { hardCompactTokens: Number(values["hard-compact-tokens"]) } : {}),
+  };
   const route = command === "launch" ? parseRoutingLaunch({
     boatType: values["boat-type"], escalate: values.escalate,
     assessment: values.assessment ? JSON.parse(readFileSync(expandHome(values.assessment), "utf8")) : undefined,
@@ -717,6 +725,7 @@ async function main(argv: string[]): Promise<void> {
         if (!values.agent && !values.harness && !values.model && !route.boatType && !route.escalate) fail("launch needs --agent, --harness, --model or --boat-type");
         if (values.network && !["allow", "open", "deny"].includes(values.network)) fail("--network must be allow, open or deny");
         const r = await remote.launch({
+          ...compact,
           ...route,
           item: values.item,
           ...(name ? { name } : {}),
@@ -771,6 +780,8 @@ async function main(argv: string[]): Promise<void> {
         process.exitCode = r.exit_code;
         return;
       }
+      case "compaction":
+        return out(await remote.setCompaction(need("a boat name", name), compact));
       case "network": {
         const target = need("a boat name", name);
         const mode = need("a mode (allow, open or deny)", positionals[1]);
@@ -884,6 +895,7 @@ async function main(argv: string[]): Promise<void> {
       if (values.network && !["allow", "open", "deny"].includes(values.network)) fail("--network must be allow, open or deny");
       const boatName = name ?? (await fleet.freeName(values.model ?? values.agent ?? values.harness ?? route.boatType ?? "senior"));
       const r = await fleet.launch({
+        ...compact,
         name: boatName,
         ...route,
         agent: values.agent,
@@ -910,6 +922,8 @@ async function main(argv: string[]): Promise<void> {
       else if (!r.turn) process.stdout.write(`  Give it work: flotilla prompt ${r.name} "…"\n`);
       return;
     }
+    case "compaction":
+      return out(await fleet.setCompaction(need("a boat name", name), compact));
     case "network": {
       const target = need("a boat name", name);
       const mode = need("a mode (allow, open or deny)", positionals[1]);
