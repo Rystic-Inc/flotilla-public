@@ -1,6 +1,6 @@
 // The fleet: boats that flotilla launched, found again by their Boat labels,
 // so no local state file has to stay in step with the account.
-import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isTransient, waitingNote, waitingRule, type AgentEvent, type CreateSandbox, type CredentialProfile, type NetworkPolicy, type Sandbox } from "./boat.ts";
+import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isLiveSandbox, isTransient, waitingNote, waitingRule, type AgentEvent, type CreateSandbox, type CredentialProfile, type NetworkPolicy, type Sandbox } from "./boat.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -12,7 +12,7 @@ import { CREDENTIALS, hostsOfAccounts, isServiceAccount, kindsOf, loadCatalog, t
 import { parseRoutingSettings, readRoutingLabel, resolveLaunch, routingLabel, routingSettings, type RoutingAsk, type RoutingDecision } from "./routing.ts";
 import { delegationRules, delegationScript } from "./delegation.ts";
 import { cleanPerson, gitEmail, personOf, pushCiFor, type Account, type Config, type Pack } from "./config.ts";
-import { compactConfigScript } from "./compaction.ts";
+import { compactConfigScript, liveCompactScript, stopCodexScript, type CompactOptions } from "./compaction.ts";
 import { expandHome, loadEnv, parseEnvFile, resolveSecret } from "./env.ts";
 import { normalizeRepo } from "./packs.ts";
 import { githubTokenReach, reachWithin, type GitHubReach } from "./github-reach.ts";
@@ -217,7 +217,7 @@ export interface BoatInfo {
   expiresAt?: string;
 }
 
-export interface LaunchOptions extends Pick<RoutingAsk, "boatType" | "assessment" | "escalate" | "trialByName"> {
+export interface LaunchOptions extends CompactOptions, Pick<RoutingAsk, "boatType" | "assessment" | "escalate" | "trialByName"> {
   name: string;
   /** A preset from the config, or a harness name; harness, model, effort and accounts override a preset. */
   agent?: string;
@@ -1275,7 +1275,8 @@ export class Fleet {
     const env = { ...pack?.env, ...resolvedEnv, ...rysticEnv, ...opts.env, ...coordEnv };
     // A bounded Worker never gets a launch key, even under a launch-capable pack.
     const mayLaunch = projected.routing?.selected !== "worker" && Boolean(pack?.canLaunch || opts.canLaunch) && depth < maxDepth;
-    return { ...projected, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, item, by, home, mayLaunch };
+    const compact = compactConfigScript(this.config, plan.harness, plan.model, opts);
+    return { ...projected, compact, packName, pack, sims, rysticEnv, accounts, env, networkPolicy, parent, depth, coordinator, item, by, home, mayLaunch };
   }
 
   /**
@@ -1877,7 +1878,7 @@ export class Fleet {
       if (kit && opts.registerFlotillaMcp) {
         await step("registering flotilla MCP tools", flotillaMcpConfigScript(harness, opts.coordinatorIdentity), 60);
       }
-      const compact = compactConfigScript(this.config, harness, plan.model);
+      const { compact } = checked;
       if (compact) {
         // Boat does not retry a POST. This edit is idempotent even if only the reply was lost.
         const warning = `could not configure ${harness} context compaction on ${opts.name}`;
@@ -2085,6 +2086,52 @@ export class Fleet {
     return theirs.map((b) => b.name);
   }
 
+  // Keep a prompt (including one from the bridge) from starting between the
+  // final idle check and the restart. Boat's API is still authoritative for
+  // turns started outside this Fleet.
+  private agentLocks = new Map<string, Promise<void>>();
+
+  private async withAgentLock<T>(id: string, run: () => Promise<T>): Promise<T> {
+    const before = this.agentLocks.get(id);
+    let release!: () => void;
+    const lock = new Promise<void>((resolve) => { release = resolve; });
+    this.agentLocks.set(id, lock);
+    try {
+      await before;
+      return await run();
+    } finally {
+      release();
+      if (this.agentLocks.get(id) === lock) this.agentLocks.delete(id);
+    }
+  }
+
+  /** Refuse a busy boat, never interrupt a turn or send a prompt to reload config. */
+  async setCompaction(name: string, options: CompactOptions, coordinator?: string) {
+    const b = await this.guard(name, coordinator);
+    if (b.harness !== "codex") throw new Error("only Codex boats support live compaction changes");
+    if (!isLiveSandbox(b.state) || this.admitted.has(b.name)) throw new Error(`${b.name} is not ready`);
+    const script = liveCompactScript(options, b.model);
+    const requireIdle = async () => {
+      const [last, conversations] = await Promise.all([this.boat.latestPrompt(b.id), this.boat.conversations(b.id, true)]);
+      const missing = b.conversationId && !conversations.some((c) => c.id === b.conversationId);
+      const pending = /^(queued|pending|starting|running)$/i.test(last?.status ?? "");
+      if (missing || pending || conversations.some((c) => c.running)) throw new Error(`try again when ${b.name} is idle`);
+    };
+    return this.withAgentLock(b.id, async () => {
+      await requireIdle();
+      const write = await this.boat.exec(b.id, script, 30);
+      if (write.exitCode !== 0) throw new Error(`could not set compaction on ${b.name} (exit ${write.exitCode})`);
+      try {
+        await requireIdle();
+        const stop = await this.boat.exec(b.id, stopCodexScript(write.stdout), 30);
+        if (stop.exitCode !== 0) throw new Error(`app-server stop failed (exit ${stop.exitCode}); retry when idle`);
+      } catch (e) {
+        throw new Error(`compaction saved on ${b.name}, but restart not confirmed: ${(e as Error).message}`);
+      }
+      return { boat: b.name, ...options, note: "Codex will start with the new limits on the next prompt." };
+    });
+  }
+
   /**
    * Starts a turn. Continues the boat's conversation unless `fresh`; when that
    * conversation is stuck, resets it first and says so in the turn (unless the
@@ -2097,13 +2144,13 @@ export class Fleet {
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
     const reset = Boolean(resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
     if (!resume && b.role !== "coordinator") text += waitingNote(b.harness, b.pushCi);
-    const run = await this.boat.prompt(b.id, {
+    const run = await this.withAgentLock(b.id, () => this.boat.prompt(b.id, {
       prompt: reset ? STUCK_NOTE + text : text,
       provider: b.harness,
       ...(b.model ? { model: b.model } : {}),
       ...(b.effort ? { reasoningEffort: b.effort } : {}),
       ...(resume ? { conversationId: resume } : { new: true }),
-    });
+    }));
     this.senders.prompt(b.id, run.promptId, opts.sender);
     if (run.conversationId !== b.conversationId) {
       await this.boat.setLabels(b.id, labelsOf({ ...b, conversationId: run.conversationId }));

@@ -233,7 +233,11 @@ export interface Config extends RoutingConfig {
   defaultPack?: string;
   /** By harness: the model a boat gets when none is named, and the effort when the model takes it. */
   defaults?: Record<string, { model?: string; effort?: string }>;
-  /** Context target for boats and coordinators (default 400,000 tokens). 0 skips this and Claude's 1-hour cache defaults. */
+  /** Codex turn-end target (default 315,000 tokens). 0 skips this setting. */
+  turnEndCompactTokens?: number;
+  /** In-turn limit (default 400,000 tokens). 0 skips this and Claude's 1-hour cache defaults. */
+  hardCompactTokens?: number;
+  /** Legacy fallback for both settings. 0 skips both unless individually overridden. */
   autoCompactTokens?: number;
   /** Workers to wake with their own pull requests' CI results. Off unless named. */
   pushCi?: { coordinators?: string[]; boats?: string[] };

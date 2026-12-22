@@ -1,5 +1,6 @@
 // Authenticated HTTP client for driving a cloud Flotilla instance (`flotilla --remote ...`).
 import { createHmac } from "node:crypto";
+import type { CompactArgs } from "./compaction.ts";
 import type { Config } from "./config.ts";
 import type { CoordinatorCloud, ImageAttachment } from "./coordinator.ts";
 import { loadEnv, resolveSecret } from "./env.ts";
@@ -386,7 +387,7 @@ export class RemoteClient {
     };
   }
 
-  launch(req: Pick<RoutingAsk, "boatType" | "assessment" | "escalate"> & {
+  launch(req: CompactArgs & Pick<RoutingAsk, "boatType" | "assessment" | "escalate"> & {
     name?: string;
     item?: string;
     agent?: string;
@@ -435,6 +436,10 @@ export class RemoteClient {
 
   stop(name: string): Promise<{ stopped: string }> {
     return this.call("POST", `/api/boats/${encodeURIComponent(name)}/stop`, {});
+  }
+
+  compaction(name: string, args: CompactArgs): Promise<{ boat: string; note: string }> {
+    return this.call("POST", `/api/boats/${encodeURIComponent(name)}/compaction`, args);
   }
 
   extend(name: string, minutes?: number): Promise<{ boat: string; expiresAt: string; ttlSeconds: number; capped: boolean; note?: string }> {

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { BoatClient, BoatError, normalizeEvent, type AgentEvent } from "../src/boat.ts";
 import { parseCatalog } from "../src/catalog.ts";
+import { testManagedScript } from "./setup.ts";
 import { defaultConfig } from "../src/config.ts";
 import {
   COORDINATOR_NAMES,
@@ -322,7 +323,7 @@ test("a Codex cloud coordinator gets its 38% threshold even if Boat drops the co
       if (mcp) run(mcp[0]);
       if (cmd.includes("FLOTILLA_COMPACT")) {
         if (++attempts === 1) return new Response("unavailable", { status: 503 });
-        run(cmd);
+        run(testManagedScript(cmd));
       }
     },
   });
@@ -335,10 +336,31 @@ test("a Codex cloud coordinator gets its 38% threshold even if Boat drops the co
   assert.equal(cc.starting, false);
   const config = JSON.parse(execFileSync("python3", ["-c", "import json, sys, tomllib; print(json.dumps(tomllib.load(open(sys.argv[1], 'rb'))))", join(home, ".codex/config.toml")], { encoding: "utf8" }));
   assert.equal(config.mcp_servers.flotilla.env.FLOTILLA_COORDINATOR, cc.id);
-  assert.equal(config.model_post_turn_compact_threshold_percent, 38);
-  assert.equal(config.model_auto_compact_token_limit, 400_000);
+  const managed = readFileSync(join(home, "managed_config.toml"), "utf8");
+  assert.match(managed, /model_post_turn_compact_threshold_percent = 38/);
+  assert.match(managed, /model_auto_compact_token_limit = 400000/);
   assert.equal(attempts, 2);
   assert.ok(!created.body.warnings?.some((w: string) => w.includes("compaction")));
+});
+
+test("remote launches and live compaction forward the per-boat limits", async (t) => {
+  const fake = fakeCloudBoat({
+    command: (cmd) => cmd.includes("FLOTILLA_CODEX_CHECK") ? Response.json({ exitCode: 0, stdout: "[]" }) : undefined,
+  });
+  const p = await openUi(fake);
+  t.after(() => p.ui.close());
+  const remote = new RemoteClient({ url: p.ui.url });
+  const options = { name: "worker", agent: "codex", turn_end_compact_tokens: 200_000, hard_compact_tokens: 300_000 };
+  assert.equal((await p.post("/api/boats/preview", { ...options, hard_compact_tokens: -1 })).status, 400);
+  await remote.launch(options);
+  const setup = fake.commands.find((c) => c.command.includes("FLOTILLA_COMPACT"))!.command;
+  assert.match(setup, /threshold_percent"\s*:\s*24/);
+  assert.match(setup, /token_limit"\s*:\s*300000/);
+  p.fleet.boat.conversations = async () => [];
+  await remote.compaction("worker", { hard_compact_tokens: 500_000 });
+  assert.match(fake.commands.at(-2)!.command, /token_limit"\s*:\s*500000/);
+  assert.doesNotMatch(fake.commands.at(-2)!.command, /threshold_percent/);
+  assert.match(fake.commands.at(-1)!.command, /app-server/);
 });
 
 test("compaction warns after a second outage and does not retry a refusal", async (t) => {

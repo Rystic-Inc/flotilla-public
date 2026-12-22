@@ -829,8 +829,14 @@ export class BoatClient {
   }
 
   /** The conversations on a boat, and whether a turn is running in each. */
-  async conversations(id: string): Promise<ConversationInfo[]> {
+  async conversations(id: string, requireComplete = false): Promise<ConversationInfo[]> {
     const d = await this.call("GET", `/sandboxes/${id}/conversations`, undefined, `list conversations of boat ${id}`);
+    // A best-effort display may treat missing data as idle. A restart must not.
+    if (requireComplete) {
+      const complete = Array.isArray(d.conversations) && !d.pageInfo?.hasMore &&
+        d.conversations.every((c: any) => c?.id && typeof c.running === "boolean");
+      if (!complete) throw new Error("cannot confirm the boat is idle: incomplete conversation list");
+    }
     return ((d.conversations ?? []) as any[]).map((c) => ({ id: String(c.id), running: Boolean(c.running), prompts: Number(c.prompts ?? 0) }));
   }
 

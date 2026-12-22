@@ -173,27 +173,13 @@ file only you can read when no keyring is available. The config,
 - **`packs`**: house rules, files and a setup script every boat of a kind starts with.
 - **`defaults`**: per harness, the model a boat gets when none is named and the
   effort it gets when the model takes it. Out of the box Claude Code starts on
-  Opus 5.5 and Codex on GPT-6.2 Astra, both at `xhigh`:
+  Opus 5.5 and Codex on GPT-6.3 Astra, both at `xhigh`:
   `"defaults": { "claude": { "model": "opus-5-5", "effort": "xhigh" } }`.
   The page offers these first, and what you pick or pass wins.
-- **`autoCompactTokens`**: the context size to aim for before compacting a
-  conversation on new boats and coordinators (default `400000`). Set this
-  top-level field to `0` to skip both compaction and cache defaults. Changing
-  it does not reconfigure running boats. If the connection breaks or Boat
-  returns a server error while setting up compaction, Flotilla tries that
-  step once more before the first prompt. A failed setup warns but does
-  not stop the launch.
-
-Flotilla requests that window and a one-hour prompt cache for Claude Code
-and its subagents. The local coordinator keeps any values you set in its
-environment.
-
-Flotilla writes a token limit for Codex, but Boat's command-line limit takes
-precedence. **The Codex turn-end compaction threshold applies only to models
-in Flotilla's context window table.** Currently that table lists only
-`gpt-6.3-astra`, which gets a threshold of 38% by default. Flotilla's built-in
-Codex default, `gpt-6.2-astra`, is not in the table yet, so it gets only the
-token limit that Boat overrides. Other harnesses are unchanged.
+- **`turnEndCompactTokens`**: when a Codex turn finishes, compact if the
+  conversation has reached this many tokens (default `315000`).
+- **`hardCompactTokens`**: compact even in the middle of a Codex turn at
+  this limit (default `400000`). Also sets Claude Code's auto-compact window.
 
 Which models exist, and which kind of account each needs, comes from Boat's
 live list (`https://boat.dev/api/provider-models`), saved on this machine for
@@ -205,6 +191,53 @@ It runs Claude Code boats. Give it the Claude Code config directory signed in
 to the same plan to see the plan's limits (see Usage and limits). A Google AI
 Pro or Ultra plan works only by signing in on the boat itself: choose "no
 account" for an Antigravity boat, then follow `flotilla signin <name>`.
+
+### Compaction
+
+These top-level settings apply to new boats and coordinators. Set either
+to `0` to skip writing that setting. The old **`autoCompactTokens`** still
+supplies both values wherever the new ones are absent; `0` still skips
+both and Claude's cache defaults. An explicit `autoCompactTokens: 400000`
+now targets 400k at turn end, not 315k. Leave all three unset to keep the
+previous default behavior.
+
+Codex takes a whole percentage of its **usable** window. On
+`gpt-6.3-astra` and `gpt-6.2-sol` that's 828,400 tokens: 315k rounds to
+38% (314,792 tokens), 200k to 24%, and 400k to 48%. Flotilla rounds to
+the nearest percent (1–100) and skips the turn-end setting on models
+whose window it doesn't know. The hard limit can trigger first.
+Both settings go in [Codex's managed configuration](https://developers.openai.com/codex/enterprise/managed-configuration)
+(`/etc/codex/managed_config.toml`) so Boat's command-line flags cannot
+override them at startup. Before the first prompt, Flotilla retries a
+broken connection or server error once. Setup failures warn but don't
+stop the launch.
+
+[Claude Code](https://code.claude.com/docs/en/model-config) has one
+auto-compact window, not a separate turn-end trigger. Flotilla sets
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` from **`hardCompactTokens`** only.
+Use at least 100,000 tokens; Claude reserves some of that window and can
+compact earlier. As before, Flotilla requests a one-hour prompt cache for
+Claude and its subagents, and the local coordinator keeps any environment
+overrides. Other harnesses are unchanged.
+
+Override either setting for one launch in **New boat → More options** or
+from the terminal. For a running Codex boat, change one or both limits
+between turns (positive token counts only; omitted limits stay as they are):
+
+```sh
+flotilla launch api --agent codex --turn-end-compact-tokens 200000 --hard-compact-tokens 350000
+flotilla compaction api --hard-compact-tokens 400000
+```
+
+Both commands accept `--remote`. The MCP tools `fleet_launch`,
+`fleet_launch_many` (per boat) and `fleet_compaction` take
+`turn_end_compact_tokens` and `hard_compact_tokens`. Changing the config
+alone never updates a running boat. The live command checks that the boat
+is idle before writing and again before stopping its Codex app-server.
+If the server shows activity during the edit, the limits may already be
+saved but the restart is refused: retry when idle. After a successful
+update, the next prompt starts the server with the new limits and
+continues the conversation.
 
 ### Service credentials (Linear, …)
 
