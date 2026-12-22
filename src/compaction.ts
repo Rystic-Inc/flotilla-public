@@ -26,7 +26,7 @@ export function claudeCompactEnv(config: Config, overrides?: CompactOptions): Re
   const { hardCompactTokens } = compactLimits(config, overrides);
   if (!hardCompactTokens) return {};
   return {
-    CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(hardCompactTokens),
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(100_000, hardCompactTokens)),
     CLAUDE_CODE_PROMPT_CACHE_TTL: "1h",
     CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "1h",
   };
@@ -64,13 +64,16 @@ function codexEdit(model: string | undefined, { postTurnCompactTokens, hardCompa
   };
   if (!Object.keys(limits).length) return "";
   return String.raw`sudo -n python3 -I - <<'FLOTILLA_COMPACT'
-import os, re, stat, tempfile, tomllib
+import fcntl, os, re, stat, tempfile, tomllib
 from pathlib import Path
 
 path = Path("/etc/codex/managed_config.toml")
 path.parent.mkdir(parents=True, exist_ok=True)
 if path.is_symlink() or path.parent.is_symlink():
     raise ValueError("unexpected Codex settings symlink")
+# Lock the directory, not the inode replaced at the end of the edit.
+lock = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+fcntl.flock(lock, fcntl.LOCK_EX)
 original = path.stat() if path.exists() else None
 text = path.read_text() if original else ""
 before = tomllib.loads(text)
@@ -113,7 +116,7 @@ export function liveCompactScript(model: string | undefined, changes: CompactOpt
 export function serverScript(stamp?: string): string {
   if (stamp !== undefined && !/^\d+:\d+:\d+$/.test(stamp)) throw new Error("could not identify Codex app-server for restart");
   return String.raw`python3 -I - <<'FLOTILLA_SERVER'
-import os, select, signal
+import fcntl, os, select, signal, time
 from pathlib import Path
 
 proc = Path("/proc")
@@ -127,6 +130,8 @@ for entry in proc.glob("[0-9]*"):
         args = (entry / "cmdline").read_bytes().split(b"\0")
         if args[0].split(b"/")[-1] != b"codex" or args[1:2] != [b"app-server"]:
             continue
+        if args[2:4] != [b"--listen", b"stdio://"]:
+            continue
         fields = (entry / "stat").read_text().split()
         if (proc / fields[3] / "comm").read_text().strip() != "ascii-agents-se":
             continue
@@ -139,11 +144,29 @@ if not servers:
     print("none")
 else:
     pid, fd, start, entry = servers[0]
-    read = (entry / "io").read_text().split()[1]
-    stamp = f"{pid}:{start}:{read}"
-${stamp === undefined ? "    print(stamp)" : `    if stamp != "${stamp}":
-        raise RuntimeError("Codex app-server changed or read new input")
-    signal.pidfd_send_signal(fd, signal.SIGTERM)
+    def fingerprint():
+        read = (entry / "io").read_text().split()[1]
+        return f"{pid}:{start}:{read}"
+${stamp === undefined ? "    print(fingerprint())" : `    def check():
+        if fingerprint() != "${stamp}":
+            raise RuntimeError("Codex app-server changed or read new input")
+    # Another restart must not resume this process during the check.
+    lock = os.open(entry, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    check()
+    # Close the read/signal race with other clients. Resume on every path,
+    # including a prompt read as the process was stopping.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
+    try:
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        time.sleep(0.01)
+        tasks = list((entry / "task").iterdir())
+        if not tasks or not all(b"State:\\tT " in (t / "status").read_bytes() for t in tasks):
+            raise RuntimeError("could not pause Codex for the final input check")
+        check()
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+    finally:
+        signal.pidfd_send_signal(fd, signal.SIGCONT)
     exited = select.poll()
     exited.register(fd, select.POLLIN)
     if not exited.poll(10000):

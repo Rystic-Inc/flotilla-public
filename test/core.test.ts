@@ -1124,37 +1124,49 @@ test("restart refuses changed app-server input and signals only Boat's Codex pro
   const { fake, fleet: f } = fleet();
   await f.launch({ name: "worker", agent: "codex", task: "one" });
   fake.setConversations([{ id: "c-new", running: false }]);
-  for (const [pid, parent, command] of [["123", "70", "app-server"], ["124", "71", "app-server"], ["125", "70", "exec"]]) {
+  for (const [pid, parent, command] of [["123", "70", "app-server"], ["124", "71", "app-server"], ["125", "70", "exec"], ["126", "70", "app-server"]]) {
     const proc = join(home, "proc", pid);
     mkdirSync(proc, { recursive: true });
     mkdirSync(join(home, "proc", parent), { recursive: true });
     writeFileSync(join(home, "proc", parent, "comm"), parent === "70" ? "ascii-agents-se\n" : "bash\n");
     writeFileSync(join(proc, "comm"), "codex\n");
     writeFileSync(join(proc, "cmdline"), "/opt/bin/codex\0" + command + "\0--listen\0stdio://\0");
+    if (pid === "126") writeFileSync(join(proc, "cmdline"), "/opt/bin/codex\0app-server\0--listen\0ws://localhost:9876\0");
+    mkdirSync(join(proc, "task", pid), { recursive: true });
+    writeFileSync(join(proc, "task", pid, "status"), "State:\tT (stopped)\n");
     writeFileSync(join(proc, "stat"), pid + " (codex) S " + parent + " 0".repeat(17) + " 456");
     writeFileSync(join(proc, "io"), "rchar: 789\n");
   }
-  const sent: string[] = [];
-  for (const changed of [true, false]) {
+  for (const race of ["before", "contended", "during", "none"]) {
+    const sent: string[] = [];
     f.boat.exec = async (_id, cmd) => {
       // Run only the server probe and stop code, on a synthetic /proc with signaling stubbed out.
       const code = cmd.split("<<'FLOTILLA_SERVER'\n")[1]?.split("\nFLOTILLA_SERVER")[0];
       assert.ok(code?.includes('Path("/proc")'));
-      const input = `import os, signal, select
+      const input = `import os, signal, select, fcntl
+if "${race}" == "contended" and "${cmd.includes("pidfd_send_signal")}" == "true":
+    held = os.open("proc/123", os.O_RDONLY)
+    fcntl.flock(held, fcntl.LOCK_EX)
 os.pidfd_open = lambda pid: pid
-signal.pidfd_send_signal = lambda fd, sig: print(fd, sig)
+def send(fd, sig):
+    print(fd, sig.name)
+    if sig == signal.SIGSTOP and "${race}" == "during":
+        Path("./proc/123/io").write_text("rchar: 791\\n")
+signal.pidfd_send_signal = send
 select.poll = lambda: type("Poll", (), {"register":lambda *a: None, "poll":lambda *a: [1]})()
 ` + code.replaceAll('Path("/proc")', 'Path("./proc")');
       const stop = cmd.includes("pidfd_send_signal");
-      if (changed && stop) writeFileSync(join(home, "proc/123/io"), "rchar: 790\n");
+      if (race === "before" && stop) writeFileSync(join(home, "proc/123/io"), "rchar: 790\n");
       const result = spawnSync("python3", ["-I", "-c", input], { cwd: home, encoding: "utf8" });
       if (stop && result.stdout) sent.push(result.stdout.trim());
       return { exitCode: result.status!, stdout: result.stdout, stderr: result.stderr };
     };
     const update = f.setCompaction("worker", { hardCompactTokens: 350_000 });
-    if (changed) await assert.rejects(update, /restart/i);
+    if (race !== "none") await assert.rejects(update, /restart/i);
     else await update;
-    assert.deepEqual(sent, changed ? [] : ["123 15"]);
+    if (race === "none") assert.deepEqual(sent, ["123 SIGSTOP\n123 SIGTERM\n123 SIGCONT"]);
+    else if (race === "during") assert.deepEqual(sent, ["123 SIGSTOP\n123 SIGCONT"]);
+    else assert.deepEqual(sent, []);
   }
 });
 
@@ -1175,11 +1187,57 @@ test("a prompt cannot cross the last idle check while a live compaction change s
   };
   const update = f.setCompaction("worker", { hardCompactTokens: 320_000 });
   await stopping;
-  const sent = f.prompt("worker", "two");
+  const sent = fleet(fake).fleet.prompt("worker", "two");
   await new Promise((resolve) => setImmediate(resolve));
   const crossed = fake.calls.some((c) => c.path.endsWith("/prompt"));
   resume();
   await Promise.all([update, sent]);
   assert.equal(crossed, false);
   assert.equal(fake.calls.filter((c) => c.path.endsWith("/prompt")).length, 1);
+});
+
+test("Claude never requests a window below its minimum, even for an old token setting", async () => {
+  const { fake, fleet: f } = fleet();
+  f.config.autoCompactTokens = 50_000;
+  await f.launch({ name: "tiny", agent: "claude" });
+  assert.match(fake.calls.find((c) => c.path.endsWith("/commands"))!.body.command, /"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"100000"/);
+});
+
+test("the managed config directory stays locked from the read through replacement", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-locked-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, "codex"));
+  writeFileSync(join(home, "codex/managed_config.toml"), "");
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "worker", agent: "codex" });
+  const cmd = fake.calls.find((c) => c.path.endsWith("/commands"))!.body.command;
+  editManaged(home, cmd.replace("from pathlib import Path", `from pathlib import Path
+import fcntl
+def locked():
+    fd = os.open("codex", os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raise AssertionError("another writer can enter")
+    except BlockingIOError:
+        pass
+    finally:
+        os.close(fd)
+read, replace = Path.read_text, os.replace
+Path.read_text = lambda p: (locked(), read(p))[1]
+os.replace = lambda src, dst: (locked(), replace(src, dst))[1]`));
+});
+
+test("live compaction rejects unsupported updates before issuing any command", async () => {
+  const { fake, fleet: f } = fleet();
+  await f.launch({ name: "other", agent: "claude" });
+  await f.launch({ name: "worker", agent: "codex", model: "unknown-model" });
+  fake.setConversations([]);
+  fake.calls.length = 0;
+  await assert.rejects(f.setCompaction("worker", {}), /at least one/);
+  await assert.rejects(f.setCompaction("worker", { hardCompactTokens: 0 }), /positive/);
+  await assert.rejects(f.setCompaction("worker", { postTurnCompactTokens: 250_000 }), /unknown/);
+  await assert.rejects(f.setCompaction("other", { hardCompactTokens: 300_000 }), /Codex/);
+  fake.boxes.get("bx_2").state = "stopped";
+  await assert.rejects(f.setCompaction("worker", { hardCompactTokens: 250_000 }), /stopped/);
+  assert.ok(!fake.calls.some((c) => c.method === "POST"));
 });

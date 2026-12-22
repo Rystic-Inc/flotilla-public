@@ -189,9 +189,9 @@ file only you can read when no keyring is available. The config,
 
 Claude Code has [one auto-compact window](https://code.claude.com/docs/en/env-vars),
 not a separate token target for turn end. Flotilla requests the hard limit
-(`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, at least 100,000 tokens) and one-hour prompt
-caching for Claude Code and its subagents. A local coordinator keeps any values
-you set in its environment. Other harnesses are unchanged.
+(`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, rounded up to 100,000 tokens if smaller)
+and one-hour prompt caching for Claude Code and its subagents. A local
+coordinator keeps any values you set in its environment. Other harnesses are unchanged.
 
 For new boats and coordinators, each setting falls back to the old
 `autoCompactTokens` if present, then to its default. Set a limit to `0` to
@@ -212,7 +212,8 @@ Changing the config does not touch running boats. The second command changes
 only the positive limits you give on an idle Codex boat (also with `--remote`).
 It checks all conversations before writing and again before stopping Boat's
 Codex app-server. The next prompt starts it with the new settings and the
-same conversation. If work starts during the update, settings may already be
+same conversation. Wait for the command to finish before prompting from
+another client. If work starts during the update, settings may already be
 saved; retry between turns. A Claude Code boat takes its window at launch.
 
 Which models exist, and which kind of account each needs, comes from Boat's

@@ -1,6 +1,6 @@
 // The fleet: boats that flotilla launched, found again by their Boat labels,
 // so no local state file has to stay in step with the account.
-import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isTransient, waitingNote, waitingRule, type AgentEvent, type CreateSandbox, type CredentialProfile, type NetworkPolicy, type Sandbox } from "./boat.ts";
+import { BoatClient, BoatError, STUCK_ABORT_RE, dropSteerEchoes, isLiveSandbox, isTransient, waitingNote, waitingRule, type AgentEvent, type CreateSandbox, type CredentialProfile, type NetworkPolicy, type Sandbox } from "./boat.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -2086,20 +2086,21 @@ export class Fleet {
     return theirs.map((b) => b.name);
   }
 
-  // Keep a prompt submission and an idle check plus restart from crossing in the same Fleet.
-  private serverQueue = new Map<string, Promise<void>>();
+  // Serialize Codex prompt submissions with restarts across Fleets in this process.
+  private static readonly serverQueue = new Map<string, Promise<void>>();
 
-  private async withServer<T>(id: string, action: () => Promise<T>): Promise<T> {
-    const before = this.serverQueue.get(id);
+  private async withServer<T>({ id, harness }: BoatInfo, action: () => Promise<T>): Promise<T> {
+    if (harness !== "codex") return action();
+    const before = Fleet.serverQueue.get(id);
     let resolve!: () => void;
     const promise = new Promise<void>((r) => { resolve = r; });
-    this.serverQueue.set(id, promise);
+    Fleet.serverQueue.set(id, promise);
     try {
       if (before) await before;
       return await action();
     } finally {
       resolve();
-      if (this.serverQueue.get(id) === promise) this.serverQueue.delete(id);
+      if (Fleet.serverQueue.get(id) === promise) Fleet.serverQueue.delete(id);
     }
   }
 
@@ -2115,7 +2116,7 @@ export class Fleet {
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
     const reset = Boolean(resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
     if (!resume && b.role !== "coordinator") text += waitingNote(b.harness, b.pushCi);
-    const run = await this.withServer(b.id, () => this.boat.prompt(b.id, {
+    const run = await this.withServer(b, () => this.boat.prompt(b.id, {
       prompt: reset ? STUCK_NOTE + text : text,
       provider: b.harness,
       ...(b.model ? { model: b.model } : {}),
@@ -2140,7 +2141,8 @@ export class Fleet {
   async setCompaction(name: string, changes: CompactOptions) {
     const b = await this.find(name);
     if (b.harness !== "codex") throw new Error("live compaction updates require a Codex boat");
-    return this.withServer(b.id, () => this.updateCompaction(b, changes));
+    if (!isLiveSandbox(b.state)) throw new Error(`cannot update compaction: ${b.name} is ${b.state}`);
+    return this.withServer(b, () => this.updateCompaction(b, changes));
   }
 
   private async updateCompaction(b: BoatInfo, changes: CompactOptions) {
