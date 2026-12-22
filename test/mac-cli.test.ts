@@ -479,3 +479,22 @@ test("coordinator restart resolves a name or id, sends every account and TTL, an
   assert.match(background.stdout, /restarting/i);
   assert.match((await m.run(["coordinator", "restart", id, "--ttl", "1441"])).stderr, /--ttl/);
 });
+
+test("compaction CLI launch and live updates reach the remote home box", async (t) => {
+  const home = await homeBox();
+  const m = mac(home.ui.url);
+  t.after(async () => { m.cleanup(); await home.close(); });
+  let launch;
+  home.fleet.launch = async (opts) => {
+    launch = [opts.turnEndCompactTokens, opts.hardCompactTokens];
+    return { name: opts.name, id: "bx_test", harness: "claude", accounts: [], state: "ready" };
+  };
+  const start = await m.run(["launch", "small", "--agent", "claude", "--turn-end-compact-tokens", "240000", "--hard-compact-tokens", "310000"]);
+  assert.equal(start.code, 0, start.stderr);
+  assert.deepEqual(launch, [240000, 310000]);
+  home.boat.add("bx_test", "me-small");
+  const update = await m.run(["compaction", "me-small", "--hard-compact-tokens", "275000"]);
+  assert.equal(update.code, 0, update.stderr);
+  assert.match(update.stdout, /275000/);
+  assert.notEqual((await m.run(["compaction", "me-small", "--hard-compact-tokens", "bad"])).code, 0);
+});

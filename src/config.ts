@@ -164,7 +164,14 @@ export interface CloudConfig {
   formerKeyIds?: string[];
 }
 
-export interface Config extends RoutingConfig {
+export interface CompactionOptions {
+  /** Target after a Codex turn, in tokens (default 315,000). */
+  turnEndCompactTokens?: number;
+  /** In-turn limit in tokens (default 400,000); also Claude Code's auto-compact window. */
+  hardCompactTokens?: number;
+}
+
+export interface Config extends RoutingConfig, CompactionOptions {
   /**
    * Who starts the boats and coordinators of this install (e.g. an email). Every boat carries it in its
    * `flotilla.by` label and every coordinator record in `person`. When unset, `git config user.email` is used.
@@ -233,7 +240,7 @@ export interface Config extends RoutingConfig {
   defaultPack?: string;
   /** By harness: the model a boat gets when none is named, and the effort when the model takes it. */
   defaults?: Record<string, { model?: string; effort?: string }>;
-  /** Context target for boats and coordinators (default 400,000 tokens). 0 skips this and Claude's 1-hour cache defaults. */
+  /** Legacy fallback for either unset limit. 0 skips both and Claude’s cache defaults. */
   autoCompactTokens?: number;
   /** Workers to wake with their own pull requests' CI results. Off unless named. */
   pushCi?: { coordinators?: string[]; boats?: string[] };

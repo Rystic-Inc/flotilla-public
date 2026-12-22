@@ -1,6 +1,7 @@
 // The fleet's operations as tools, defined once: the MCP server and the
 // coordinator embedded in the UI both serve exactly these.
 import { z } from "zod";
+import { compactArgs, compactOverrides } from "./compaction.ts";
 import { assessmentSchema, boatTypeSchema, routingSettings } from "./routing.ts";
 import type { AgentEvent } from "./boat.ts";
 import { launchChoices } from "./catalog.ts";
@@ -195,6 +196,7 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
       : {}),
     task: z.string().optional().describe("First prompt for the agent"),
     type: z.enum(["small", "default", "large", "xlarge"]).optional(),
+    ...compactArgs.shape,
     ttl_minutes: z.number().positive().max(1440).optional().describe("Minutes before the boat is removed (at most 1440)"),
     network: z.enum(["allow", "open", "deny"]).optional().describe("Outbound network policy: allow (default allow-list), open (unrestricted, opt-in), or deny"),
     network_allow: z
@@ -295,6 +297,7 @@ export function fleetToolsFor(config?: Pick<Config, "rystic">): FleetTool[] {
         const { pull_request: _pr, boat_type, ...rest } = a;
         const r = await fleet.launch({
           ...rest,
+          ...compactOverrides(a),
           ...(boat_type ? { boatType: boat_type } : {}),
           ...(made ? { trialByName: true } : {}),
           // No accounts named, or an empty list: the model's account and the pack's accounts, as a launch with none.

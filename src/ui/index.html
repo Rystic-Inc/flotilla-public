@@ -360,7 +360,7 @@
           <span class="sims-list" id="simsExtra" hidden></span>
         </div>
         <details class="more-opts wide" id="moreOpts">
-          <summary title="Machine size, starter workspace, auto-stop time, network and coordinator">More options <span class="sub" id="moreSummary"></span></summary>
+          <summary title="Machine size, starter workspace, auto-stop time, compaction, network and coordinator">More options <span class="sub" id="moreSummary"></span></summary>
           <div id="more">
             <label class="fld"><span class="fl">Machine size</span><select id="size" title="The boat's machine. Larger sizes use Boat time faster.">
               <option value="small">small · 2 vCPU, 4 GB</option><option value="default">default · 4 vCPU, 8 GB</option><option value="large">large · 8 vCPU, 16 GB</option><option value="xlarge">xlarge · 16 vCPU, 32 GB</option></select></label>
@@ -368,6 +368,8 @@
             <label class="fld"><span class="fl">Starter workspace</span><select id="pack" title="Repositories, accounts, and setup a boat starts with"></select></label>
             <label class="fld"><span class="fl">Network</span><select id="network" title="Outbound network policy. Allow-list covers model APIs, package registries and GitHub; choose Open on purpose for unrestricted internet.">
               <option value="allow">allow-list (default)</option><option value="open">open (unrestricted internet)</option><option value="deny">deny (offline)</option></select></label>
+            <label class="fld"><span class="fl">Turn-end target (tokens)</span><input id="turnEndCompact" type="number" min="0" placeholder="Use default" title="Codex models with a known window"></label>
+            <label class="fld"><span class="fl">Hard limit (tokens)</span><input id="hardCompact" type="number" min="0" placeholder="Use default" title="Codex or Claude Code"></label>
             <label class="fld wide"><span class="fl">Coordinator</span><select id="launchCoord" title="The coordinator the boat works for: it can steer the boat, and its check-ins cover it"></select></label>
             <span class="sub wide" id="packNote"></span>
           </div>
@@ -1339,6 +1341,8 @@ function launchRequest() {
   if (sims.length) body.sims = sims;
   if ($("launchCoord").value) body.coordinator = $("launchCoord").value;
   if (Number($("ttl").value) > 0) body.ttl_minutes = Number($("ttl").value);
+  if ($("turnEndCompact").value) body.turn_end_compact_tokens = Number($("turnEndCompact").value);
+  if ($("hardCompact").value) body.hard_compact_tokens = Number($("hardCompact").value);
   if (name) body.name = name; if (task) body.task = task;
   return body;
 }

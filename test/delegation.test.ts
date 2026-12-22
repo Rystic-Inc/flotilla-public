@@ -1,3 +1,4 @@
+import { localCompactScript } from "./compact-script.ts";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -165,11 +166,15 @@ test("recursive Codex reader counts each identified request once across parent a
 test("Sol and Astra get the same effective post-turn compaction threshold", (t) => {
   const { run, config, agents } = boat(t);
   mkdirSync(agents, { recursive: true });
+  const managed = join(config, "../..", "managed_config.toml");
   for (const model of [sol, astra]) {
     writeFileSync(config, "");
-    assert.equal(run(compactConfigScript({} as Config, "codex", model)).status, 0);
-    const text = readFileSync(config, "utf8");
+    assert.equal(run(localCompactScript(compactConfigScript({} as Config, "codex", model))).status, 0);
+    const text = readFileSync(managed, "utf8");
     assert.match(text, /model_post_turn_compact_threshold_percent = 38/);
     assert.match(text, /model_auto_compact_token_limit = 400000/);
+    const settings = { turnEndCompactTokens: 200_000, hardCompactTokens: 350_000 } as Config;
+    assert.equal(run(localCompactScript(compactConfigScript(settings, "codex", model))).status, 0);
+    assert.match(readFileSync(managed, "utf8"), /model_post_turn_compact_threshold_percent = 24/);
   }
 });

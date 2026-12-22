@@ -187,6 +187,11 @@ test("The launch form sends custom selectors only when visible, including in sha
     });
   }
   assert.equal(body("off").model, "astra");
+  assert.equal(body("off").hard_compact_tokens, undefined);
+  field("turnEndCompact").value = "200000";
+  field("hardCompact").value = "320000";
+  assert.equal(body("off").turn_end_compact_tokens, 200000);
+  assert.equal(body("off").hard_compact_tokens, 320000);
   assert.equal(body("shadow").assessment.scope, "parse.ts");
   assert.equal(body("shadow").model, "astra");
   assert.equal(body("auto").model, undefined);
@@ -222,4 +227,13 @@ test("Tree and Usage retain the assignment with the sandbox after a restart and 
   assert.equal(first.item, item.id);
   assert.equal(first.routing?.reason, "Defined scope");
   assert.equal(report.boats.find((b) => b.id === "second")?.routing, undefined);
+});
+
+test("compaction overrides pass through the launch API and invalid previews fail", async (t) => {
+  const { api, launched } = await page(t);
+  const args = { name: "small", agent: "codex", sync: true, turn_end_compact_tokens: 200000, hard_compact_tokens: 350000 };
+  assert.equal((await api("/api/boats/preview", { ...args, hard_compact_tokens: -2 })).status, 400);
+  assert.equal((await api("/api/boats", args)).status, 200);
+  assert.equal(launched[0].turnEndCompactTokens, 200000);
+  assert.equal(launched[0].hardCompactTokens, 350000);
 });

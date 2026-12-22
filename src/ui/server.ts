@@ -21,6 +21,7 @@ import {
   type SecretStore,
 } from "../accounts.ts";
 import { CREDENTIALS, launchChoices, loadCatalog, type Catalog } from "../catalog.ts";
+import { compactArgs, compactOverrides } from "../compaction.ts";
 import { personOf, saveConfig, type Config } from "../config.ts";
 import { CheckIns, DEFAULT_CHECK_IN_MINUTES, DEFAULT_WATCH_SECONDS, OUTAGE_RETRY_MS, Outage, glanceFleet, glanceOf, latestPromptTaskId, type Glance } from "../checkin.ts";
 import {
@@ -2355,8 +2356,10 @@ export async function serveUi(
         }
         let checked;
         try {
+          Object.assign(launchArgs, compactArgs.parse(body));
           checked = await fleet.check({
             ...launchArgs,
+            ...compactOverrides(launchArgs),
             ...route,
             coordinator,
             name,
@@ -2531,6 +2534,16 @@ export async function serveUi(
         if (coordinator && !seats.has(String(coordinator))) return send(res, 400, { error: `no coordinator ${coordinator}` });
         try {
           return send(res, 200, { moved: await fleet.assign(move[1], coordinator ? String(coordinator) : undefined), coordinator: coordinator || null });
+        } catch (e) {
+          return send(res, 400, { error: (e as Error).message });
+        }
+      }
+
+      const compaction = /^\/api\/boats\/([a-z0-9-]+)\/compaction$/.exec(path);
+      if (compaction && req.method === "POST") {
+        if (!fleet) return send(res, 400, { error: "Connect your Boat API key first (open Setup)." });
+        try {
+          return send(res, 200, await fleet.setCompaction(compaction[1], compactOverrides(await readJson(req))));
         } catch (e) {
           return send(res, 400, { error: (e as Error).message });
         }
