@@ -219,7 +219,7 @@ function launchConfig(apiUrl: string, cloud?: CloudConfig): Config {
 }
 const LAUNCH_ENV = { BOAT_API_KEY: "boat_test_key", ANTHROPIC_API_KEY: "sk-ant-test" };
 
-for (const args of [[], ["up", "--no-open"], ["ui"], ["coordinator", "ls"], ["tree"]]) {
+for (const args of [[], ["up"], ["up", "--no-open"], ["ui"], ["coordinator", "ls"], ["tree"]]) {
   test(`CLI: ${["flotilla", ...args].join(" ")} leaves the running page's local and cloud turns alone`, async (t) => {
     const boat = await fakeBoat();
     const config = launchConfig(boat.apiUrl);
@@ -261,11 +261,10 @@ for (const args of [[], ["up", "--no-open"], ["ui"], ["coordinator", "ls"], ["tr
         ...env, ...LAUNCH_ENV, PATH: dir, NODE_OPTIONS: `--import=${pathToFileURL(probe).href}`,
         FLOTILLA_PORT: new URL(ui.url).port, FLOTILLA_COORDINATORS: coordinators,
       });
-      assert.equal(r.code, 0, r.stderr);
       if (!args.length || args[0] === "up" || args[0] === "ui") {
-        assert.equal(r.stdout, "");
-        assert.ok(r.stderr.includes(`flotilla is already running at ${ui.url}`), r.stderr);
-        if (!args.length) assert.ok(r.stderr.includes("; opening it. Use --port for a second one."));
+        assert.deepEqual(r, { code: 3, stdout: "", stderr: `flotilla is already running at ${ui.url}.\n` });
+      } else {
+        assert.equal(r.code, 0, r.stderr);
       }
       assert.deepEqual({
         resumed: r.stderr.includes("carrying on the turn the restart cut short"),
