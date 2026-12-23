@@ -247,7 +247,7 @@ test("checkSetup reports plain-language setup status from unconfigured to ready"
   assert.equal(openaiOnly.checks.find((c) => c.id === "budget")!.status, "ok");
 });
 
-test("page starts in setup mode without a Boat key and walks a newcomer through setup to launching a starter task", async () => {
+test("page starts in setup mode without a Boat key and walks a newcomer through setup to launching a starter task", async (t) => {
   const fake = await startFakeBoatServer();
   const config = defaultConfig();
   config.boat.apiUrl = fake.apiUrl;
@@ -394,6 +394,7 @@ test("page starts in setup mode without a Boat key and walks a newcomer through 
     assert.equal(blocked.body.code, "budget_exceeded");
 
     spentToday = 0;
+    const launch = t.mock.method(Fleet.prototype, "launch");
     const launched = await post("/api/boats", {
       name: STARTER_TASKS[0].suggestedName,
       harness: "claude",
@@ -404,8 +405,9 @@ test("page starts in setup mode without a Boat key and walks a newcomer through 
     assert.equal(launched.status, 202);
     assert.equal(launched.body.boat, STARTER_TASKS[0].suggestedName);
 
-    // Wait briefly for the async launch against our local fake Boat server to finish.
-    await new Promise((r) => setTimeout(r, 80));
+    // The page answers 202 before the launch finishes. Keep fake Boat up until it does.
+    assert.equal(launch.mock.callCount(), 1);
+    await launch.mock.calls[0].result;
     assert.equal(fake.sandboxes.length, 1);
     assert.equal(fake.prompts.length, 1);
     assert.ok(fake.prompts[0].prompt.startsWith(STARTER_TASKS[0].prompt + "\n\n[flotilla] "));
