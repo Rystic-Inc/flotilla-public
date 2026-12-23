@@ -687,7 +687,7 @@ test("a boat's direct hosts drop what a chosen simulator claims and cover each h
   for (const h of ["github.com", ".github.com", "api.github.com", "api.linear.app", ".api.linear.app"]) {
     assert.equal(gh.includes(h), false, `${h} stays on the gateway`);
   }
-  assert.ok(gh.includes("api.openai.com"));
+  assert.ok(new Set(gh).has("api.openai.com"));
   assert.deepEqual(boatDirectHosts([], hosts), []);
   assert.deepEqual(boatDirectHosts(["modal"], hosts), []);
 
@@ -797,8 +797,8 @@ test("a boat launched with simulators keeps GitHub, its accounts' and its allowe
   let before = fake.calls.length;
   const notion = await fleet.launch({ name: "notion-sim", agent: "claude", sims: ["notion"], networkAllow: ["api.notion.com"] });
   const notionDirect = noProxyAfter(noProxyLine(fake.calls.slice(before))).noProxy.split(",");
-  assert.equal(notionDirect.includes("api.notion.com"), false);
-  assert.ok(notionDirect.includes("github.com"));
+  assert.equal(new Set(notionDirect).has("api.notion.com"), false);
+  assert.ok(new Set(notionDirect).has("github.com"));
   const notionWarning = notion.warnings?.find((w) => w.includes("Notion intercepts api.notion.com"));
   assert.ok(notionWarning, "an allowed host the simulator claims is named");
   assert.equal(/\bgit\b|\bgh\b/.test(notionWarning!), false, "only the GitHub simulator's warning names git and gh");
@@ -808,8 +808,8 @@ test("a boat launched with simulators keeps GitHub, its accounts' and its allowe
   before = fake.calls.length;
   await fleet.launch({ name: "open-sim", agent: "claude", sims: ["stripe"], network: "open", networkAllow: ["api.notion.com"] });
   const open = noProxyAfter(noProxyLine(fake.calls.slice(before)), stripe).noProxy.split(",");
-  assert.ok(open.includes("api.notion.com"));
-  assert.ok(open.includes("h119.example.com"));
+  assert.ok(new Set(open).has("api.notion.com"));
+  assert.ok(new Set(open).has("h119.example.com"));
 
   // An open boat whose pack replaces the built-in list still reaches GitHub and its model API past the gateway.
   fleet.config.networkAllow = [];
@@ -829,7 +829,7 @@ test("a boat that simulates GitHub keeps every GitHub host the simulator claims 
   for (const host of ["github.com", ".github.com", "api.github.com", ".githubusercontent.com"]) {
     assert.equal(direct.includes(host), false, `${host} stays on the gateway`);
   }
-  assert.ok(direct.includes("api.anthropic.com"));
+  assert.ok(new Set(direct).has("api.anthropic.com"));
   assert.ok(info.warnings?.some((w) => w.includes("GitHub intercepts github.com")));
 
   // An allow-mode boat whose pack replaces the built-in list cannot reach real GitHub, so nothing is said of it.
