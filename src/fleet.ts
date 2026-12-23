@@ -373,6 +373,13 @@ export function parseSimLabel(raw?: string): string[] | undefined {
   return list.length ? list : undefined;
 }
 
+/** Only the page's cloud coordinator seat sends to its own boat. Older boats lack the identity label. */
+export function assertCanMessage(b: BoatInfo, seatId?: string): void {
+  if (b.role === "coordinator" && (!seatId || (b.coordinatorIdentity && seatId !== b.coordinatorIdentity))) {
+    throw new Error(`${b.name} is a cloud coordinator boat; use flotilla ask ${b.coordinatorIdentity ?? "<coordinator>"} "<text>" instead`);
+  }
+}
+
 export function toInfo(s: Sandbox): BoatInfo {
   const l = s.labels ?? {};
   const net = l[L.network];
@@ -2132,13 +2139,10 @@ export class Fleet {
     });
   }
 
-  /** Only the page's cloud coordinator seat sends to its own boat. Older boats lack the identity label. */
   private async messageTarget(name: string, expectedId?: string, seatId?: string): Promise<BoatInfo> {
     const b = await this.find(name);
     if (expectedId && b.id !== expectedId) throw new Error(`boat ${name} was replaced`);
-    if (b.role === "coordinator" && (!seatId || (b.coordinatorIdentity && seatId !== b.coordinatorIdentity))) {
-      throw new Error(`${b.name} is a cloud coordinator boat; use flotilla ask ${b.coordinatorIdentity ?? "<coordinator>"} "<text>" instead`);
-    }
+    assertCanMessage(b, seatId);
     return b;
   }
 

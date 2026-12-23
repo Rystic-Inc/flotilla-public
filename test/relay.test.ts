@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { Fleet } from "../src/fleet.ts";
 import { attachRelay, relayTools } from "../src/relay/bridge.ts";
+import { relayCommand } from "../src/relay/cli.ts";
 import { houseRules } from "../src/fleet.ts";
 import { RelayNameError, Relaycast, coordinatorDelivery, fileAgentIds, memoryAgentIds, relayDelivery, relayRules, releaseKey, type RelayState } from "../src/relay/relaycast.ts";
 
@@ -500,6 +501,21 @@ test("the bridge tells the recipient's boat, and keeps the coordinator's message
   assert.match(told[0].text, /does not replace your task/);
   assert.deepEqual(relay.inbox.map((m) => m.text), ["done"]);
   assert.deepEqual(lines.sort(), ["relay: alpha -> beta (steered)", "relay: beta -> coordinator"]);
+});
+
+test("Agent Relay refuses cloud coordinator destinations before publishing a CLI or tool message", async (t) => {
+  const fake = fakeRelay();
+  t.mock.method(globalThis, "fetch", fake.fetchImpl);
+  const { fleet } = fakeFleet();
+  fleet.list = async () => [{
+    id: "bx_cloud", name: "coord-ab12", state: "running", harness: "claude", accounts: [], role: "coordinator", coordinatorIdentity: "ab12",
+  }];
+  await assert.rejects(relayCommand(fleet, ["send", "coord-ab12", "news"], STATE), /flotilla ask ab12/);
+  const [send] = relayTools(attachRelay(fleet, STATE));
+  for (const to of ["COORD-AB12", "bx_cloud"]) {
+    await assert.rejects(send.run(fleet, { to, text: "news" }), /flotilla ask ab12/);
+  }
+  assert.deepEqual(fake.sent, []);
 });
 
 test("the coordinator's message to a boat goes straight to it, marked as the operator's word, not over the relay", async () => {

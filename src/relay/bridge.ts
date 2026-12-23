@@ -3,7 +3,7 @@
 // default) or Agent Relay (when `flotilla relay up` has been run) and hands
 // each one to its recipient's boat or to the coordinator.
 import { asActor } from "../audit.ts";
-import { NAME_RE, type BoatInfo, type Fleet } from "../fleet.ts";
+import { NAME_RE, assertCanMessage, type BoatInfo, type Fleet } from "../fleet.ts";
 import { z } from "zod";
 import { senderOf, type FleetTool } from "../tools.ts";
 import { BoatError, isTransient, pause, type AgentEvent } from "../boat.ts";
@@ -874,6 +874,12 @@ function enrollBoats(fleet: Fleet, cast: Relaycast, enrolled: Map<string, string
   };
 }
 
+/** Reject a coordinator before the hosted relay accepts a message the bridge cannot deliver. */
+export function checkRelayTarget(boats: BoatInfo[], to: string): void {
+  const key = agentKey(to);
+  for (const b of boats) if (b.id === to || agentKey(b.name) === key) assertCanMessage(b);
+}
+
 /** What the coordinator can do on the mailbox / relay, as tools beside the fleet's. */
 export function relayTools(relay: Relay): FleetTool[] {
   return [
@@ -884,13 +890,15 @@ export function relayTools(relay: Relay): FleetTool[] {
       shape: { to: z.string(), text: z.string() },
       run: async (fleet, a, ctx) => {
         // A boat in the fleet is told straight from this machine: a relay message could be sent by any agent holding the workspace key.
-        if ((await fleet.list()).some((b) => b.name === a.to)) {
+        const boats = await fleet.list();
+        if (boats.some((b) => b.name === a.to)) {
           await fleet.guard(a.to, ctx?.coordinator);
           const r = await fleet.tell(a.to, coordinatorDelivery(a.text, true), { sender: senderOf(ctx) });
           relay.recordSent?.(a.to, a.text);
           return { sent_to: a.to, delivered: r.how === "steered" ? "into the running turn" : "as a new turn" };
         }
         if (relay.cast && relay.state) {
+          checkRelayTarget(boats, a.to);
           await relay.cast.send(relay.state.coordinatorToken, a.to, a.text);
           return { sent_to: a.to, delivered: "over the relay" };
         }
