@@ -74,18 +74,17 @@ async function runningPage(t: TestContext) {
   throw new Error(`page failed to start: ${stderr}`);
 }
 
-for (const args of [[], ["up", "--no-open"], ["ui"]]) {
+for (const args of [[], ["up"], ["up", "--no-open"], ["ui"], ["ui", "--open"]]) {
   const command = args.length ? "flotilla " + args.join(" ") : "bare flotilla";
-  test(`${command} leaves the running page's turns alone`, async (t) => {
+  test(`${command} exits 3 with the running page's address and leaves its turns alone`, async (t) => {
     const page = await runningPage(t);
     const before = { calls: page.calls(), chats: page.chats() };
     const result = page.run(args, new URL(page.url).port);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, "");
-    assert.ok(result.stderr.includes(`flotilla is already running at ${page.url}`), result.stderr);
+    assert.deepEqual(
+      { status: result.status, stdout: result.stdout, stderr: result.stderr },
+      { status: 3, stdout: "", stderr: `flotilla is already running at ${page.url}.\n` },
+    );
     assert.deepEqual({ calls: page.calls(), chats: page.chats() }, before);
-    assert.doesNotMatch(result.stderr, /carrying on the turn/);
-    if (!args.length) assert.equal(result.stderr, `flotilla is already running at ${page.url}; opening it. Use --port for a second one.\n`);
     assert.deepEqual((await page.client.coordinators()).coordinators.map((c) => c.busy), [true, true]);
   });
 }
