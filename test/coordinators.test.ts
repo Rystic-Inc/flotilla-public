@@ -388,15 +388,16 @@ for (const command of ["", "up", "ui"]) {
       const probe = new URL("./fixtures/second-cli.ts", import.meta.url).href;
       const config = join(home, "config.json");
       saveConfig(defaultConfig(), config);
-      const { stdout, stderr } = await promisify(execFile)(process.execPath, ["--import", probe, launcher, ...args], {
+      const second = promisify(execFile)(process.execPath, ["--import", probe, launcher, ...args], {
         // An empty search path keeps the bare command from opening a real browser.
         env: { HOME: home, PATH: home, FLOTILLA_CONFIG: config, FLOTILLA_COORDINATORS: p.dir, FLOTILLA_PORT: command ? "0" : port, BOAT_API_KEY: "test-only" },
         timeout: 20_000,
       });
-      assert.ok(stderr.includes(`flotilla is already running at ${p.ui.url}`), stderr);
-      if (!command) assert.match(stderr, /; opening it/);
-      assert.equal(stdout, "", `the second CLI must not send or follow a turn:\n${stderr}`);
-      assert.doesNotMatch(stderr, /carrying on the turn/);
+      await assert.rejects(second, {
+        code: 3,
+        stdout: "", // The probe records any attempted send or follow here.
+        stderr: `flotilla is already running at ${p.ui.url}.\n`,
+      });
       assert.deepEqual(snapshot(), before);
       assert.deepEqual(p.q.prompts, [local.id]);
       assert.deepEqual(p.q.steered, []);

@@ -522,9 +522,9 @@ async function main(argv: string[]): Promise<void> {
       if ((e as NodeJS.ErrnoException).code !== "EADDRINUSE") throw e;
       // Most likely this same page, started earlier.
       const url = `http://127.0.0.1:${port}`;
-      process.stderr.write(`flotilla is already running at ${url}${open ? "; opening it" : ""}. Use --port for a second one.\n`);
+      process.stderr.write(`flotilla is already running at ${url}.\n`);
       if (open) openBrowser(url);
-      process.exit(0);
+      process.exit(3);
     }
     return;
   }
