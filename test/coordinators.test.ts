@@ -351,6 +351,30 @@ test("each coordinator runs on its own account, and a new one starts on the last
   }
 });
 
+test("a page that fails to bind cannot open seats or wake them from the relay", async (t) => {
+  const p = await page();
+  const other = boatFleet();
+  const relay = fakeHub();
+  const q = holdingQuery();
+  const reads = t.mock.method(CoordinatorStore.prototype, "list");
+  try {
+    await assert.rejects(serveUi(other.fleet, {
+      port: Number(new URL(p.ui.url).port),
+      coordinators: p.dir,
+      relay: relay.hub,
+      runCoordinator: q.run,
+    }), { code: "EADDRINUSE" });
+
+    // The failed server must not have left a subscriber on the hub.
+    relay.say("worker", "look at this");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual({ reads: reads.mock.callCount(), prompts: q.prompts }, { reads: 0, prompts: [] });
+  } finally {
+    q.release();
+    await p.ui.close();
+  }
+});
+
 test("a restart of the page carries on the turn it cut short, and news of pull requests that had not reached the coordinator still does", async () => {
   const p = await page();
   let again: Awaited<ReturnType<typeof serveUi>> | undefined;
