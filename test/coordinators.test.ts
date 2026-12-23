@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -349,6 +349,25 @@ test("each coordinator runs on its own account, and a new one starts on the last
   } finally {
     await p.ui.close();
   }
+});
+
+test("a failed page bind neither adopts the legacy chat nor subscribes to coordinator wakes", async (t) => {
+  const owner = await serveUi(undefined, { port: 0, config: defaultConfig() });
+  t.after(() => owner.close());
+  const dir = mkdtempSync(join(tmpdir(), "flotilla-occupied-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const legacyCoordinator = join(dir, "coordinator.json");
+  writeFileSync(legacyCoordinator, JSON.stringify({ log: [{ kind: "user", seq: 1, text: "old task" }] }));
+  const { fleet } = boatFleet();
+  fleet.claim = async () => [];
+  const { hub } = fakeHub();
+  const subscribe = t.mock.method(hub, "onMessage");
+  await assert.rejects(serveUi(fleet, {
+    port: Number(new URL(owner.url).port), coordinators: join(dir, "coordinators"), legacyCoordinator, relay: hub,
+  }), { code: "EADDRINUSE" });
+  assert.deepEqual(readdirSync(dir), ["coordinator.json"]);
+  assert.equal(subscribe.mock.callCount(), 0);
+  assert.equal(fleet.hooks.onNotice, undefined);
 });
 
 test("a restart of the page carries on the turn it cut short, and news of pull requests that had not reached the coordinator still does", async () => {

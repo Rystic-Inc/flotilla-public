@@ -1141,7 +1141,7 @@ export class CloudCoordinator implements CoordinatorBackend {
     // The person's own words, or the page's news of the boats.
     const sender = from === "person" ? YOU : FLOTILLA;
     this.told = [...this.told.filter((t) => at - t.at <= RESEND_WINDOW_MS), { text, at, sender }];
-    void this.fleet.steer(this.sandboxRef, text, sender).catch(() => {});
+    void this.fleet.steer(this.sandboxRef, text, sender, this.id).catch(() => {});
     return true;
   }
 
@@ -1257,7 +1257,7 @@ export class CloudCoordinator implements CoordinatorBackend {
   private async prompt(text: string, checked: boolean, signal?: AbortSignal, sender?: string): Promise<Turn> {
     for (let tries = 0; ; tries++) {
       try {
-        return await this.fleet.prompt(this.sandboxRef, text, { checked, ...(sender ? { sender } : {}) });
+        return await this.fleet.prompt(this.sandboxRef, text, { checked, seatId: this.id, ...(sender ? { sender } : {}) });
       } catch (e) {
         if (!isTransient(e) || tries >= PROMPT_RETRY_MS.length || signal?.aborted) throw e;
         await this.sleep(PROMPT_RETRY_MS[tries], signal);

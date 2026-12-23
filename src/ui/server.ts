@@ -1520,12 +1520,6 @@ export async function serveUi(
     startWork(connected);
     problems = undefined;
   };
-  if (fleet) adoptOwn(fleet);
-  if (fleet) initSeats();
-  wireNotices(fleet);
-  wireRelay(relayHub);
-  startUsageSweep();
-
   const latest = () => [...seats.values()].sort((a, b) => b.touched - a.touched || b.info.createdAt - a.info.createdAt)[0];
   /** True for a boat that works for `info`: one it launched, or the boat a cloud coordinator runs on. */
   const worksFor = (b: BoatInfo, info: CoordinatorInfo): boolean =>
@@ -1850,7 +1844,6 @@ export async function serveUi(
     if (full && !outage.down) lastFull = Date.now();
     scheduleLook();
   };
-  scheduleLook();
   /**
    * The open queue's own pass: snoozes that ran out open again, and the rulings that have waited on the person
    * too long go to them on Slack in one digest (each at most once per RULING_REMIND_MS, kept in open.json).
@@ -1869,8 +1862,6 @@ export async function serveUi(
       report("open queue")(e);
     }
   };
-  const openTimer = setInterval(() => void openPass(), opts.openCheckMs ?? 60_000);
-  openTimer.unref();
   const watches = new Map<string, BoatWatch>();
   const simUiCache = new Map<string, SimulatorUi[]>();
   const GLANCE_TTL_MS = 8_000;
@@ -1897,7 +1888,6 @@ export async function serveUi(
     const re = new RegExp(`(?<![a-z0-9-])${esc}(?![a-z0-9-])`, "i");
     return texts.some((t) => re.test(t));
   };
-  startWork(fleet);
   // Reading a boat's history is a call to Boat per boat. One is in flight per boat however many pages ask,
   // and the boats list never waits long for it: a boat that is slow or cannot be read still shows, with its
   // last reading, so one such boat does not hold back (or hide) the rest of the list or a boat just launched.
@@ -3107,6 +3097,42 @@ export async function serveUi(
   });
   const port = boundPort;
   const url = `http://${host}:${port}`;
+  let openTimer: NodeJS.Timeout | undefined;
+  const shutdown = () => {
+    closing = true;
+    for (const seat of seats.values()) {
+      seat.channel.freeze();
+      seat.coordinator.abort?.();
+    }
+    seats.clear();
+    clearTimeout(workTimer);
+    workTracker?.dispose();
+    clearTimeout(treeTimer);
+    treeWatchers.clear();
+    relayOff?.();
+    clearInterval(sweep);
+    clearTimeout(lookTimer);
+    clearInterval(openTimer);
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+
+  // The listener itself decides who runs the page. Until it binds, a saved
+  // busy turn might still be running in the process that owns this port.
+  try {
+    if (fleet) adoptOwn(fleet);
+    initSeats();
+    wireNotices(fleet);
+    wireRelay(relayHub);
+    startUsageSweep();
+    scheduleLook();
+    openTimer = setInterval(() => void openPass(), opts.openCheckMs ?? 60_000).unref();
+    startWork(fleet);
+  } catch (e) {
+    // A failure opening a chat must not leave a half-started page on the port.
+    await shutdown();
+    throw e;
+  }
   process.stderr.write(`flotilla ui: ${url}${publicUrl ? ` (public: ${publicUrl.origin})` : ""}\n`);
   if (notifier) notifier.footer = notifyFooter(publicUrl?.origin ?? url);
   return {
@@ -3114,26 +3140,13 @@ export async function serveUi(
     checkIn: () => look(true),
     watch: () => look(false),
     openCheck: openPass,
-    close: () =>
-      new Promise<void>((resolve) => {
-        closing = true;
-        // Each chat is kept as it stands and nothing more goes into it, so a turn running now reads as cut short and
-        // is carried on when the server starts again; a local coordinator's turn is ended, so it does not run on unseen.
-        for (const seat of seats.values()) {
-          seat.keep();
-          seat.channel.freeze();
-          seat.coordinator.abort?.();
-        }
-        clearTimeout(workTimer);
-        workTracker?.dispose();
-        clearTimeout(treeTimer);
-        treeWatchers.clear();
-        relayOff?.();
-        clearInterval(sweep);
-        clearTimeout(lookTimer);
-        clearInterval(openTimer);
-        server.closeAllConnections();
-        server.close(() => resolve());
-      }),
+    close: async () => {
+      try {
+        // Save running turns as they stand so the next page can carry them on.
+        for (const seat of seats.values()) seat.keep();
+      } finally {
+        await shutdown();
+      }
+    },
   };
 }
