@@ -524,7 +524,7 @@ async function main(argv: string[]): Promise<void> {
       const url = `http://127.0.0.1:${port}`;
       process.stderr.write(`flotilla is already running at ${url}${open ? "; opening it" : ""}. Use --port for a second one.\n`);
       if (open) openBrowser(url);
-      relay?.stop();
+      // The bridge never started here. Stopping it would flush pending deliveries.
       process.exit(0);
     }
     return;
