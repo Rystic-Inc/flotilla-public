@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -37,14 +37,19 @@ import {
   findSimulator,
   installRysticScript,
   isRysticEnabled,
+  boatDirectHosts,
   mcpConfigScript,
   modelVendorConflicts,
+  NO_PROXY_WARNING_FILE,
+  noProxyScript,
+  simulatedBoatHosts,
   normalizeSims,
   parseRunningSimulators,
   simulatorCatalog,
   simulatorHosts,
   simulatorRules,
   stackFileYaml,
+  startSimulatorsScript,
 } from "../src/simulators.ts";
 import { fleetTools, fleetToolsFor } from "../src/tools.ts";
 import { serveUi } from "../src/ui/server.ts";
@@ -636,4 +641,199 @@ test("when Rystic is on, coordinator tools and UI routes expose simulators, laun
 
 test("simulatorRules returns empty string when no simulators are chosen", () => {
   assert.equal(simulatorRules([]), "");
+});
+
+const GH_HOSTS = { service_hosts: ["api.github.com", "avatars.githubusercontent.com", "github.com"], route_hosts: ["release-assets.githubusercontent.com"], shared_hosts: [] };
+const S3_HOSTS = { service_hosts: ["s3.amazonaws.com", "s3.us-east-1.amazonaws.com"], route_hosts: [], shared_hosts: [], regional_hosts: { served_as: "s3.us-east-1.amazonaws.com", hosts: ["s3.us-west-2.amazonaws.com"] } };
+const shipyardOut = (reports: object[]) => ({ json: { data: { shipyard: reports } } });
+type CliCase = { json?: object; exit?: number };
+
+/**
+ * Runs a NO_PROXY snippet against a fresh sims-env.sh with a fake `rystic` that
+ * answers only the exact command lines in `cli`, and returns the NO_PROXY the
+ * shell then reads and the warning the snippet left.
+ */
+function noProxyAfter(snippet: string, cli: Record<string, CliCase> = {}): { noProxy: string; warning: string } {
+  const home = mkdtempSync(join(tmpdir(), "flotilla-noproxy-"));
+  mkdirSync(join(home, ".flotilla"));
+  mkdirSync(join(home, "bin"));
+  writeFileSync(join(home, ".flotilla", "sims-env.sh"), "export NO_PROXY=localhost,127.0.0.1,::1\nexport no_proxy=localhost,127.0.0.1,::1\n");
+  const cases = Object.entries(cli)
+    .map(([args, c]) => `  "${args}") ${c.json ? `printf '%s' '${JSON.stringify(c.json)}'; ` : ""}exit ${c.exit ?? 0} ;;`)
+    .join("\n");
+  writeFileSync(join(home, "bin", "rystic"), `#!/bin/sh\ncase "$*" in\n${cases}\n  *) echo "usage: rystic" >&2; exit 2 ;;\nesac\n`);
+  chmodSync(join(home, "bin", "rystic"), 0o755);
+  const out = execFileSync("bash", ["-c", `${snippet}\n. "$HOME/.flotilla/sims-env.sh"; echo "$NO_PROXY|$no_proxy"`], {
+    env: { PATH: `${join(home, "bin")}:${process.env.PATH}`, HOME: home },
+    encoding: "utf8",
+  }).trim();
+  const [upper, lower] = out.split("|");
+  assert.equal(upper, lower, "NO_PROXY and no_proxy agree");
+  const warnFile = join(home, NO_PROXY_WARNING_FILE);
+  return { noProxy: upper, warning: existsSync(warnFile) ? readFileSync(warnFile, "utf8").trim() : "" };
+}
+
+const noProxyLine = (calls: Call[]) => scripts(calls).join("\n").split("\n").find((l) => l.startsWith("node -e") && l.includes("sims-env.sh"))!;
+
+test("a boat's direct hosts drop what a chosen simulator claims and cover each host's subdomains", () => {
+  const hosts = ["github.com", "api.github.com", "*.githubusercontent.com", "api.openai.com", "api.linear.app", "github.com", "10.0.0.0/8"];
+  const clerk = boatDirectHosts(["clerk"], hosts);
+  for (const h of ["github.com", ".github.com", "api.github.com", ".githubusercontent.com", "api.openai.com", ".api.openai.com", "api.linear.app"]) {
+    assert.ok(clerk.includes(h), `${h} goes direct`);
+  }
+  assert.equal(new Set(clerk).size, clerk.length);
+  assert.equal(clerk.some((h) => h.includes("/")), false);
+  const gh = boatDirectHosts(["github-pulls", "linear"], hosts);
+  for (const h of ["github.com", ".github.com", "api.github.com", "api.linear.app", ".api.linear.app"]) {
+    assert.equal(gh.includes(h), false, `${h} stays on the gateway`);
+  }
+  assert.ok(new Set(gh).has("api.openai.com"));
+  assert.deepEqual(boatDirectHosts([], hosts), []);
+  assert.deepEqual(boatDirectHosts(["modal"], hosts), []);
+
+  assert.deepEqual(simulatedBoatHosts(["clerk"], hosts), []);
+  const warnings = simulatedBoatHosts(["github", "stripe"], hosts);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /GitHub intercepts github\.com, api\.github\.com/);
+});
+
+test("on the boat, every host a chosen simulator claims stays on the gateway, as the CLI's gateway catalog lists them", () => {
+  const direct = ["api.openai.com", ".githubusercontent.com", "s3.us-west-2.amazonaws.com", ".s3.us-west-2.amazonaws.com", "registry.npmjs.org"];
+  const snippet = noProxyScript(direct, ["github-pulls-twin", "s3-twin"]);
+  const all = `localhost,127.0.0.1,::1,${direct.join(",")}`;
+
+  // describe --shipyard names every claim, regional hosts included, without running a simulator.
+  let r = noProxyAfter(snippet, {
+    "describe --shipyard github-pulls-twin s3-twin --json": shipyardOut([{ product: "github-pulls-twin", ...GH_HOSTS }, { product: "s3-twin", ...S3_HOSTS }]),
+  });
+  assert.deepEqual(r, { noProxy: "localhost,127.0.0.1,::1,api.openai.com,registry.npmjs.org", warning: "" });
+
+  // A shared host a simulator claims stays on the gateway too.
+  r = noProxyAfter(noProxyScript(["registry.npmjs.org", "shared.example.com"], ["s3-twin"]), {
+    "describe --shipyard s3-twin --json": shipyardOut([{ product: "s3-twin", ...S3_HOSTS, shared_hosts: ["shared.example.com"] }]),
+  });
+  assert.deepEqual(r, { noProxy: "localhost,127.0.0.1,::1,registry.npmjs.org", warning: "" });
+
+  // One product the CLI does not know fails the whole call: each product is asked alone before plain describe.
+  r = noProxyAfter(snippet, {
+    "describe --shipyard github-pulls-twin s3-twin --json": { json: { data: null }, exit: 5 },
+    "describe --shipyard s3-twin --json": shipyardOut([{ product: "s3-twin", ...S3_HOSTS }]),
+    "describe s3-twin --json": { json: { data: { twins: [{ product: "s3-twin", ...S3_HOSTS, regional_hosts: undefined }] } } },
+    "describe github-pulls-twin --json": { json: { data: { twins: [{ product: "github-pulls-twin", ...GH_HOSTS }] } }, exit: 7 },
+  });
+  assert.equal(r.noProxy, "localhost,127.0.0.1,::1,api.openai.com,registry.npmjs.org");
+  assert.match(r.warning, /github-pulls-twin/);
+  assert.equal(r.warning.includes("s3-twin"), false);
+
+  // A CLI without --shipyard: plain describe per product, read even when it exits non-zero with its JSON; it may
+  // leave out regional hosts, so the warning names each product read that way.
+  r = noProxyAfter(snippet, {
+    "describe github-pulls-twin --json": { json: { data: { twins: [{ product: "github-pulls-twin", ...GH_HOSTS }] } }, exit: 7 },
+    "describe s3-twin --json": { json: { data: { twins: [{ product: "s3-twin", ...S3_HOSTS, regional_hosts: undefined }] } } },
+  });
+  assert.equal(r.noProxy, "localhost,127.0.0.1,::1,api.openai.com,s3.us-west-2.amazonaws.com,.s3.us-west-2.amazonaws.com,registry.npmjs.org");
+  assert.match(r.warning, /github-pulls-twin, s3-twin/);
+  assert.match(r.warning, /regional/);
+
+  // A product whose claims cannot be read keeps flotilla's list, and the warning names it.
+  r = noProxyAfter(snippet, { "describe github-pulls-twin --json": { json: { data: { twins: [] } }, exit: 0 }, "describe s3-twin --json": { exit: 1 } });
+  assert.equal(r.noProxy, all);
+  assert.match(r.warning, /could not read the hosts github-pulls-twin, s3-twin claim/);
+
+  // Both kinds: the unread line comes last, so a launch warning that keeps the tail keeps its names.
+  r = noProxyAfter(snippet, {
+    "describe s3-twin --json": { json: { data: { twins: [{ product: "s3-twin", service_hosts: ["s3.amazonaws.com"], route_hosts: {} }] } } },
+  });
+  const warnLines = r.warning.split("\n");
+  assert.equal(warnLines.length, 2);
+  assert.match(warnLines[0], /^read the hosts s3-twin claim from plain rystic describe/);
+  assert.match(warnLines[1], /^could not read the hosts github-pulls-twin claim/);
+
+  // With nothing left, the file is unchanged.
+  r = noProxyAfter(noProxyScript([".githubusercontent.com"], ["github-pulls-twin"]), {
+    "describe --shipyard github-pulls-twin --json": shipyardOut([{ product: "github-pulls-twin", ...GH_HOSTS }]),
+  });
+  assert.deepEqual(r, { noProxy: "localhost,127.0.0.1,::1", warning: "" });
+  assert.equal(noProxyScript([], ["github-pulls-twin"]), "");
+});
+
+test("the simulator start script extends NO_PROXY before the shells read it and reports unread claims last", () => {
+  const script = startSimulatorsScript(["github-pulls"], "codex", BOAT_ENV_FILE, SOURCE_ENV, undefined, ["api.openai.com"]);
+  const lines = script.split("\n");
+  const envAt = lines.findIndex((l) => l.startsWith("rystic env --project flotilla"));
+  const addAt = lines.findIndex((l) => l.startsWith("node -e") && l.includes("sims-env.sh"));
+  assert.ok(envAt >= 0 && addAt > envAt, "NO_PROXY is extended after rystic env writes the file");
+  assert.ok(lines[addAt].endsWith(" 'github-pulls-twin'"), "the boat asks the chosen simulator for its hosts");
+  assert.ok(script.lastIndexOf(SOURCE_ENV) > script.indexOf(lines[addAt]), "the boat's shells read the extended file");
+  assert.ok(lines[lines.length - 1].includes(NO_PROXY_WARNING_FILE), "an unread claim fails the step only after the shells and MCP are set up");
+  assert.equal(startSimulatorsScript(["github-pulls"], "codex", BOAT_ENV_FILE, SOURCE_ENV).includes(NO_PROXY_WARNING_FILE), false);
+
+  // Under set -e, the last line passes with no or an empty warning file and fails with its text otherwise.
+  const home = mkdtempSync(join(tmpdir(), "flotilla-warn-"));
+  mkdirSync(join(home, ".flotilla"));
+  const last = `set -e\n${lines[lines.length - 1]}`;
+  const runLast = () => spawnSync("bash", ["-c", last], { env: { PATH: process.env.PATH, HOME: home }, encoding: "utf8" });
+  assert.equal(runLast().status, 0);
+  writeFileSync(join(home, NO_PROXY_WARNING_FILE), "");
+  assert.equal(runLast().status, 0);
+  writeFileSync(join(home, NO_PROXY_WARNING_FILE), "could not read the hosts s3-twin claim\n");
+  const failed = runLast();
+  assert.equal(failed.status, 3);
+  assert.match(failed.stderr, /s3-twin/);
+});
+
+test("a boat launched with simulators keeps GitHub, its accounts' and its allowed hosts off the gateway", async () => {
+  const config = configWithRystic("me-");
+  config.accounts.linear = { vendor: "linear", env: { LINEAR_API_KEY: { fromEnv: "LINEAR_API_KEY" } } };
+  const { fake, fleet } = makeFleet(config, { ANTHROPIC_API_KEY: "sk-ant", RYSTIC_TOKEN: "rys_byok_key", LINEAR_API_KEY: "lin_k" });
+  const stripe = { "describe --shipyard stripe-twin --json": shipyardOut([{ product: "stripe-twin", service_hosts: ["api.stripe.com"], route_hosts: ["files.stripe.com"], shared_hosts: [] }]) };
+  const info = await fleet.launch({ name: "stripe-sim", agent: "claude", accounts: ["anthropic", "linear"], sims: ["stripe"], networkAllow: ["api.notion.com"] });
+  const direct = noProxyAfter(noProxyLine(fake.calls), stripe).noProxy.split(",");
+  for (const host of ["github.com", "api.github.com", ".githubusercontent.com", "api.anthropic.com", "api.linear.app", "api.notion.com", ".api.notion.com"]) {
+    assert.ok(direct.includes(host), `${host} goes direct`);
+  }
+  assert.equal(info.warnings?.some((w) => w.includes(" intercepts ")), false);
+
+  let before = fake.calls.length;
+  const notion = await fleet.launch({ name: "notion-sim", agent: "claude", sims: ["notion"], networkAllow: ["api.notion.com"] });
+  const notionDirect = noProxyAfter(noProxyLine(fake.calls.slice(before))).noProxy.split(",");
+  assert.equal(new Set(notionDirect).has("api.notion.com"), false);
+  assert.ok(new Set(notionDirect).has("github.com"));
+  const notionWarning = notion.warnings?.find((w) => w.includes("Notion intercepts api.notion.com"));
+  assert.ok(notionWarning, "an allowed host the simulator claims is named");
+  assert.equal(/\bgit\b|\bgh\b/.test(notionWarning!), false, "only the GitHub simulator's warning names git and gh");
+
+  // An open boat's list is not held to Boat's 100-host allow-list limit.
+  fleet.config.networkAllow = Array.from({ length: 120 }, (_, i) => `h${i}.example.com`);
+  before = fake.calls.length;
+  await fleet.launch({ name: "open-sim", agent: "claude", sims: ["stripe"], network: "open", networkAllow: ["api.notion.com"] });
+  const open = noProxyAfter(noProxyLine(fake.calls.slice(before)), stripe).noProxy.split(",");
+  assert.ok(new Set(open).has("api.notion.com"));
+  assert.ok(new Set(open).has("h119.example.com"));
+
+  // An open boat whose pack replaces the built-in list still reaches GitHub and its model API past the gateway.
+  fleet.config.networkAllow = [];
+  fleet.config.boat.network = { replaceDefault: true, allow: ["api.example.com"] };
+  before = fake.calls.length;
+  await fleet.launch({ name: "open-replaced", agent: "claude", sims: ["stripe"], network: "open" });
+  const replaced = noProxyAfter(noProxyLine(fake.calls.slice(before)), stripe).noProxy.split(",");
+  for (const host of ["github.com", "api.anthropic.com", "api.example.com"]) assert.ok(replaced.includes(host), `${host} goes direct`);
+});
+
+test("a boat that simulates GitHub keeps every GitHub host the simulator claims on the gateway, and says so", async () => {
+  const { fake, fleet } = makeFleet(configWithRystic("me-"), { ANTHROPIC_API_KEY: "sk-ant", RYSTIC_TOKEN: "rys_byok_key" });
+  const info = await fleet.launch({ name: "gh-sim", agent: "claude", sims: ["github-pulls"] });
+  const direct = noProxyAfter(noProxyLine(fake.calls), {
+    "describe --shipyard github-pulls-twin --json": shipyardOut([{ product: "github-pulls-twin", ...GH_HOSTS }]),
+  }).noProxy.split(",");
+  for (const host of ["github.com", ".github.com", "api.github.com", ".githubusercontent.com"]) {
+    assert.equal(direct.includes(host), false, `${host} stays on the gateway`);
+  }
+  assert.ok(new Set(direct).has("api.anthropic.com"));
+  assert.ok(info.warnings?.some((w) => w.includes("GitHub intercepts github.com")));
+
+  // An allow-mode boat whose pack replaces the built-in list cannot reach real GitHub, so nothing is said of it.
+  fleet.config.boat.network = { replaceDefault: true, allow: ["api.example.com"] };
+  const fenced = await fleet.launch({ name: "gh-fenced", agent: "claude", sims: ["github-pulls"], network: "allow" });
+  assert.equal(fenced.warnings?.some((w) => w.includes("GitHub intercepts")), false);
 });

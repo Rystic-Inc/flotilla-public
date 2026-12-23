@@ -25,12 +25,14 @@ import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
 import {
   FLOTILLA_SIMS_LABEL,
   RYSTIC_STACK_FILE,
+  boatDirectHosts,
   dashboardUrl,
   findRysticAccount,
   isRysticEnabled,
   modelVendorConflicts,
   normalizeSims,
   parseRunningSimulators,
+  simulatedBoatHosts,
   simulatorHosts,
   simulatorRules,
   stackFileYaml,
@@ -466,6 +468,19 @@ export function resolveNetworkPolicy(
 ): NetworkPolicy {
   const mode = opts?.network ?? pack?.network?.mode ?? config.boat.network?.mode ?? "allow";
   if (mode === "open" || mode === "deny") return { mode };
+  const allow = networkAllowList(config, pack, opts, extraHosts);
+  if (!allow.length) throw new Error("network allow-list cannot be empty; use network mode 'deny' to block all outbound traffic");
+  if (allow.length > MAX_NETWORK_ALLOW) throw new Error(`network allow-list has ${allow.length} entries, exceeding Boat's limit of ${MAX_NETWORK_ALLOW}`);
+  return { mode: "allow", allow };
+}
+
+/** The hosts a launch allows, normalized and deduplicated, whatever its network mode and with no size limit. */
+export function networkAllowList(
+  config: Pick<Config, "boat"> & Partial<Pick<Config, "networkAllow">>,
+  pack?: Pack,
+  opts?: Pick<LaunchOptions, "networkAllow">,
+  extraHosts: string[] = [],
+): string[] {
   const replaceDefault = Boolean(pack?.network?.replaceDefault ?? config.boat.network?.replaceDefault);
   const raw = [
     ...(replaceDefault ? [] : defaultNetworkAllow()),
@@ -477,10 +492,7 @@ export function resolveNetworkPolicy(
     ...(opts?.networkAllow ?? []),
     ...extraHosts,
   ];
-  const allow = [...new Set(raw.map(normalizeAllowEntry).filter((x): x is string => Boolean(x)))];
-  if (!allow.length) throw new Error("network allow-list cannot be empty; use network mode 'deny' to block all outbound traffic");
-  if (allow.length > MAX_NETWORK_ALLOW) throw new Error(`network allow-list has ${allow.length} entries, exceeding Boat's limit of ${MAX_NETWORK_ALLOW}`);
-  return { mode: "allow", allow };
+  return [...new Set(raw.map(normalizeAllowEntry).filter((x): x is string => Boolean(x)))];
 }
 
 /** The hosts a policy allows beyond flotilla's built-in list: what a pack, an account, the harness or the launch added. */
@@ -1692,6 +1704,15 @@ export class Fleet {
       boatNetwork = { mode: "open" };
       warnings.push(`${opts.name} uses open outbound networking so its ${kit.keyId ? "launch-scoped " : ""}Boat key can reach the Boat API; boats it launches still use the allow-list`);
     }
+    // The hosts the boat reaches for real, which a simulator's gateway must not refuse: an open boat reaches the
+    // built-in ones even when a pack replaces them.
+    const reached = sims.length
+      ? [
+          ...(boatNetwork.mode === "open" ? defaultNetworkAllow() : []),
+          ...(childNetwork.mode === "allow" ? (childNetwork.allow ?? []) : networkAllowList(this.config, pack, opts, attachHosts)),
+        ]
+      : [];
+    if (sims.length) warnings.push(...simulatedBoatHosts(sims, reached));
     const from = kit && source ? { ...source } : undefined;
     if (from?.source && !isSafeGitSource(from.source)) {
       warnings.push(`flotilla's git address ${JSON.stringify(from.source)} is not an https:// or git@host:path address, so it is not cloned on ${opts.name}`);
@@ -1853,7 +1874,10 @@ export class Fleet {
       };
       if (shellEnv) await step("setting the pack's keys in the boat's shells", SOURCE_ENV, 60);
       if (kit && forward?.files.length) await step("closing the env files it passes on to other users", `chmod -R go-rwx ~/${FORWARDED_ENV_DIR}`, 60);
-      if (sims.length) await step("starting Rystic simulators", startSimulatorsScript(sims, harness, BOAT_ENV_FILE, SOURCE_ENV, this.config.rystic), 600);
+      if (sims.length) {
+        const direct = boatDirectHosts(sims, reached);
+        await step("starting Rystic simulators", startSimulatorsScript(sims, harness, BOAT_ENV_FILE, SOURCE_ENV, this.config.rystic, direct), 600);
+      }
       if (github) await step("signing git in to GitHub", GIT_SETUP, 120);
       if (pack?.repos?.length) await step("getting the repositories", reposScript(pack), 1500);
       if (pack?.setup) await step(`pack ${packName}'s setup`, pack.setup, 1500);
