@@ -1236,7 +1236,13 @@ export async function serveUi(
       );
     note();
   };
+  // Closing the HTTP connection does not cancel a handler awaiting Boat.
+  const serving = () => server.listening && !closing;
+  const requirePage = () => {
+    if (!serving()) throw new HttpError(503, "the page is stopping");
+  };
   const open = (state: CoordinatorState): Seat => {
+    requirePage();
     if (!fleet) throw new Error("Connect Boat before opening a coordinator");
     const info = state.info;
     const coordinator: CoordinatorBackend = info.cloud
@@ -1483,7 +1489,7 @@ export async function serveUi(
   };
   const wireFleet = (f: Fleet) => {
     if (!f?.hooks) return;
-    f.hooks.servesPage = () => f === fleet && server.listening && !closing;
+    f.hooks.servesPage = () => f === fleet && serving();
     // What Flotilla did to a boat on its own reaches the boat's coordinator: on its page, and as news.
     f.hooks.onNotice = (boat, text) => {
       routing = routing.then(async () => {
@@ -1586,6 +1592,7 @@ export async function serveUi(
       const state = await coordinator.checkSandbox().catch((e) => {
         throw new HttpError(503, `cannot verify the coordinator sandbox with Boat: ${e.message}`);
       });
+      requirePage();
       if (state === "running" && wasOffline) {
         release();
         return { recovered: coordinator.recoveredMessage };
@@ -1603,6 +1610,7 @@ export async function serveUi(
       const leftover = await coordinator.removeLeftover().catch((e) => {
         throw new HttpError(503, e.message);
       });
+      requirePage();
       if (leftover) {
         if (!leftover.removed) throw new HttpError(409, leftover.message);
         channel.note(leftover.message);
@@ -2148,6 +2156,7 @@ export async function serveUi(
         const apiUrl = body.apiUrl ? String(body.apiUrl).trim() : config.boat.apiUrl;
         if (!apiKey) return send(res, 400, { error: "Paste your Boat API key first." });
         const check = await checkBoatKey(apiKey, apiUrl, opts.fetch);
+        requirePage();
         if (!check.ok) return send(res, 400, { error: check.detail });
         const saved = setBoatKey(config, { secret: apiKey }, opts.secrets ?? defaultStore());
         config.boat.apiUrl = apiUrl;
@@ -2683,6 +2692,7 @@ export async function serveUi(
               );
               return send(res, 200, { created: viewOf(seat), ...(warnings.length ? { warnings } : {}), ...coordinatorsView() });
             } catch (e) {
+              requirePage();
               seats.delete(id);
               store?.remove(id);
               return send(res, 400, { error: (e as Error).message });
@@ -2834,6 +2844,7 @@ export async function serveUi(
             }
             throw e;
           }
+          requirePage();
           seats.delete(id);
           memoryImages.delete(id);
           store?.remove(id);
@@ -3106,6 +3117,8 @@ export async function serveUi(
       seat.channel.freeze();
       seat.coordinator.abort?.();
     }
+    // Late memory updates must not overwrite the next listener's chat.
+    seats.clear();
     clearTimeout(workTimer);
     workTracker?.dispose();
     clearTimeout(treeTimer);

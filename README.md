@@ -64,8 +64,8 @@ flotilla setup                    # guided terminal setup (Boat key, one model, 
 flotilla doctor                   # prints the same setup check in your terminal
 ```
 
-If the local page is already running on that port, `flotilla`, `flotilla up` and `flotilla ui` print its address and exit without touching coordinator chats.
-Only the page server resumes or wakes coordinators; use `flotilla ask <coordinator> "…"` to message one through it.
+When starting a local page, bare `flotilla`, `flotilla up` and `flotilla ui` print the running page's address and exit without touching chats if the requested port is already served.
+Only the page server resumes or wakes coordinators; to message one, use `flotilla ask <coordinator> "…"` rather than `prompt` or `tell` on its boat.
 
 Nothing else needs setting up first: boats can already message each other and the coordinator through the built-in mailbox. Two optional extras once you are running: `flotilla slack setup` lets the coordinator message you on Slack when a boat needs a person, and `flotilla relay up` connects the fleet to Agent Relay.
 

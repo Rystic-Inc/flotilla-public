@@ -431,6 +431,71 @@ test("serveUi leaves the legacy chat in place when the port is taken", async () 
   }
 });
 
+/** Hold a Boat response until the page has closed the HTTP connection. */
+function delayedBoat() {
+  let start!: () => void;
+  const started = new Promise<void>((resolve) => { start = resolve; });
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  return { started, release, wait: () => { start(); return hold; } };
+}
+
+test("a Boat key check finishing after shutdown cannot reopen a busy chat", { timeout: 5000 }, async () => {
+  const check = delayedBoat();
+  const p = await page({
+    fetch: async () => {
+      await check.wait();
+      return Response.json({ sandboxes: [], profiles: [] });
+    },
+    secrets: { put: () => ({ fromEnv: "TEST_BOAT_KEY" }), drop: () => {} },
+    openFleet: () => boatFleet().fleet,
+  });
+  try {
+    const [first] = await p.list();
+    await p.post(`/api/coordinators/${first.id}/ask`, { text: "still working" });
+    const request = p.post("/api/setup/boat", { apiKey: "test-only" }).catch(() => {}); // close drops the socket
+    await check.started;
+    await p.ui.close();
+    const file = join(p.dir, `${first.id}.json`);
+    const before = readFileSync(file, "utf8");
+    check.release();
+    await request;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(p.q.prompts, ["still working"]);
+    assert.equal(readFileSync(file, "utf8"), before);
+  } finally {
+    check.release();
+    p.q.release();
+    rmSync(dirname(p.dir), { recursive: true, force: true });
+  }
+});
+
+for (const action of ["create", "close"]) {
+  test(`a delayed ${action} request cannot change coordinator files after shutdown`, { timeout: 5000 }, async () => {
+    const p = await page();
+    const gate = delayedBoat();
+    const [first] = await p.list();
+    const check = p.fleet.check;
+    p.fleet.check = async (opts) => { await gate.wait(); return check(opts); };
+    p.fleet.release = async () => { await gate.wait(); return []; };
+    const request = action === "create"
+      ? p.post("/api/coordinators", { mode: "cloud", harness: "claude", sync: true })
+      : p.post(`/api/coordinators/${first.id}/close`);
+    const disconnected = request.catch(() => {});
+    await gate.started;
+    await p.ui.close();
+    gate.release();
+    await disconnected;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+      assert.deepEqual(readdirSync(p.dir), [`${first.id}.json`]);
+      assert.deepEqual(p.launched, []);
+    } finally {
+      rmSync(dirname(p.dir), { recursive: true, force: true });
+    }
+  });
+}
+
 test("a restart of the page carries on the turn it cut short, and news of pull requests that had not reached the coordinator still does", async () => {
   const p = await page();
   let again: Awaited<ReturnType<typeof serveUi>> | undefined;

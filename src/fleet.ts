@@ -2134,14 +2134,12 @@ export class Fleet {
     });
   }
 
-  private async messageTarget(name: string, expectedId?: string): Promise<BoatInfo> {
-    const b = await this.find(name);
-    if (expectedId && b.id !== expectedId) throw new Error(`boat ${name} was replaced`);
+  private checkMessageTarget(b: BoatInfo, expectedId?: string): void {
+    if (expectedId && b.id !== expectedId) throw new Error(`boat ${b.name} was replaced`);
     if (b.role === "coordinator" && !this.hooks.servesPage?.()) {
       const id = b.coordinatorIdentity ?? b.name.replace(/^coord-/, "");
       throw new Error(`${b.name} is a cloud coordinator; use \`flotilla ask ${id} "…"\` through the running page`);
     }
-    return b;
   }
 
   /**
@@ -2150,18 +2148,23 @@ export class Fleet {
    * caller has just `checked`). `sender` is noted as who sent it (`senders.ts`).
    */
   async prompt(name: string, text: string, opts: { fresh?: boolean; checked?: boolean; sender?: string; expectedId?: string } = {}): Promise<Turn> {
-    const b = await this.messageTarget(name, opts.expectedId);
+    const b = await this.find(name);
+    this.checkMessageTarget(b, opts.expectedId);
     const resume = opts.fresh ? undefined : b.conversationId;
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
     const reset = Boolean(resume && !opts.checked && (await this.resetIfStuck(b).catch(() => false)));
     if (!resume && b.role !== "coordinator") text += waitingNote(b.harness, b.pushCi);
-    const run = await this.withAgentLock(b.id, () => this.boat.prompt(b.id, {
-      prompt: reset ? STUCK_NOTE + text : text,
-      provider: b.harness,
-      ...(b.model ? { model: b.model } : {}),
-      ...(b.effort ? { reasoningEffort: b.effort } : {}),
-      ...(resume ? { conversationId: resume } : { new: true }),
-    }));
+    const run = await this.withAgentLock(b.id, () => {
+      // The page may have closed while we waited for the conversation or lock.
+      this.checkMessageTarget(b);
+      return this.boat.prompt(b.id, {
+        prompt: reset ? STUCK_NOTE + text : text,
+        provider: b.harness,
+        ...(b.model ? { model: b.model } : {}),
+        ...(b.effort ? { reasoningEffort: b.effort } : {}),
+        ...(resume ? { conversationId: resume } : { new: true }),
+      });
+    });
     this.senders.prompt(b.id, run.promptId, opts.sender);
     if (run.conversationId !== b.conversationId) {
       await this.boat.setLabels(b.id, labelsOf({ ...b, conversationId: run.conversationId }));
@@ -2172,6 +2175,7 @@ export class Fleet {
   /** Interrupts the boat's conversation when its last turn shows it is stuck; true when it was. */
   private async resetIfStuck(b: BoatInfo): Promise<boolean> {
     if (!b.conversationId || !stuckTurn(newestPrompt(await this.boat.recentEvents(b.id, b.conversationId, 20)))) return false;
+    this.checkMessageTarget(b);
     await this.boat.interrupt(b.id, b.conversationId);
     return true;
   }
@@ -2190,14 +2194,16 @@ export class Fleet {
 
   /** Adds a message to the turn that is running; fails when none is. `sender` is noted as who sent it. */
   async steer(name: string, text: string, sender?: string): Promise<void> {
-    const b = await this.messageTarget(name);
+    const b = await this.find(name);
+    this.checkMessageTarget(b);
     await this.boat.steer(b.id, text, b.conversationId);
     this.senders.steer(b.id, text, sender);
   }
 
   /** Gets a message to the agent whatever it is doing: into a running turn, or as a new one. */
   async tell(name: string, text: string, opts: { checked?: boolean; sender?: string; expectedId?: string } = {}): Promise<{ how: "steered" } | ({ how: "prompted" } & Turn)> {
-    const b = await this.messageTarget(name, opts.expectedId);
+    const b = await this.find(name);
+    this.checkMessageTarget(b, opts.expectedId);
     if (b.conversationId) {
       try {
         await this.boat.steer(b.id, text, b.conversationId);

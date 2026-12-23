@@ -964,6 +964,28 @@ test("a fleet cannot wake a cloud coordinator after its page closes", async () =
   assert.equal(fake.prompts.length, 0);
 });
 
+test("a cloud coordinator prompt waiting for the agent lock cannot send after shutdown", async (t) => {
+  const p = await cloudPage(t);
+  const boat = p.cc.cloud.boat;
+  const sending = deferred<void>();
+  const release = deferred<void>();
+  const prompt = p.fleet.boat.prompt.bind(p.fleet.boat);
+  p.fleet.boat.prompt = async (...args) => {
+    sending.resolve();
+    await release.promise;
+    return prompt(...args);
+  };
+  const first = p.fleet.prompt(boat, "now");
+  await sending.promise;
+  const queued = p.fleet.prompt(boat, "later");
+  await new Promise<void>((resolve) => setImmediate(resolve)); // let the second prompt reach the lock
+  await p.ui.close();
+  release.resolve();
+  await first;
+  await assert.rejects(queued, /flotilla ask/);
+  assert.deepEqual(p.fake.prompts.map((p) => p.body.prompt), ["now"]);
+});
+
 test("a confirmed expiry is saved and shown once; asks, check-ins and relays cannot wake it", async (t) => {
   let say!: (m: RelayMessage) => void;
   const relay = { status: async () => ({ up: true }), recent: async () => [], onMessage: (fn: typeof say) => (say = fn, () => {}) };
