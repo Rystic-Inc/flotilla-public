@@ -973,7 +973,6 @@ export async function serveUi(
   const person = (): string | undefined => (fleet ? fleet.person : personOf(config));
   const storeLabel = (opts.secrets ?? defaultStore()).label ?? "a file only you can read";
   const report = (what: string) => (e: unknown) => logLine(`${what}: ${(e as Error).message}`);
-  const store = opts.coordinators ? new CoordinatorStore(opts.coordinators) : undefined;
   // In-memory fallback for chat images when running without a persisted coordinators directory.
   const memoryImages = new Map<string, Map<string, { mediaType: ImageMediaType; bytes: Buffer }>>();
   const IMAGE_EXT_BY_TYPE: Record<ImageMediaType, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
@@ -1482,9 +1481,10 @@ export async function serveUi(
         : undefined;
     sweep?.unref();
   };
-  /** What Flotilla did to a boat on its own reaches the boat's coordinator: on its page, and as news. */
-  const wireNotices = (f: Fleet | undefined) => {
+  const wireFleet = (f: Fleet) => {
     if (!f?.hooks) return;
+    f.hooks.servesPage = () => f === fleet && server.listening && !closing;
+    // What Flotilla did to a boat on its own reaches the boat's coordinator: on its page, and as news.
     f.hooks.onNotice = (boat, text) => {
       routing = routing.then(async () => {
         const boats = await f.list().then((listed) => (knownBoats = listed), () => knownBoats);
@@ -1503,7 +1503,7 @@ export async function serveUi(
   const attachFleet = (connected: Fleet) => {
     fleet = connected;
     adoptOwn(connected);
-    wireNotices(connected);
+    wireFleet(connected);
     const extra = opts.onConnect?.(connected);
     if (extra?.tools) toolsSource = extra.tools;
     if (extra?.usage) {
@@ -1520,11 +1520,6 @@ export async function serveUi(
     startWork(connected);
     problems = undefined;
   };
-  if (fleet) adoptOwn(fleet);
-  if (fleet) initSeats();
-  wireNotices(fleet);
-  wireRelay(relayHub);
-  startUsageSweep();
 
   const latest = () => [...seats.values()].sort((a, b) => b.touched - a.touched || b.info.createdAt - a.info.createdAt)[0];
   /** True for a boat that works for `info`: one it launched, or the boat a cloud coordinator runs on. */
@@ -1850,7 +1845,6 @@ export async function serveUi(
     if (full && !outage.down) lastFull = Date.now();
     scheduleLook();
   };
-  scheduleLook();
   /**
    * The open queue's own pass: snoozes that ran out open again, and the rulings that have waited on the person
    * too long go to them on Slack in one digest (each at most once per RULING_REMIND_MS, kept in open.json).
@@ -1869,8 +1863,7 @@ export async function serveUi(
       report("open queue")(e);
     }
   };
-  const openTimer = setInterval(() => void openPass(), opts.openCheckMs ?? 60_000);
-  openTimer.unref();
+  let openTimer: NodeJS.Timeout | undefined;
   const watches = new Map<string, BoatWatch>();
   const simUiCache = new Map<string, SimulatorUi[]>();
   const GLANCE_TTL_MS = 8_000;
@@ -1897,7 +1890,6 @@ export async function serveUi(
     const re = new RegExp(`(?<![a-z0-9-])${esc}(?![a-z0-9-])`, "i");
     return texts.some((t) => re.test(t));
   };
-  startWork(fleet);
   // Reading a boat's history is a call to Boat per boat. One is in flight per boat however many pages ask,
   // and the boats list never waits long for it: a boat that is slow or cannot be read still shows, with its
   // last reading, so one such boat does not hold back (or hide) the rest of the list or a boat just launched.
@@ -3105,8 +3097,43 @@ export async function serveUi(
       resolve();
     });
   });
-  const port = boundPort;
-  const url = `http://${host}:${port}`;
+  // Only the listener owns the chats. Until listen succeeds, a saved busy turn
+  // may still be running on the page that already has this port.
+  const store = opts.coordinators ? new CoordinatorStore(opts.coordinators) : undefined;
+  const stop = async () => {
+    closing = true;
+    for (const seat of seats.values()) {
+      seat.channel.freeze();
+      seat.coordinator.abort?.();
+    }
+    clearTimeout(workTimer);
+    workTracker?.dispose();
+    clearTimeout(treeTimer);
+    treeWatchers.clear();
+    relayOff?.();
+    clearInterval(sweep);
+    clearTimeout(lookTimer);
+    clearInterval(openTimer);
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+  try {
+    if (fleet) {
+      adoptOwn(fleet);
+      wireFleet(fleet);
+      initSeats();
+    }
+    wireRelay(relayHub);
+    startWork(fleet);
+    startUsageSweep();
+    scheduleLook();
+    openTimer = setInterval(() => void openPass(), opts.openCheckMs ?? 60_000);
+    openTimer.unref();
+  } catch (e) {
+    await stop();
+    throw e;
+  }
+  const url = `http://${host}:${boundPort}`;
   process.stderr.write(`flotilla ui: ${url}${publicUrl ? ` (public: ${publicUrl.origin})` : ""}\n`);
   if (notifier) notifier.footer = notifyFooter(publicUrl?.origin ?? url);
   return {
@@ -3114,26 +3141,13 @@ export async function serveUi(
     checkIn: () => look(true),
     watch: () => look(false),
     openCheck: openPass,
-    close: () =>
-      new Promise<void>((resolve) => {
-        closing = true;
-        // Each chat is kept as it stands and nothing more goes into it, so a turn running now reads as cut short and
-        // is carried on when the server starts again; a local coordinator's turn is ended, so it does not run on unseen.
-        for (const seat of seats.values()) {
-          seat.keep();
-          seat.channel.freeze();
-          seat.coordinator.abort?.();
-        }
-        clearTimeout(workTimer);
-        workTracker?.dispose();
-        clearTimeout(treeTimer);
-        treeWatchers.clear();
-        relayOff?.();
-        clearInterval(sweep);
-        clearTimeout(lookTimer);
-        clearInterval(openTimer);
-        server.closeAllConnections();
-        server.close(() => resolve());
-      }),
+    close: async () => {
+      try {
+        // Keep a running turn as cut short so the next listener can carry it on.
+        for (const seat of seats.values()) seat.keep();
+      } finally {
+        await stop();
+      }
+    },
   };
 }

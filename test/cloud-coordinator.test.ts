@@ -949,6 +949,21 @@ async function cloudPage(t: TestContext, opts: Parameters<typeof openUi>[1] = {}
   return { ...p, fake, cc, id, path, view, history, saved };
 }
 
+test("a fleet cannot wake a cloud coordinator after its page closes", async () => {
+  const fake = fakeCloudBoat();
+  const p = await openUi(fake);
+  let boat: string;
+  try {
+    const made = await p.post("/api/coordinators", { mode: "cloud", sync: true });
+    assert.equal(made.status, 200);
+    boat = made.body.created.cloud.boat;
+  } finally {
+    await p.ui.close();
+  }
+  await assert.rejects(p.fleet.tell(boat, "late message"), /flotilla ask/);
+  assert.equal(fake.prompts.length, 0);
+});
+
 test("a confirmed expiry is saved and shown once; asks, check-ins and relays cannot wake it", async (t) => {
   let say!: (m: RelayMessage) => void;
   const relay = { status: async () => ({ up: true }), recent: async () => [], onMessage: (fn: typeof say) => (say = fn, () => {}) };
