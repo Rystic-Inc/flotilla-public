@@ -60,41 +60,47 @@ async function startPage(env: NodeJS.ProcessEnv) {
   }
 }
 
+/** Hold both turns in the serving process while another CLI runs against the same port and files. */
+async function runWithLiveTurns(t: TestContext, args: readonly string[]) {
+  const s = sandbox(t);
+  const page = await startPage(s.env);
+  try {
+    const port = new URL(page.url).port;
+    for (const id of ["dock", "cdfy"]) {
+      const r = await fetch(`${page.url}/api/coordinators/${id}/ask`, {
+        method: "POST", headers: { "x-flotilla": "1", "content-type": "application/json" }, body: JSON.stringify({ text: "keep working" }),
+      });
+      assert.equal(r.status, 200);
+      assert.equal((await r.json()).busy, true);
+    }
+    const before = { actions: s.actions(), files: s.files() };
+    assert.equal(before.files.length, 2);
+    assert.deepEqual(before.actions.slice(-2), ["send dock: keep working", "send cdfy: keep working"]);
+    for (const file of before.files) assert.equal(JSON.parse(file.contents).log.at(-1).busy, true);
+
+    if (args[0] !== "up") s.env.FLOTILLA_PORT = port;
+    const other = s.run(args[0] === "up" ? [...args, "--port", port] : args);
+    assert.deepEqual({ actions: s.actions(), files: s.files() }, before);
+    assert.doesNotMatch(other.stderr, /carrying on the turn the restart cut short/);
+    const version = await (await fetch(page.url + "/api/version")).json();
+    assert.deepEqual(version.busy.sort(), ["cdfy", "dock"]);
+    return { result: other, url: page.url };
+  } finally {
+    await page.stop();
+  }
+}
+
 for (const [command, args] of [
   ["bare flotilla", []],
   ["a second flotilla up", ["up", "--no-open"]],
   ["flotilla ui", ["ui"]],
 ] as const) {
   test(`${command} leaves the serving page's live turns alone`, async (t) => {
-    const s = sandbox(t);
-    const page = await startPage(s.env);
-    try {
-      const port = new URL(page.url).port;
-      for (const id of ["dock", "cdfy"]) {
-        const r = await fetch(`${page.url}/api/coordinators/${id}/ask`, {
-          method: "POST", headers: { "x-flotilla": "1", "content-type": "application/json" }, body: JSON.stringify({ text: "keep working" }),
-        });
-        assert.equal(r.status, 200);
-        assert.equal((await r.json()).busy, true);
-      }
-      const before = { actions: s.actions(), files: s.files() };
-      assert.equal(before.files.length, 2);
-      assert.deepEqual(before.actions.slice(-2), ["send dock: keep working", "send cdfy: keep working"]);
-      for (const file of before.files) assert.equal(JSON.parse(file.contents).log.at(-1).busy, true);
-
-      if (args[0] !== "up") s.env.FLOTILLA_PORT = port;
-      const other = s.run(args[0] === "up" ? [...args, "--port", port] : args);
-      assert.equal(other.status, 0, other.stderr);
-      assert.equal(other.stdout, "");
-      const notice = `flotilla is already running at ${page.url}`;
-      assert.ok(other.stderr.includes(args.length ? notice : notice + "; opening it. Use --port for a second one."), other.stderr);
-      assert.deepEqual({ actions: s.actions(), files: s.files() }, before);
-      assert.doesNotMatch(other.stderr, /carrying on the turn the restart cut short/);
-      const version = await (await fetch(page.url + "/api/version")).json();
-      assert.deepEqual(version.busy.sort(), ["cdfy", "dock"]);
-    } finally {
-      await page.stop();
-    }
+    const { result, url } = await runWithLiveTurns(t, args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "");
+    const notice = `flotilla is already running at ${url}`;
+    assert.ok(result.stderr.includes(args.length ? notice : notice + "; opening it. Use --port for a second one."), result.stderr);
   });
 }
 
@@ -103,10 +109,8 @@ for (const [command, args] of [
   ["tell", ["bx_cloud", "hello"]],
   ["relay send", ["coord-cdfy", "hello"]],
 ] as const) {
-  test(`flotilla ${command} cannot bypass the page to message a cloud coordinator`, (t) => {
-    const s = sandbox(t);
-    const result = s.run([...command.split(" "), ...args]);
-    assert.deepEqual(s.actions(), []);
+  test(`flotilla ${command} cannot bypass the page to message a cloud coordinator`, async (t) => {
+    const { result } = await runWithLiveTurns(t, [...command.split(" "), ...args]);
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /flotilla ask/);
   });
