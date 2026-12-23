@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { defaultConfig } from "../src/config.ts";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { defaultConfig, saveConfig } from "../src/config.ts";
 import { COORDINATOR_NAMES, CoordinatorStore } from "../src/coordinator.ts";
 import type { BoatInfo, Fleet } from "../src/fleet.ts";
 import type { Glance } from "../src/checkin.ts";
@@ -348,6 +351,83 @@ test("each coordinator runs on its own account, and a new one starts on the last
     assert.equal(a.account, "anthropic");
   } finally {
     await p.ui.close();
+  }
+});
+
+for (const args of [[], ["up", "--no-open"], ["ui"], ["ls"], ["tree", "--json"], ["open", "ls"], ["coordinator", "ls"]]) {
+  test(`CLI: ${["flotilla", ...args].join(" ")} leaves a running page's live coordinator alone`, async () => {
+    const p = await page();
+    const home = dirname(p.dir);
+    try {
+      const [first] = await p.list();
+      await p.post(`/api/coordinators/${first.id}/ask`, { text: "keep working" });
+      assert.equal((await p.list())[0].busy, true);
+      assert.deepEqual(p.q.prompts, ["keep working"]);
+      const file = join(p.dir, `${first.id}.json`);
+      const before = readFileSync(file, "utf8");
+      const inode = statSync(file).ino;
+      const config = join(home, "config.json");
+      saveConfig(defaultConfig(), config);
+      const probe = new URL("./fixtures/seat-probe.ts", import.meta.url).href;
+      const cli = fileURLToPath(new URL("../bin/flotilla.mjs", import.meta.url));
+      const { stdout, stderr } = await promisify(execFile)(process.execPath, ["--import", probe, cli, ...args], {
+        cwd: home,
+        timeout: 15_000,
+        env: {
+          HOME: home, USERPROFILE: home, PATH: home, BOAT_API_KEY: "test",
+          FLOTILLA_PORT: new URL(p.ui.url).port, FLOTILLA_CONFIG: config, FLOTILLA_COORDINATORS: p.dir,
+        },
+      });
+      if (!args.length || args[0] === "up" || args[0] === "ui") {
+        assert.equal(stdout, "");
+        assert.ok(stderr.includes(`flotilla is already running at ${p.ui.url}${args.length ? "" : "; opening it"}.`), stderr);
+      }
+      assert.deepEqual({
+        calls: stderr.match(/seat probe: \w+/g) ?? [],
+        resumed: stderr.includes("carrying on the turn the restart cut short"),
+        rewritten: statSync(file).ino !== inode || readFileSync(file, "utf8") !== before,
+      }, { calls: [], resumed: false, rewritten: false }, stderr);
+      assert.deepEqual(readdirSync(p.dir), [`${first.id}.json`]);
+      assert.equal((await p.list())[0].busy, true);
+      assert.deepEqual(p.q.prompts, ["keep working"]);
+      assert.deepEqual(p.q.steered, []);
+    } finally {
+      await p.ui.close();
+      p.q.release();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+}
+
+test("an occupied port prevents legacy adoption, cloud follow and coordinator wake hooks", async () => {
+  const owner = await page();
+  const home = dirname(owner.dir);
+  try {
+    const legacy = join(home, "coordinator.json");
+    writeFileSync(legacy, '{"log":[]}');
+    const store = new CoordinatorStore(owner.dir);
+    store.save({
+      info: { id: "c123", name: "Cloud", createdAt: 1, cloud: { boat: "coord-c123", sandboxId: "bx_cloud" } },
+      memory: { conversationId: "conversation" },
+      log: [{ seq: 1, kind: "user", text: "keep working" }, { seq: 2, kind: "busy", busy: true, turn: "user" }],
+    });
+    const file = join(owner.dir, "c123.json");
+    const before = readFileSync(file, "utf8");
+    const { fleet } = boatFleet();
+    const followed: string[] = [];
+    fleet.turnState = async (name) => {
+      followed.push(name);
+      return { running: false, stuck: false, events: [] };
+    };
+    await assert.rejects(serveUi(fleet, {
+      port: Number(new URL(owner.ui.url).port), coordinators: owner.dir, legacyCoordinator: legacy,
+    }), { code: "EADDRINUSE" });
+    assert.deepEqual({
+      followed, migrated: !existsSync(legacy), rewritten: readFileSync(file, "utf8") !== before, wired: !!fleet.hooks.onNotice,
+    }, { followed: [], migrated: false, rewritten: false, wired: false });
+  } finally {
+    await owner.ui.close();
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
