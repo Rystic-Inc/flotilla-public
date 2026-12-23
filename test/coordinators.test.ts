@@ -1,17 +1,15 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
-import { defaultConfig, saveConfig } from "../src/config.ts";
+import { defaultConfig } from "../src/config.ts";
 import { COORDINATOR_NAMES, CoordinatorStore } from "../src/coordinator.ts";
 import type { BoatInfo, Fleet } from "../src/fleet.ts";
 import type { Glance } from "../src/checkin.ts";
 import type { RelayMessage } from "../src/relay/hub.ts";
 import { serveUi } from "../src/ui/server.ts";
+import { seatCli } from "./fixtures/seat-cli.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 25));
 
@@ -363,30 +361,12 @@ for (const args of [[], ["up", "--no-open"], ["ui"], ["ls"], ["tree", "--json"],
       await p.post(`/api/coordinators/${first.id}/ask`, { text: "keep working" });
       assert.equal((await p.list())[0].busy, true);
       assert.deepEqual(p.q.prompts, ["keep working"]);
-      const file = join(p.dir, `${first.id}.json`);
-      const before = readFileSync(file, "utf8");
-      const inode = statSync(file).ino;
-      const config = join(home, "config.json");
-      saveConfig(defaultConfig(), config);
-      const probe = new URL("./fixtures/seat-probe.ts", import.meta.url).href;
-      const cli = fileURLToPath(new URL("../bin/flotilla.mjs", import.meta.url));
-      const { stdout, stderr } = await promisify(execFile)(process.execPath, ["--import", probe, cli, ...args], {
-        cwd: home,
-        timeout: 15_000,
-        env: {
-          HOME: home, USERPROFILE: home, PATH: home, BOAT_API_KEY: "test",
-          FLOTILLA_PORT: new URL(p.ui.url).port, FLOTILLA_CONFIG: config, FLOTILLA_COORDINATORS: p.dir,
-        },
-      });
+      const { code, stdout, stderr } = await seatCli(p, first.id, args);
+      assert.equal(code, 0, stderr);
       if (!args.length || args[0] === "up" || args[0] === "ui") {
         assert.equal(stdout, "");
         assert.ok(stderr.includes(`flotilla is already running at ${p.ui.url}${args.length ? "" : "; opening it"}.`), stderr);
       }
-      assert.deepEqual({
-        calls: stderr.match(/seat probe: \w+/g) ?? [],
-        resumed: stderr.includes("carrying on the turn the restart cut short"),
-        rewritten: statSync(file).ino !== inode || readFileSync(file, "utf8") !== before,
-      }, { calls: [], resumed: false, rewritten: false }, stderr);
       assert.deepEqual(readdirSync(p.dir), [`${first.id}.json`]);
       assert.equal((await p.list())[0].busy, true);
       assert.deepEqual(p.q.prompts, ["keep working"]);

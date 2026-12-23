@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { BoatClient, BoatError, normalizeEvent, type AgentEvent } from "../src/boat.ts";
 import { parseCatalog } from "../src/catalog.ts";
 import { testManagedScript } from "./setup.ts";
+import { seatCli } from "./fixtures/seat-cli.ts";
 import { defaultConfig } from "../src/config.ts";
 import {
   COORDINATOR_NAMES,
@@ -948,6 +949,34 @@ async function cloudPage(t: TestContext, opts: Parameters<typeof openUi>[1] = {}
   const saved = () => JSON.parse(readFileSync(join(p.dir, id + ".json"), "utf8"));
   return { ...p, fake, cc, id, path, view, history, saved };
 }
+
+test("CLI: boat messages cannot bypass a running page's live cloud coordinator", { timeout: 30_000 }, async (t) => {
+  const p = await cloudPage(t);
+  const watching = deferred<void>();
+  const finish = deferred<void>();
+  t.after(() => finish.resolve());
+  t.after(() => rmSync(dirname(p.dir), { recursive: true, force: true }));
+  p.fleet.events = async function* () {
+    watching.resolve();
+    await finish.promise;
+    yield { kind: "done", status: "finished" };
+  };
+  await p.post(p.path + "/ask", { text: "keep working" });
+  await watching.promise;
+  const { boat, sandboxId } = p.cc.cloud;
+  const box = p.fake.boxes.get(sandboxId);
+  for (const args of [["tell", boat, "more"], ["prompt", sandboxId, "start", "--fresh"], ["relay", "send", boat, "news"]]) {
+    const { code, stderr } = await seatCli(p, p.id, args, box);
+    assert.equal(code, 1, stderr);
+    assert.match(stderr, new RegExp(`flotilla ask ${p.id}`));
+  }
+  const bare = await seatCli(p, p.id, [], box);
+  assert.equal(bare.code, 0, bare.stderr);
+  assert.ok(bare.stderr.includes(`flotilla is already running at ${p.ui.url}; opening it.`), bare.stderr);
+  assert.equal((await p.view()).busy, true);
+  assert.deepEqual(p.fake.prompts.map((q) => q.body.prompt), ["keep working"]);
+  assert.deepEqual(p.fake.steers, []);
+});
 
 test("a confirmed expiry is saved and shown once; asks, check-ins and relays cannot wake it", async (t) => {
   let say!: (m: RelayMessage) => void;
