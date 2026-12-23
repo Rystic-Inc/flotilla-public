@@ -322,6 +322,17 @@ function boatApi(events: unknown[]) {
   return { fleet, calls };
 }
 
+test("worker messages cannot steer or reset a cloud coordinator's conversation", async () => {
+  const stuck = [{ id: "e1", type: "prompt", taskId: "p1", timestamp: 5, data: { prompt: "reply ok", status: "failed", error: "Operation aborted" } }];
+  const { fleet, calls } = boatApi(stuck);
+  const boat = await fleet.find("lead");
+  boat.role = "coordinator";
+  boat.coordinatorIdentity = "ab12";
+  await assert.rejects(fleet.steer("lead", "news"), /flotilla ask/);
+  await assert.rejects(fleet.prompt("lead", "again"), /flotilla ask/);
+  assert.deepEqual(calls, []);
+});
+
 test("a prompt on a stuck conversation resets it first and tells the agent why", async () => {
   const stuck = [{ id: "e1", type: "prompt", taskId: "p1", timestamp: 5, data: { prompt: "reply ok", status: "failed", error: "Operation aborted" } }];
   const { fleet, calls } = boatApi(stuck);
