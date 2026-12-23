@@ -2,7 +2,8 @@
 // nothing on this machine unless --local is passed; with none, they behave as before.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,7 @@ import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CATALOG_URL } from "../src/catalog.ts";
 import { defaultConfig, saveConfig, type CloudConfig, type Config } from "../src/config.ts";
+import { CoordinatorStore } from "../src/coordinator.ts";
 import { boatConfig } from "../src/fleet.ts";
 import { configuredHomeBoat, localStartRefusal } from "../src/remote.ts";
 
@@ -138,10 +140,11 @@ function runCli(args: string[], env: Record<string, string>): Promise<Run> {
   });
 }
 
-/** Starts the page and resolves with its URL once it listens, then stops it; rejects if the CLI exits first. */
-function startPage(args: string[], env: Record<string, string>): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawnCli(args, env);
+/** Run the check while the CLI serves the page, then stop it. */
+async function startPage(args: string[], env: Record<string, string>, check?: (url: string) => Promise<void>): Promise<string> {
+  const child = spawnCli(args, env);
+  const exited = once(child, "exit");
+  const url = await new Promise<string>((resolve, reject) => {
     let stderr = "";
     let listening = false;
     const timer = setTimeout(() => {
@@ -154,8 +157,7 @@ function startPage(args: string[], env: Record<string, string>): Promise<string>
       if (m && !listening) {
         listening = true;
         clearTimeout(timer);
-        child.once("exit", () => resolve(m[1]));
-        child.kill("SIGTERM");
+        resolve(m[1]);
       }
     });
     child.once("exit", (code) => {
@@ -164,11 +166,17 @@ function startPage(args: string[], env: Record<string, string>): Promise<string>
       reject(new Error(`flotilla exited with code ${code} before the page started; stderr:\n${stderr}`));
     });
   });
+  try {
+    await check?.(url);
+    return url;
+  } finally {
+    child.kill("SIGTERM");
+    await exited;
+  }
 }
 
 /** Just enough of Boat's API for one local launch; records what it was asked. */
-async function fakeBoat(): Promise<{ apiUrl: string; calls: string[]; close(): Promise<void> }> {
-  const sandboxes: { id: string; name: string; state: string; labels: Record<string, string>; type: string }[] = [];
+async function fakeBoat(sandboxes: { id: string; name: string; state: string; labels: Record<string, string>; type: string }[] = []) {
   const calls: string[] = [];
   const server: Server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -196,7 +204,7 @@ async function fakeBoat(): Promise<{ apiUrl: string; calls: string[]; close(): P
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   const port = typeof addr === "object" && addr ? addr.port : 0;
-  return { apiUrl: `http://127.0.0.1:${port}/api/v1`, calls, close: () => new Promise((resolve) => server.close(() => resolve())) };
+  return { apiUrl: `http://127.0.0.1:${port}/api/v1`, calls, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
 }
 
 const launch = (name: string) => ["launch", name, "--harness", "claude", "--model", "opus-5-5", "--account", "anthropic", "--pack", "none"];
@@ -210,6 +218,73 @@ function launchConfig(apiUrl: string, cloud?: CloudConfig): Config {
   return config;
 }
 const LAUNCH_ENV = { BOAT_API_KEY: "boat_test_key", ANTHROPIC_API_KEY: "sk-ant-test" };
+
+for (const args of [[], ["up", "--no-open"], ["ui"]]) {
+  test(`CLI: ${args.length ? "flotilla " + args[0] : "bare flotilla"} leaves the running page's local and cloud turns alone`, async () => {
+    const boat = await fakeBoat();
+    const { dir, env } = sandbox(launchConfig(boat.apiUrl));
+    const chats = join(dir, "coordinators");
+    const store = new CoordinatorStore(chats);
+    const log = [{ seq: 1, kind: "user", text: "finish the work" }, { seq: 2, kind: "busy", busy: true, turn: "user" }];
+    store.save({ info: { id: "a123", name: "Local", createdAt: 1 }, memory: {}, log });
+    store.save({
+      info: { id: "b234", name: "Cloud", createdAt: 2, cloud: { boat: "coord-b234", sandboxId: "bx_cloud" } },
+      memory: { conversationId: "conversation" }, log,
+    });
+    const calls = join(dir, "calls");
+    const cli = {
+      ...env, ...LAUNCH_ENV, PATH: dir, FLOTILLA_COORDINATORS: chats, FLOTILLA_WORK: join(dir, "work.json"),
+      NODE_OPTIONS: "--import=" + new URL("./fixtures/seat-spy.ts", import.meta.url).href, SEAT_LOG: calls,
+    };
+    const snapshot = () => readdirSync(chats).sort().map((name) => {
+      const path = join(chats, name);
+      return [name, statSync(path).ino, readFileSync(path, "utf8")];
+    });
+    try {
+      await startPage(["up", "--port", "0", "--no-open"], cli, async (url) => {
+        const version = await (await fetch(url + "/api/version")).json() as { busy: string[] };
+        assert.deepEqual(version.busy.sort(), ["a123", "b234"]);
+        const actions = readFileSync(calls, "utf8");
+        assert.deepEqual(actions.trim().split("\n").sort(), ["follow", "resumeCut", "resumeCut", "send"]);
+        const before = snapshot();
+        const result = await runCli(args, { ...cli, FLOTILLA_PORT: new URL(url).port });
+        assert.equal(result.code, 0, result.stderr);
+        assert.equal(result.stdout, "");
+        assert.ok(result.stderr.includes(`flotilla is already running at ${url}${args.length ? "" : "; opening it"}.`), result.stderr);
+        assert.deepEqual({
+          actions: readFileSync(calls, "utf8").slice(actions.length),
+          resumed: result.stderr.includes("carrying on the turn the restart cut short"),
+          chats: snapshot(),
+        }, { actions: "", resumed: false, chats: before });
+      });
+    } finally {
+      await boat.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("CLI: prompt, tell and relay send cannot wake a cloud coordinator as a worker", async () => {
+  const boat = await fakeBoat([{
+    id: "bx_cloud", name: "coord-b234", state: "running", type: "small",
+    labels: { flotilla: "1", "flotilla.home": "here", "flotilla.role": "coordinator", "flotilla.convo": "conversation" },
+  }]);
+  const { dir, env } = sandbox({ ...launchConfig(boat.apiUrl), home: "here" });
+  try {
+    const results = [];
+    for (const args of [["prompt", "coord-b234", "start", "--fresh"], ["tell", "bx_cloud", "continue"], ["relay", "send", "coord-b234", "news"]]) {
+      results.push(await runCli(args, { ...env, ...LAUNCH_ENV }));
+    }
+    assert.deepEqual(boat.calls.filter((call) => !call.startsWith("GET ")), []);
+    for (const result of results) {
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /flotilla ask/);
+    }
+  } finally {
+    await boat.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("CLI: with a home boat, `flotilla launch` refuses without touching Boat; with --local it launches locally", async () => {
   const boat = await fakeBoat();
