@@ -2,16 +2,20 @@
 // nothing on this machine unless --local is passed; with none, they behave as before.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { BoatClient } from "../src/boat.ts";
 import { CATALOG_URL } from "../src/catalog.ts";
 import { defaultConfig, saveConfig, type CloudConfig, type Config } from "../src/config.ts";
-import { boatConfig } from "../src/fleet.ts";
-import { configuredHomeBoat, localStartRefusal } from "../src/remote.ts";
+import { CloudCoordinator, Coordinator, CoordinatorStore } from "../src/coordinator.ts";
+import { boatConfig, Fleet } from "../src/fleet.ts";
+import { configuredHomeBoat, localStartRefusal, RemoteClient } from "../src/remote.ts";
+import { serveUi } from "../src/ui/server.ts";
 
 const LAUNCHER = fileURLToPath(new URL("../bin/flotilla.mjs", import.meta.url));
 const HOME_BOAT: CloudConfig = { sandboxId: "bx_home", name: "rystic-home", url: "https://rystic-home.example.test", port: 4517 };
@@ -167,8 +171,7 @@ function startPage(args: string[], env: Record<string, string>): Promise<string>
 }
 
 /** Just enough of Boat's API for one local launch; records what it was asked. */
-async function fakeBoat(): Promise<{ apiUrl: string; calls: string[]; close(): Promise<void> }> {
-  const sandboxes: { id: string; name: string; state: string; labels: Record<string, string>; type: string }[] = [];
+async function fakeBoat(sandboxes: { id: string; name: string; state: string; labels: Record<string, string>; type: string }[] = []) {
   const calls: string[] = [];
   const server: Server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -196,7 +199,7 @@ async function fakeBoat(): Promise<{ apiUrl: string; calls: string[]; close(): P
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   const port = typeof addr === "object" && addr ? addr.port : 0;
-  return { apiUrl: `http://127.0.0.1:${port}/api/v1`, calls, close: () => new Promise((resolve) => server.close(() => resolve())) };
+  return { apiUrl: `http://127.0.0.1:${port}/api/v1`, calls, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
 }
 
 const launch = (name: string) => ["launch", name, "--harness", "claude", "--model", "opus-5-5", "--account", "anthropic", "--pack", "none"];
@@ -210,6 +213,94 @@ function launchConfig(apiUrl: string, cloud?: CloudConfig): Config {
   return config;
 }
 const LAUNCH_ENV = { BOAT_API_KEY: "boat_test_key", ANTHROPIC_API_KEY: "sk-ant-test" };
+
+for (const args of [[], ["up", "--no-open"], ["ui"], ["coordinator", "ls"], ["tree"]]) {
+  test(`CLI: ${["flotilla", ...args].join(" ")} leaves the running page's local and cloud turns alone`, async (t) => {
+    const boat = await fakeBoat();
+    const config = launchConfig(boat.apiUrl);
+    const { dir, env } = sandbox(config);
+    const coordinators = join(dir, "coordinators");
+    const store = new CoordinatorStore(coordinators);
+    store.save({ info: { id: "abcd", name: "Local", createdAt: 1 }, memory: {}, log: [] });
+    const cloud = { boat: "coord-efgh", sandboxId: "bx_cloud" };
+    store.save({ info: { id: "efgh", name: "Cloud", createdAt: 2, cloud }, memory: {}, log: [] });
+
+    // Hold real page turns open at the model boundary, so each file ends in busy:true.
+    const sent: string[] = [];
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => (finish = resolve));
+    async function* hold(text: string) {
+      sent.push(text);
+      await done;
+    }
+    t.mock.method(Coordinator.prototype, "send", hold);
+    t.mock.method(CloudCoordinator.prototype, "send", hold);
+    const fleet = new Fleet(config, new BoatClient({ apiKey: LAUNCH_ENV.BOAT_API_KEY, apiUrl: boat.apiUrl }), {});
+    const ui = await serveUi(fleet, { port: 0, coordinators });
+    try {
+      const client = new RemoteClient({ url: ui.url });
+      for (const id of ["abcd", "efgh"]) assert.ok((await client.askCoordinator(id, `work for ${id}`)).busy);
+      const chats = () => Object.fromEntries(readdirSync(coordinators).map((name) => [name, readFileSync(join(coordinators, name), "utf8")]));
+      const before = chats();
+      assert.equal(Object.keys(before).length, 2);
+      assert.ok(Object.values(before).every((chat) => JSON.parse(chat).log.at(-1).busy));
+
+      // A second process must neither send the local message again nor follow the cloud turn.
+      const probe = join(dir, "probe.mjs");
+      writeFileSync(probe, `
+        import { Coordinator, CloudCoordinator } from "${new URL("../src/coordinator.ts", import.meta.url).href}";
+        Coordinator.prototype.send = CloudCoordinator.prototype.send = async function* () { console.error("unexpected send"); };
+        CloudCoordinator.prototype.follow = async function* () { console.error("unexpected follow"); };
+      `);
+      const r = await runCli(args, {
+        ...env, ...LAUNCH_ENV, PATH: dir, NODE_OPTIONS: `--import=${pathToFileURL(probe).href}`,
+        FLOTILLA_PORT: new URL(ui.url).port, FLOTILLA_COORDINATORS: coordinators,
+      });
+      assert.equal(r.code, 0, r.stderr);
+      if (!args.length || args[0] === "up" || args[0] === "ui") {
+        assert.equal(r.stdout, "");
+        assert.ok(r.stderr.includes(`flotilla is already running at ${ui.url}`), r.stderr);
+        if (!args.length) assert.ok(r.stderr.includes("; opening it. Use --port for a second one."));
+      }
+      assert.deepEqual({
+        resumed: r.stderr.includes("carrying on the turn the restart cut short"),
+        sent: r.stderr.includes("unexpected send"),
+        followed: r.stderr.includes("unexpected follow"),
+        changed: !isDeepStrictEqual(chats(), before),
+      }, { resumed: false, sent: false, followed: false, changed: false }, r.stderr);
+      assert.deepEqual(sent, ["work for abcd", "work for efgh"]);
+      assert.deepEqual((await client.coordinators()).coordinators.map((c) => c.busy), [true, true]);
+    } finally {
+      await ui.close();
+      finish();
+      await boat.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("CLI: worker commands cannot prompt or steer a cloud coordinator by boat name or sandbox id", async (t) => {
+  const config = defaultConfig();
+  config.home = "test-home";
+  const labels = { flotilla: "1", "flotilla.role": "coordinator", "flotilla.home": config.home, "flotilla.convo": "c1" };
+  const boat = await fakeBoat([{ id: "bx_cloud", name: "coord-efgh", type: "small", state: "ready", labels }]);
+  config.boat.apiUrl = boat.apiUrl;
+  const { dir, env } = sandbox(config);
+  try {
+    for (const args of [["prompt", "coord-efgh", "do it", "--fresh"], ["tell", "bx_cloud", "do it"], ["relay", "send", "coord-efgh", "do it"]]) {
+      await t.test(args.join(" "), async () => {
+        boat.calls.length = 0;
+        const r = await runCli(args, { ...env, ...LAUNCH_ENV });
+        assert.deepEqual(boat.calls.filter((call) => /\/(prompt|steer)$/.test(call)), []);
+        assert.equal(r.code, 1);
+        assert.match(r.stderr, /flotilla ask/);
+      });
+    }
+  } finally {
+    await boat.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("CLI: with a home boat, `flotilla launch` refuses without touching Boat; with --local it launches locally", async () => {
   const boat = await fakeBoat();

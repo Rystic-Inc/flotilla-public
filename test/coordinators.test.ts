@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -348,6 +348,30 @@ test("each coordinator runs on its own account, and a new one starts on the last
     assert.equal(a.account, "anthropic");
   } finally {
     await p.ui.close();
+  }
+});
+
+test("a page that loses the port neither adopts the legacy chat nor subscribes to coordinator wakes", async (t) => {
+  const p = await page();
+  const dir = mkdtempSync(join(tmpdir(), "flotilla-losing-page-"));
+  try {
+    const legacy = join(dir, "coordinator.json");
+    writeFileSync(legacy, JSON.stringify({ memory: {}, log: [{ seq: 1, kind: "note", text: "kept" }] }));
+    const other = boatFleet();
+    other.fleet.claim = async () => [];
+    const relay = fakeHub();
+    const subscribe = t.mock.method(relay.hub, "onMessage");
+    const save = t.mock.method(CoordinatorStore.prototype, "save");
+    await assert.rejects(serveUi(other.fleet, {
+      port: Number(new URL(p.ui.url).port), coordinators: p.dir, legacyCoordinator: legacy, relay: relay.hub, runCoordinator: p.q.run,
+    }), { code: "EADDRINUSE" });
+    assert.deepEqual({
+      adopted: !existsSync(legacy), saves: save.mock.callCount(), subscriptions: subscribe.mock.callCount(),
+      notices: Boolean(other.fleet.hooks.onNotice),
+    }, { adopted: false, saves: 0, subscriptions: 0, notices: false });
+  } finally {
+    await p.ui.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
