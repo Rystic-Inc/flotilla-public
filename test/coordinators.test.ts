@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { defaultConfig } from "../src/config.ts";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { defaultConfig, saveConfig } from "../src/config.ts";
 import { COORDINATOR_NAMES, CoordinatorStore } from "../src/coordinator.ts";
 import type { BoatInfo, Fleet } from "../src/fleet.ts";
 import type { Glance } from "../src/checkin.ts";
@@ -348,6 +351,83 @@ test("each coordinator runs on its own account, and a new one starts on the last
     assert.equal(a.account, "anthropic");
   } finally {
     await p.ui.close();
+  }
+});
+
+for (const command of ["", "up", "ui"]) {
+  const name = command ? `flotilla ${command}` : "bare flotilla";
+  test(`${name} on a served port leaves live local and cloud turns alone`, async () => {
+    const p = await page();
+    const home = dirname(p.dir);
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      const [local] = await p.list();
+      const cloud = await p.post("/api/coordinators", { mode: "cloud", harness: "claude", sync: true });
+      assert.equal(cloud.status, 200);
+      const prompts: string[] = [];
+      p.fleet.prompt = async (_, text) => {
+        prompts.push(text);
+        return { promptId: "p1", conversationId: "c1" };
+      };
+      p.fleet.events = async function* () { await hold; };
+      for (const c of [local, cloud.body.created]) {
+        assert.equal((await p.post(`/api/coordinators/${c.id}/ask`, { text: c.id })).status, 200);
+      }
+      assert.deepEqual((await p.list()).map((c) => c.busy), [true, true]);
+      const snapshot = () => readdirSync(p.dir).sort().map((name) => {
+        const file = join(p.dir, name);
+        return [name, statSync(file, { bigint: true }).mtimeNs, readFileSync(file, "utf8")];
+      });
+      const before = snapshot();
+      assert.equal(before.length, 2);
+
+      const port = new URL(p.ui.url).port;
+      const args = command ? [command, "--no-open", "--port", port] : [];
+      const launcher = fileURLToPath(new URL("../bin/flotilla.mjs", import.meta.url));
+      const probe = new URL("./fixtures/second-cli.ts", import.meta.url).href;
+      const config = join(home, "config.json");
+      saveConfig(defaultConfig(), config);
+      const { stdout, stderr } = await promisify(execFile)(process.execPath, ["--import", probe, launcher, ...args], {
+        // An empty search path keeps the bare command from opening a real browser.
+        env: { HOME: home, PATH: home, FLOTILLA_CONFIG: config, FLOTILLA_COORDINATORS: p.dir, FLOTILLA_PORT: command ? "0" : port, BOAT_API_KEY: "test-only" },
+        timeout: 20_000,
+      });
+      assert.ok(stderr.includes(`flotilla is already running at ${p.ui.url}`), stderr);
+      if (!command) assert.match(stderr, /; opening it/);
+      assert.equal(stdout, "", `the second CLI must not send or follow a turn:\n${stderr}`);
+      assert.doesNotMatch(stderr, /carrying on the turn/);
+      assert.deepEqual(snapshot(), before);
+      assert.deepEqual(p.q.prompts, [local.id]);
+      assert.deepEqual(p.q.steered, []);
+      assert.deepEqual(prompts, [cloud.body.created.id]);
+    } finally {
+      await p.ui.close();
+      p.q.release();
+      release();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+}
+
+test("serveUi leaves the legacy chat in place when the port is taken", async () => {
+  const p = await page();
+  const home = dirname(p.dir);
+  try {
+    const legacy = join(home, "coordinator.json");
+    writeFileSync(legacy, JSON.stringify({ log: [{ kind: "note", text: "old chat", seq: 1 }] }));
+    const { fleet } = boatFleet();
+    fleet.claim = async () => [];
+    await assert.rejects(serveUi(fleet, {
+      port: Number(new URL(p.ui.url).port),
+      coordinators: p.dir,
+      legacyCoordinator: legacy,
+    }), { code: "EADDRINUSE" });
+    assert.ok(existsSync(legacy), "only the listening server may migrate a coordinator");
+    assert.equal(new CoordinatorStore(p.dir).list().length, 1);
+  } finally {
+    await p.ui.close();
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

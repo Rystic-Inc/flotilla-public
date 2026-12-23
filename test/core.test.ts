@@ -556,6 +556,20 @@ test("tell steers a running turn and prompts when none is running", async () => 
   assert.equal(fake.calls.filter((c) => c.path.endsWith("/prompt")).at(-1)!.body.conversationId, "c-new");
 });
 
+test("a fleet outside the page cannot prompt or steer a cloud coordinator as a worker", async () => {
+  const { fake, fleet: f } = fleet();
+  fake.boxes.set("bx_c", {
+    id: "bx_c", name: "me-coord-ab12", state: "ready",
+    labels: { "flotilla.name": "coord-ab12", "flotilla.role": "coordinator", "flotilla.coordinatorIdentity": "ab12", "flotilla.convo": "c1" },
+  });
+  const results = await Promise.allSettled([f.prompt("coord-ab12", "start"), f.tell("bx_c", "join"), f.steer("coord-ab12", "join")]);
+  assert.deepEqual(fake.calls.filter((c) => c.method !== "GET"), []);
+  for (const result of results) {
+    assert.equal(result.status, "rejected");
+    assert.match(result.reason.message, /flotilla ask/);
+  }
+});
+
 test("stop deletes the boat and it leaves the fleet", async () => {
   const { fleet: f } = fleet();
   await f.launch({ name: "alpha", agent: "claude" });
