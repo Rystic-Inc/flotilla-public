@@ -564,7 +564,7 @@ test("ordinary boat prompts and tells cannot wake a cloud coordinator behind the
     id, name: "me-" + name, state: "ready",
     labels: { "flotilla.name": name, "flotilla.role": "coordinator", "flotilla.convo": "live" },
   });
-  const results = await Promise.allSettled([f.prompt(name, "start"), f.tell(id, "more")]);
+  const results = await Promise.allSettled([f.prompt(name, "start"), f.tell(id, "more"), f.steer(name, "change course")]);
   assert.deepEqual(fake.calls.filter((c) => c.method !== "GET").map((c) => c.path), []);
   for (const result of results) {
     assert.equal(result.status, "rejected");

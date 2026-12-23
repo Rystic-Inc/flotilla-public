@@ -431,6 +431,24 @@ test("an occupied port prevents legacy adoption, cloud follow and coordinator wa
   }
 });
 
+test("the page binds before trying to save chats and releases the port if saving fails", async (t) => {
+  const owner = await page();
+  const home = dirname(owner.dir);
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const port = Number(new URL(owner.ui.url).port);
+  const file = join(home, "not-a-directory");
+  writeFileSync(file, "");
+  const start = () => serveUi(boatFleet().fleet, { port, coordinators: file });
+  try {
+    await assert.rejects(start(), { code: "EADDRINUSE" });
+  } finally {
+    await owner.ui.close();
+  }
+  await assert.rejects(start(), { code: "EEXIST" });
+  const next = await serveUi(boatFleet().fleet, { port, coordinators: owner.dir });
+  await next.close();
+});
+
 test("a restart of the page carries on the turn it cut short, and news of pull requests that had not reached the coordinator still does", async () => {
   const p = await page();
   let again: Awaited<ReturnType<typeof serveUi>> | undefined;
