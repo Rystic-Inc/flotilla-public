@@ -25,8 +25,9 @@ CloudCoordinator.prototype.follow = async function* () {
   await new Promise(() => {});
 };
 
-// Boat has one cloud coordinator with an existing conversation. A worker
-// command addressing it directly would bypass both coordinator backends.
+// Boat has one worker and one cloud coordinator with an existing conversation.
+// A worker command addressing it directly would bypass both coordinator backends.
+const worker = { id: "bx_worker", name: "worker", state: "running", labels: { flotilla: "1", "flotilla.home": "test" } };
 const box = {
   id: "bx_cloud", name: "coord-c123", state: "running",
   labels: { flotilla: "1", "flotilla.home": "test", "flotilla.role": "coordinator", "flotilla.convo": "chat" },
@@ -35,9 +36,14 @@ const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
   const url = new URL(input instanceof Request ? input.url : String(input));
   if (url.hostname === "127.0.0.1") return realFetch(input, init);
-  if (url.pathname.endsWith("/sandboxes")) return Response.json({ sandboxes: [box] });
+  if (url.pathname.endsWith("/sandboxes")) return Response.json({ sandboxes: [box, worker] });
   if (url.pathname.endsWith("/events")) return Response.json({ events: [] });
   if (url.pathname.endsWith("/commands")) return Response.json({ exitCode: 0, stdout: "" });
+  if (url.pathname.endsWith("/usage") || url.pathname.endsWith("/ai-usage")) return Response.json({}, { status: 404 });
+  if (init?.method === "DELETE" || url.pathname.endsWith("/interrupt")) {
+    record(`${init?.method} ${url.pathname}`);
+    return Response.json({});
+  }
   if (/\/(prompt|steer)$/.test(url.pathname)) {
     record(url.pathname);
     return Response.json({ promptId: "p1", conversationId: "chat" });

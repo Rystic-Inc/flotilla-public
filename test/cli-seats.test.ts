@@ -101,3 +101,24 @@ test("worker commands cannot prompt or steer a cloud coordinator behind the page
     assert.match(result.stderr, /flotilla ask/);
   }
 });
+
+test("interrupt and stop leave cloud turns to the page; stop --all still removes workers", async (t) => {
+  const page = await runningPage(t);
+  const port = new URL(page.url).port;
+  const before = { calls: page.calls(), chats: page.chats() };
+  const interrupt = page.run(["interrupt", "coord-c123"], port);
+  const stop = page.run(["stop", "bx_cloud"], port);
+  const all = page.run(["stop", "--all"], port);
+  assert.equal(page.calls(), before.calls + "DELETE /api/v1/sandboxes/bx_worker\n");
+  assert.deepEqual(page.chats(), before.chats);
+  assert.equal(interrupt.status, 1);
+  assert.match(interrupt.stderr, /flotilla pause c123/);
+  assert.equal(stop.status, 1);
+  assert.match(stop.stderr, /close.*page/);
+  assert.equal(all.status, 0, all.stderr);
+  assert.equal(all.stdout, "stopped worker\n");
+
+  const paused = await page.client.pauseCoordinator("c123");
+  assert.deepEqual(paused.boats, [{ name: "coord-c123", interrupted: true }]);
+  assert.match(page.calls(), /POST \/api\/v1\/sandboxes\/bx_cloud\/interrupt\n$/);
+});

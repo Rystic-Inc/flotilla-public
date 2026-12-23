@@ -46,7 +46,7 @@ Boats
   flotilla compaction <name> [--turn-end-compact-tokens <n>] [--hard-compact-tokens <n>]  change limits on an idle Codex boat
   flotilla extend <name> [--hours <n> | --minutes <n>] [--json]  give a boat more time: it now ends that long from now
       (default 1 hour), never past boat.maxLifetimeSeconds after it started (12 hours by default); says when that caps it
-  flotilla stop <name> | --all                         remove a boat for good: its disk is not kept (with --remote, the home boat removes its own).
+  flotilla stop <name> | --all                         remove one or all worker boats for good: disks are not kept (with --remote, the home boat removes its own).
       To hold work without losing it, use flotilla pause <coordinator> instead.
 
 Coordinators
@@ -989,7 +989,7 @@ async function main(argv: string[]): Promise<void> {
       return;
     }
     case "stop": {
-      const names = values.all ? (await fleet.list()).map((b) => b.name) : [need("a name or --all", name)];
+      const names = values.all ? (await fleet.list()).filter((b) => b.role !== "coordinator").map((b) => b.name) : [need("a name or --all", name)];
       for (const n of names) {
         try {
           await fleet.stop(n);

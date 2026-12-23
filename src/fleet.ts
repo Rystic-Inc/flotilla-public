@@ -2132,13 +2132,16 @@ export class Fleet {
     });
   }
 
-  /** Only the page's CloudCoordinator writes to its sandbox. Worker commands,
-   * MCP tools and the relay must not start or join a turn outside its chat. */
-  private async messageTarget(name: string, seatId?: string): Promise<BoatInfo> {
+  /** Only the page passes a seat id. Worker commands, MCP tools and the
+   * relay must not start, join or cut off a coordinator's turn. */
+  private async turnTarget(name: string, seatId?: string): Promise<BoatInfo> {
     const b = await this.find(name);
-    if (b.role === "coordinator" && (!seatId || (b.coordinatorIdentity && b.coordinatorIdentity !== seatId))) {
+    if (b.role === "coordinator") {
+      // Older coordinator boats predate the identity label.
       const id = b.coordinatorIdentity ?? b.name.replace(/^coord-/, "");
-      throw new Error(`${b.name} runs a cloud coordinator; write through the page with \`flotilla ask ${id} "…"\``);
+      if (seatId !== id) {
+        throw new Error(`${b.name} runs a cloud coordinator; use \`flotilla ask ${id} "…"\`, \`flotilla pause ${id}\` or close it on the page`);
+      }
     }
     return b;
   }
@@ -2149,7 +2152,7 @@ export class Fleet {
    * caller has just `checked`). `sender` is noted as who sent it (`senders.ts`).
    */
   async prompt(name: string, text: string, opts: { fresh?: boolean; checked?: boolean; sender?: string; expectedId?: string; seatId?: string } = {}): Promise<Turn> {
-    const b = await this.messageTarget(name, opts.seatId);
+    const b = await this.turnTarget(name, opts.seatId);
     if (opts.expectedId && b.id !== opts.expectedId) throw new Error(`boat ${name} was replaced`);
     const resume = opts.fresh ? undefined : b.conversationId;
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
@@ -2190,14 +2193,14 @@ export class Fleet {
 
   /** Adds a message to the turn that is running; fails when none is. `sender` is noted as who sent it. */
   async steer(name: string, text: string, sender?: string, seatId?: string): Promise<void> {
-    const b = await this.messageTarget(name, seatId);
+    const b = await this.turnTarget(name, seatId);
     await this.boat.steer(b.id, text, b.conversationId);
     this.senders.steer(b.id, text, sender);
   }
 
   /** Gets a message to the agent whatever it is doing: into a running turn, or as a new one. */
   async tell(name: string, text: string, opts: { checked?: boolean; sender?: string; expectedId?: string } = {}): Promise<{ how: "steered" } | ({ how: "prompted" } & Turn)> {
-    const b = await this.messageTarget(name);
+    const b = await this.turnTarget(name);
     if (opts.expectedId && b.id !== opts.expectedId) throw new Error(`boat ${name} was replaced`);
     if (b.conversationId) {
       try {
@@ -2211,8 +2214,8 @@ export class Fleet {
     return { how: "prompted", ...(await this.prompt(name, text, opts)) };
   }
 
-  async interrupt(name: string): Promise<void> {
-    const b = await this.find(name);
+  async interrupt(name: string, seatId?: string): Promise<void> {
+    const b = await this.turnTarget(name, seatId);
     await this.boat.interrupt(b.id, b.conversationId);
   }
 
@@ -2352,8 +2355,8 @@ export class Fleet {
     return out;
   }
 
-  async stop(name: string): Promise<void> {
-    const b = await this.find(name);
+  async stop(name: string, seatId?: string): Promise<void> {
+    const b = await this.turnTarget(name, seatId);
     await this.hooks.beforeStop?.(b.name);
     await this.deleteBoat(b);
     if (b.launchKeyId) await this.boat.revokeApiKey(b.launchKeyId).catch(() => {});

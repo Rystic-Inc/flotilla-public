@@ -1078,7 +1078,7 @@ export class CloudCoordinator implements CoordinatorBackend {
     try {
       const box = toInfo(await this.fleet.boat.get(matches[0].id));
       if (box.id !== matches[0].id || !mine(box)) return conflict;
-      await this.fleet.stop(box.id);
+      await this.fleet.stop(box.id, this.id);
     } catch (e) {
       throw new Error(`Could not remove leftover replacement ${name}: ${(e as Error).message}`);
     }
@@ -1177,7 +1177,7 @@ export class CloudCoordinator implements CoordinatorBackend {
       await this.startingPromise.catch(() => {});
     }
     try {
-      await this.fleet.stop(this.sandboxRef);
+      await this.fleet.stop(this.sandboxRef, this.id);
     } catch (e) {
       const msg = (e as Error).message;
       if (!/no boat named|404/i.test(msg)) throw e;
@@ -1228,7 +1228,7 @@ export class CloudCoordinator implements CoordinatorBackend {
           yield e;
         }
         if (dropped === undefined) break;
-        if (!healed && !signal?.aborted) await this.fleet.interrupt(this.sandboxRef).catch(() => {});
+        if (!healed && !signal?.aborted) await this.fleet.interrupt(this.sandboxRef, this.id).catch(() => {});
         const at = this.now();
         const recent = this.told.filter((t) => at - t.at <= RESEND_WINDOW_MS);
         const again = [...(quiet ? [ask] : []), ...recent.map((t) => t.text)];

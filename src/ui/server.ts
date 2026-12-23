@@ -1545,7 +1545,8 @@ export async function serveUi(
       mine.map(async (b) => {
         const row: { name: string; interrupted: boolean; keptUntil?: string; error?: string } = { name: b.name, interrupted: false };
         try {
-          await f.interrupt(b.name);
+          if (b.role === "coordinator") await f.interrupt(b.id, seat.info.id);
+          else await f.interrupt(b.name);
           row.interrupted = true;
         } catch (e) {
           row.error = `interrupt: ${(e as Error).message}`;
