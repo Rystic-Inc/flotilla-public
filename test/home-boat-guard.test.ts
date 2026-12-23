@@ -219,8 +219,8 @@ function launchConfig(apiUrl: string, cloud?: CloudConfig): Config {
 }
 const LAUNCH_ENV = { BOAT_API_KEY: "boat_test_key", ANTHROPIC_API_KEY: "sk-ant-test" };
 
-for (const args of [[], ["up", "--no-open"], ["ui"]]) {
-  test(`CLI: ${args.length ? "flotilla " + args[0] : "bare flotilla"} leaves the running page's local and cloud turns alone`, async () => {
+for (const args of [[], ["up"], ["up", "--no-open"], ["ui"], ["ui", "--open"]]) {
+  test(`CLI: ${args.length ? "flotilla " + args.join(" ") : "bare flotilla"} leaves the running page's local and cloud turns alone`, async () => {
     const boat = await fakeBoat();
     const { dir, env } = sandbox(launchConfig(boat.apiUrl));
     const chats = join(dir, "coordinators");
@@ -248,9 +248,7 @@ for (const args of [[], ["up", "--no-open"], ["ui"]]) {
         assert.deepEqual(actions.trim().split("\n").sort(), ["follow", "resumeCut", "resumeCut", "send"]);
         const before = snapshot();
         const result = await runCli(args, { ...cli, FLOTILLA_PORT: new URL(url).port });
-        assert.equal(result.code, 0, result.stderr);
-        assert.equal(result.stdout, "");
-        assert.ok(result.stderr.includes(`flotilla is already running at ${url}${args.length ? "" : "; opening it"}.`), result.stderr);
+        assert.deepEqual(result, { code: 3, stdout: "", stderr: `flotilla is already running at ${url}.\n` });
         assert.deepEqual({
           actions: readFileSync(calls, "utf8").slice(actions.length),
           resumed: result.stderr.includes("carrying on the turn the restart cut short"),
