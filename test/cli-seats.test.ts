@@ -79,6 +79,7 @@ async function runWithLiveTurns(t: TestContext, args: readonly string[]) {
     for (const file of before.files) assert.equal(JSON.parse(file.contents).log.at(-1).busy, true);
 
     if (args[0] !== "up") s.env.FLOTILLA_PORT = port;
+    if (args[0] === "--remote") Object.assign(s.env, { FLOTILLA_REMOTE_URL: page.url, FLOTILLA_AUTH_TOKEN: "test-only" });
     const other = s.run(args[0] === "up" ? [...args, "--port", port] : args);
     assert.deepEqual({ actions: s.actions(), files: s.files() }, before);
     assert.doesNotMatch(other.stderr, /carrying on the turn the restart cut short/);
@@ -90,28 +91,39 @@ async function runWithLiveTurns(t: TestContext, args: readonly string[]) {
   }
 }
 
-for (const [command, args] of [
-  ["bare flotilla", []],
-  ["a second flotilla up", ["up", "--no-open"]],
-  ["flotilla ui", ["ui"]],
+test("bare flotilla opens the serving page successfully and leaves its live turns alone", async (t) => {
+  const { result, url } = await runWithLiveTurns(t, []);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr, `flotilla is already running at ${url}; opening it. Use --port for a second one.\n`);
+});
+
+const refusal = 'flotilla: only the running page can wake or resume coordinators; use `flotilla ask <coordinator> "…"` to send a message.\n';
+
+for (const args of [
+  ["up"],
+  ["up", "--no-open"],
+  ["ui"],
+  ["ui", "--open"],
+  ["--no-open"],
+  ["prompt", "coord-cdfy", "hello", "--fresh"],
+  ["tell", "bx_cloud", "hello"],
+  ["relay", "send", "coord-cdfy", "hello"],
+  ["--remote", "prompt", "coord-cdfy", "hello"],
+  ["--remote", "tell", "coord-cdfy", "hello"],
 ] as const) {
-  test(`${command} leaves the serving page's live turns alone`, async (t) => {
+  test(`flotilla ${args.join(" ")} refuses with exit 3 and leaves the serving page's live turns alone`, async (t) => {
     const { result, url } = await runWithLiveTurns(t, args);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, "");
-    const notice = `flotilla is already running at ${url}`;
-    assert.ok(result.stderr.includes(args.length ? notice : notice + "; opening it. Use --port for a second one."), result.stderr);
+    const address = ["up", "ui", "--no-open"].includes(args[0]) ? url + "\n" : "";
+    assert.deepEqual(
+      { status: result.status, stdout: result.stdout, stderr: result.stderr },
+      { status: 3, stdout: "", stderr: refusal + address },
+    );
   });
 }
 
-for (const [command, args] of [
-  ["prompt", ["coord-cdfy", "hello", "--fresh"]],
-  ["tell", ["bx_cloud", "hello"]],
-  ["relay send", ["coord-cdfy", "hello"]],
-] as const) {
-  test(`flotilla ${command} cannot bypass the page to message a cloud coordinator`, async (t) => {
-    const { result } = await runWithLiveTurns(t, [...command.split(" "), ...args]);
-    assert.equal(result.status, 1, result.stderr);
-    assert.match(result.stderr, /flotilla ask/);
-  });
-}
+test("an ordinary boat lookup failure still exits 1", (t) => {
+  const result = sandbox(t).run(["tell", "missing", "hello"]);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /no boat named missing/);
+});

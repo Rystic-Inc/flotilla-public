@@ -5,6 +5,7 @@ import type { Config } from "./config.ts";
 import type { CoordinatorCloud, ImageAttachment } from "./coordinator.ts";
 import { loadEnv, resolveSecret } from "./env.ts";
 import type { BoatInfo } from "./fleet.ts";
+import { PageOnlyError } from "./page-only.ts";
 import type { RoutingAsk, RoutingDecision } from "./routing.ts";
 import type { SimulatorUi } from "./simulators.ts";
 import type { UsageReport } from "./usage/tracker.ts";
@@ -243,6 +244,7 @@ export class RemoteClient {
       parsed = { error: text.slice(0, 200) || res.statusText };
     }
     if (!res.ok) {
+      if (res.status === 409 && parsed?.code === PageOnlyError.code) throw new PageOnlyError();
       if (res.status === 401) {
         throw new RemoteError(401, `cloud Flotilla rejected the access token (${parsed.error ?? "unauthorized"}); run \`flotilla cloud status\` or \`flotilla cloud up\``);
       }

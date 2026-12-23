@@ -7,6 +7,7 @@ import { CONFIG_PATH, defaultConfig, pushCiFor, saveConfig } from "./config.ts";
 import { compactOptions } from "./compaction.ts";
 import { expandHome } from "./env.ts";
 import { Fleet, ownedHere } from "./fleet.ts";
+import { PageOnlyError } from "./page-only.ts";
 import { parseRoutingLaunch } from "./routing.ts";
 import { NPX_COMMAND } from "./setup.ts";
 import { EXTEND_DEFAULT_MINUTES, describeEvent, fleetToolsFor, toText } from "./tools.ts";
@@ -167,9 +168,9 @@ function extendLine(r: { boat: string; expiresAt: string; note?: string }): stri
   return `${r.boat} now ends at ${r.expiresAt}${r.note ? ` (${r.note})` : ""}\n`;
 }
 
-function fail(message: string): never {
+function fail(message: string, code = 1): never {
   process.stderr.write(`flotilla: ${message}\n`);
-  process.exit(1);
+  process.exit(code);
 }
 
 function openBrowser(url: string): void {
@@ -520,11 +521,12 @@ async function main(argv: string[]): Promise<void> {
       process.on("SIGINT", stop);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EADDRINUSE") throw e;
-      // Most likely this same page, started earlier.
-      const url = `http://127.0.0.1:${port}`;
-      process.stderr.write(`flotilla is already running at ${url}${open ? "; opening it" : ""}. Use --port for a second one.\n`);
-      if (open) openBrowser(url);
+      // Bare flotilla just opens the existing page; an explicit up or ui couldn't start one.
       // The bridge never started here. Stopping it would flush pending deliveries.
+      const url = `http://127.0.0.1:${port}`;
+      if (open) openBrowser(url);
+      if (!isBare || !open) throw new PageOnlyError(url);
+      process.stderr.write(`flotilla is already running at ${url}; opening it. Use --port for a second one.\n`);
       process.exit(0);
     }
     return;
@@ -1139,4 +1141,4 @@ async function printTree(tree: import("./tree.ts").Tree, values: Record<string, 
   process.stdout.write(values.html ? treeHtml(tree) : treeText(tree));
 }
 
-main(process.argv.slice(2)).catch((e) => fail((e as Error).message));
+main(process.argv.slice(2)).catch((e) => fail((e as Error).message, e instanceof PageOnlyError ? 3 : 1));

@@ -51,6 +51,7 @@ import {
   type StoredImage,
 } from "../coordinator.ts";
 import { Fleet, ownedHere, type BoatInfo, type LaunchOptions } from "../fleet.ts";
+import { PageOnlyError } from "../page-only.ts";
 import { displayRouting, parseRoutingLaunch, parseRoutingSettings, planBoatType, routingSettings, routingSyncScript, type BoatType, type RoutingDecision } from "../routing.ts";
 import { DELIVERY_TIMING } from "../relay/bridge.ts";
 import { coordinatorDelivery } from "../relay/relaycast.ts";
@@ -3073,9 +3074,10 @@ export async function serveUi(
       }
       send(res, 404, { error: `no route ${req.method} ${path}` });
     } catch (e) {
-      if (e instanceof HttpError) {
-        if (!res.headersSent) send(res, e.status, { error: e.message });
-        else res.end();
+      if (e instanceof HttpError || e instanceof PageOnlyError) {
+        if (res.headersSent) res.end();
+        else if (e instanceof PageOnlyError) send(res, 409, { code: PageOnlyError.code, error: e.message });
+        else send(res, e.status, { error: e.message });
         return;
       }
       logLine(`${req.method} ${path} threw: ${(e as Error).message}`);

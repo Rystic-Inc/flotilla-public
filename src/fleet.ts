@@ -19,6 +19,7 @@ import { githubTokenReach, reachWithin, type GitHubReach } from "./github-reach.
 import { launchedSandboxIds, openAuditLog, quietly } from "./audit.ts";
 import { WorkStore, isItemId } from "./work.ts";
 import { OpenStore } from "./open.ts";
+import { PageOnlyError } from "./page-only.ts";
 import { SenderLog } from "./senders.ts";
 import { DEFAULT_MAX_LIFETIME_SECONDS, lifetimeCap } from "./work-tracker.ts";
 import { rememberEnvSecrets, rememberSecret } from "./redact.ts";
@@ -2139,7 +2140,7 @@ export class Fleet {
     if (b.role === "coordinator") {
       // Older cloud boats predate the identity label.
       const id = b.coordinatorIdentity ?? b.name.replace(/^coord-/, "");
-      if (seatId !== id) throw new Error(`${b.name} is a cloud coordinator boat; use \`flotilla ask ${id} "…"\` through the running page`);
+      if (seatId !== id) throw new PageOnlyError();
     }
     return b;
   }
