@@ -252,6 +252,19 @@ test("the relay bridge delivers a boat's message as that boat's, and a burst as 
   }
 });
 
+test("only the cloud coordinator's seat can steer its sandbox", async () => {
+  const { fake, fleet: f } = fleet();
+  const labels = { "flotilla.name": "coord-c3", "flotilla.role": "coordinator", "flotilla.coordinatorIdentity": "c3", "flotilla.convo": "c1" };
+  fake.boxes.set("bx_c3", { id: "bx_c3", name: "me-coord-c3", state: "ready", labels });
+  await assert.rejects(f.steer("bx_c3", "not through the page", YOU), /flotilla ask/);
+  assert.equal(fake.events.size, 0);
+  const cloud = new CloudCoordinator(f, "c3", { boat: "coord-c3", sandboxId: "bx_c3" });
+  Object.assign(cloud, { busy: true, ready: true });
+  assert.ok(cloud.steer("from the page"));
+  await until(() => fake.events.has("bx_c3"));
+  assert.deepEqual(await sent(f, "bx_c3"), [["steer", "from the page", YOU]]);
+});
+
 test("a page coordinator's tool calls are sent as Coordinator <name>; a cloud coordinator's boat is told by You or Flotilla", async () => {
   const { fleet: f } = fleet();
   await f.launch({ name: "alpha", agent: "claude" });

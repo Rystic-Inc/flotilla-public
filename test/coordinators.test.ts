@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -372,6 +373,23 @@ test("a page that loses the port neither adopts the legacy chat nor subscribes t
   } finally {
     await p.ui.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the page binds before saving a seat and releases the listener if saving fails", async (t) => {
+  const listen = t.mock.method(Server.prototype, "listen");
+  let bound = false;
+  t.mock.method(CoordinatorStore.prototype, "save", () => {
+    bound = Boolean(listen.mock.calls[0]?.result?.listening);
+    throw new Error("no space for chat");
+  });
+  try {
+    await assert.rejects(page(), /no space for chat/);
+    assert.equal(bound, true);
+    assert.equal(listen.mock.calls[0].result?.listening, false);
+  } finally {
+    const server = listen.mock.calls[0]?.result;
+    if (server?.listening) server.close();
   }
 });
 
