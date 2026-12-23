@@ -28,8 +28,9 @@ export async function seatCli(p: { dir: string; ui: { url: string } }, id: strin
         TEST_SANDBOXES: JSON.stringify(sandboxes),
       },
     }, (error, stdout, stderr) => {
-      if (error && error.code !== 1) return reject(error);
-      resolve({ code: error ? 1 : 0, stdout, stderr });
+      const code = error ? error.code : 0;
+      if (typeof code !== "number") return reject(error);
+      resolve({ code, stdout, stderr });
     });
   });
   assert.deepEqual({

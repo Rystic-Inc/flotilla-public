@@ -352,7 +352,10 @@ test("each coordinator runs on its own account, and a new one starts on the last
   }
 });
 
-for (const args of [[], ["up", "--no-open"], ["ui"], ["ls"], ["tree", "--json"], ["open", "ls"], ["coordinator", "ls"]]) {
+for (const args of [
+  [], ["up"], ["up", "--no-open"], ["ui"], ["ui", "--open"],
+  ["ls"], ["tree", "--json"], ["open", "ls"], ["coordinator", "ls"],
+]) {
   test(`CLI: ${["flotilla", ...args].join(" ")} leaves a running page's live coordinator alone`, async () => {
     const p = await page();
     const home = dirname(p.dir);
@@ -361,11 +364,11 @@ for (const args of [[], ["up", "--no-open"], ["ui"], ["ls"], ["tree", "--json"],
       await p.post(`/api/coordinators/${first.id}/ask`, { text: "keep working" });
       assert.equal((await p.list())[0].busy, true);
       assert.deepEqual(p.q.prompts, ["keep working"]);
-      const { code, stdout, stderr } = await seatCli(p, first.id, args);
-      assert.equal(code, 0, stderr);
+      const result = await seatCli(p, first.id, args);
       if (!args.length || args[0] === "up" || args[0] === "ui") {
-        assert.equal(stdout, "");
-        assert.ok(stderr.includes(`flotilla is already running at ${p.ui.url}${args.length ? "" : "; opening it"}.`), stderr);
+        assert.deepEqual(result, { code: 3, stdout: "", stderr: `flotilla is already running at ${p.ui.url}.\n` });
+      } else {
+        assert.equal(result.code, 0, result.stderr);
       }
       assert.deepEqual(readdirSync(p.dir), [`${first.id}.json`]);
       assert.equal((await p.list())[0].busy, true);

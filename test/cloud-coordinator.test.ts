@@ -971,8 +971,7 @@ test("CLI: boat messages cannot bypass a running page's live cloud coordinator",
     assert.match(stderr, new RegExp(`flotilla ask ${p.id}`));
   }
   const bare = await seatCli(p, p.id, [], box);
-  assert.equal(bare.code, 0, bare.stderr);
-  assert.ok(bare.stderr.includes(`flotilla is already running at ${p.ui.url}; opening it.`), bare.stderr);
+  assert.deepEqual(bare, { code: 3, stdout: "", stderr: `flotilla is already running at ${p.ui.url}.\n` });
   assert.equal((await p.view()).busy, true);
   assert.deepEqual(p.fake.prompts.map((q) => q.body.prompt), ["keep working"]);
   assert.deepEqual(p.fake.steers, []);
