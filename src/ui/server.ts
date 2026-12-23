@@ -1237,7 +1237,8 @@ export async function serveUi(
       );
     note();
   };
-  const open = (state: CoordinatorState): Seat => {
+  const open = (state: CoordinatorState, resumes?: (() => void)[]): Seat => {
+    if (closing) throw new HttpError(503, "the page is stopping");
     if (!fleet) throw new Error("Connect Boat before opening a coordinator");
     const info = state.info;
     const coordinator: CoordinatorBackend = info.cloud
@@ -1333,13 +1334,15 @@ export async function serveUi(
     }, channel.history.length);
     channel.onAttention = (text) => void notifier?.send(`*${info.name}*: ${text}`).catch(report("slack"));
     seats.set(info.id, seat);
-    seat.keep();
-    // A turn the server's restart cut short carries on: a cloud coordinator's ran on in its boat and is followed;
-    // a local one's conversation is told what happened, or, when it could not be carried over, given the message again.
-    const follow = coordinator instanceof CloudCoordinator ? () => coordinator.follow() : undefined;
-    const fresh = !info.cloud && (!resumed || !state.memory.sessionId);
-    if (coordinator instanceof CloudCoordinator && coordinator.unavailableState) return seat;
-    if (channel.resumeCut({ ...(follow ? { follow } : {}), fresh })) logLine(`coordinator ${info.name} (${info.id}): carrying on the turn the restart cut short`);
+    if (resumes && channel.cut && !(coordinator instanceof CloudCoordinator && coordinator.unavailableState)) {
+      // Keep the original busy marker until every seat can be saved. A failed startup must not consume a resume.
+      store?.save(state);
+      resumes.push(() => {
+        const follow = coordinator instanceof CloudCoordinator ? () => coordinator.follow() : undefined;
+        const fresh = !info.cloud && (!resumed || !state.memory.sessionId);
+        if (channel.resumeCut({ follow, fresh })) logLine(`coordinator ${info.name} (${info.id}): carrying on the turn the restart cut short`);
+      });
+    } else seat.keep();
     return seat;
   };
   const create = (name?: string, account?: string, cloud?: CoordinatorCloud, id?: string): Seat => {
@@ -1403,8 +1406,10 @@ export async function serveUi(
     // The one coordinator an older flotilla ran looked after every boat, so after the upgrade it still does.
     const adopted = store && opts.legacyCoordinator ? store.adopt(opts.legacyCoordinator) : undefined;
     if (adopted) void fleet.claim(adopted.info.id).catch(report("claiming boats for the coordinator"));
-    for (const state of store?.list() ?? []) open(state);
+    const resumes: (() => void)[] = [];
+    for (const state of store?.list() ?? []) open(state, resumes);
     if (!seats.size) create();
+    for (const resume of resumes) resume();
   };
   // Work items move from what the page sees: a boat's turn, a needs-you (or notify_person naming the boat), a pull request on GitHub.
   let workTracker: WorkTracker | undefined;
@@ -1501,6 +1506,7 @@ export async function serveUi(
     };
   };
   const attachFleet = (connected: Fleet) => {
+    if (closing) return;
     fleet = connected;
     adoptOwn(connected);
     wireNotices(connected);
@@ -1516,8 +1522,8 @@ export async function serveUi(
       seats.clear();
       seatsInitialized = false;
     }
-    initSeats();
     startWork(connected);
+    initSeats();
     problems = undefined;
   };
   const latest = () => [...seats.values()].sort((a, b) => b.touched - a.touched || b.info.createdAt - a.info.createdAt)[0];
@@ -2681,8 +2687,10 @@ export async function serveUi(
               );
               return send(res, 200, { created: viewOf(seat), ...(warnings.length ? { warnings } : {}), ...coordinatorsView() });
             } catch (e) {
-              seats.delete(id);
-              store?.remove(id);
+              if (seats.get(id) === seat) {
+                seats.delete(id);
+                store?.remove(id);
+              }
               return send(res, 400, { error: (e as Error).message });
             }
           }
@@ -2832,6 +2840,7 @@ export async function serveUi(
             }
             throw e;
           }
+          if (seats.get(id) !== seat) return send(res, 404, { error: `no coordinator ${id}; it may have been closed` });
           seats.delete(id);
           memoryImages.delete(id);
           store?.remove(id);
@@ -3120,16 +3129,16 @@ export async function serveUi(
   };
 
   // Only the listener owns the chats. Until the bind succeeds a saved busy turn may still be running on another page.
-  if (notifier) notifier.footer = notifyFooter(publicUrl?.origin ?? url);
   try {
+    if (notifier) notifier.footer = notifyFooter(publicUrl?.origin ?? url);
     if (fleet) adoptOwn(fleet);
-    initSeats();
     wireNotices(fleet);
     wireRelay(relayHub);
     startUsageSweep();
     scheduleLook();
     openTimer = setInterval(() => void openPass(), opts.openCheckMs ?? 60_000).unref();
     startWork(fleet);
+    initSeats();
   } catch (error) {
     await stop();
     throw error;

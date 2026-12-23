@@ -135,7 +135,11 @@ function runCli(args: string[], env: Record<string, string>): Promise<Run> {
     }, 30_000);
     child.stdout.on("data", (c: Buffer) => (stdout += c.toString("utf8")));
     child.stderr.on("data", (c: Buffer) => (stderr += c.toString("utf8")));
-    child.once("exit", (code) => {
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("close", (code) => {
       clearTimeout(timer);
       resolve({ code, stdout, stderr });
     });
@@ -183,6 +187,7 @@ async function fakeBoat(sandboxes: { id: string; name: string; state: string; la
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(data));
     };
+    if (req.method === "POST" && url.pathname === "/api/v1/dm") return send(200, { ok: true });
     if (req.method === "GET" && url.pathname === "/api/v1/sandboxes") return send(200, { sandboxes });
     if (req.method === "POST" && url.pathname === "/api/v1/sandboxes") {
       const sb = { id: `bx_${sandboxes.length + 1}`, name: body.name, state: "ready", labels: body.labels ?? {}, type: body.type ?? "large" };
@@ -296,6 +301,22 @@ test("CLI: worker commands cannot prompt or steer a cloud coordinator by boat na
         assert.match(r.stderr, /flotilla ask/);
       });
     }
+    env.FLOTILLA_RELAY_STATE = join(dir, "relay.json");
+    writeFileSync(env.FLOTILLA_RELAY_STATE, JSON.stringify({
+      url: boat.apiUrl, workspaceId: "test", workspaceKey: "wk", coordinatorToken: "test", since: 0,
+    }));
+    for (const to of ["coord-efgh", "Coord-EFGH", "bx_cloud"]) {
+      await t.test(`Agent Relay refuses ${to} before publishing`, async () => {
+        boat.calls.length = 0;
+        const r = await runCli(["relay", "send", to, "do it"], { ...env, ...LAUNCH_ENV });
+        assert.ok(!boat.calls.includes("POST /api/v1/dm"), r.stdout);
+        assert.equal(r.code, 1);
+        assert.match(r.stderr, /flotilla ask/);
+      });
+    }
+    const external = await runCli(["relay", "send", "external", "hello"], { ...env, ...LAUNCH_ENV });
+    assert.equal(external.code, 0, external.stderr);
+    assert.ok(boat.calls.includes("POST /api/v1/dm"));
   } finally {
     await boat.close();
     rmSync(dir, { recursive: true, force: true });

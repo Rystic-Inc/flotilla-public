@@ -309,6 +309,13 @@ export interface FleetHooks {
   onNotice?(name: string, text: string): void;
 }
 
+/** A cloud coordinator's only writer is its page seat, even when addressed by sandbox id or over the relay. */
+export function checkMessageTarget(b: BoatInfo, seatId?: string): void {
+  if (b.role === "coordinator" && (!seatId || (b.coordinatorIdentity && b.coordinatorIdentity !== seatId))) {
+    throw new Error(`${b.name} is a cloud coordinator; use \`flotilla ask ${b.coordinatorIdentity ?? "<coordinator>"} "…"\` through the running page`);
+  }
+}
+
 export interface Turn {
   promptId: string;
   conversationId: string;
@@ -2132,22 +2139,14 @@ export class Fleet {
     });
   }
 
-  /** A cloud coordinator's only writer is its page seat, even when addressed by sandbox id. */
-  private async messageTarget(name: string, seatId?: string): Promise<BoatInfo> {
-    const b = await this.find(name);
-    if (b.role === "coordinator" && (!seatId || (b.coordinatorIdentity && b.coordinatorIdentity !== seatId))) {
-      throw new Error(`${b.name} is a cloud coordinator; use \`flotilla ask ${b.coordinatorIdentity ?? "<coordinator>"} "…"\` through the running page`);
-    }
-    return b;
-  }
-
   /**
    * Starts a turn. Continues the boat's conversation unless `fresh`; when that
    * conversation is stuck, resets it first and says so in the turn (unless the
    * caller has just `checked`). `sender` is noted as who sent it (`senders.ts`).
    */
   async prompt(name: string, text: string, opts: { fresh?: boolean; checked?: boolean; sender?: string; expectedId?: string; seatId?: string } = {}): Promise<Turn> {
-    const b = await this.messageTarget(name, opts.seatId);
+    const b = await this.find(name);
+    checkMessageTarget(b, opts.seatId);
     if (opts.expectedId && b.id !== opts.expectedId) throw new Error(`boat ${name} was replaced`);
     const resume = opts.fresh ? undefined : b.conversationId;
     // Boat's agent server can leave a conversation failing every turn within seconds; an interrupt clears that.
@@ -2188,14 +2187,16 @@ export class Fleet {
 
   /** Adds a message to the turn that is running; fails when none is. `sender` is noted as who sent it. */
   async steer(name: string, text: string, sender?: string, seatId?: string): Promise<void> {
-    const b = await this.messageTarget(name, seatId);
+    const b = await this.find(name);
+    checkMessageTarget(b, seatId);
     await this.boat.steer(b.id, text, b.conversationId);
     this.senders.steer(b.id, text, sender);
   }
 
   /** Gets a message to the agent whatever it is doing: into a running turn, or as a new one. */
   async tell(name: string, text: string, opts: { checked?: boolean; sender?: string; expectedId?: string } = {}): Promise<{ how: "steered" } | ({ how: "prompted" } & Turn)> {
-    const b = await this.messageTarget(name);
+    const b = await this.find(name);
+    checkMessageTarget(b);
     if (opts.expectedId && b.id !== opts.expectedId) throw new Error(`boat ${name} was replaced`);
     if (b.conversationId) {
       try {

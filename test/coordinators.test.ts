@@ -393,6 +393,57 @@ test("the page binds before saving a seat and releases the listener if saving fa
   }
 });
 
+test("a failed second seat save leaves the first turn interrupted for a successful restart", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "flotilla-restart-"));
+  const store = new CoordinatorStore(dir);
+  const log = [{ seq: 1, kind: "user", text: "ship it" }, { seq: 2, kind: "busy", busy: true, turn: "user" }];
+  store.save({ info: { id: "first", name: "First", createdAt: 1 }, memory: {}, log });
+  store.save({ info: { id: "second", name: "Second", createdAt: 2 }, memory: {}, log: [] });
+  const save = CoordinatorStore.prototype.save;
+  const fail = t.mock.method(CoordinatorStore.prototype, "save", function (this: CoordinatorStore, state: Parameters<typeof save>[0]) {
+    if (state.info.id === "second") throw new Error("cannot save second");
+    save.call(this, state);
+  });
+  const q = holdingQuery();
+  const start = () => serveUi(boatFleet().fleet, { port: 0, coordinators: dir, runCoordinator: q.run });
+  let ui: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    await assert.rejects(start(), /cannot save second/);
+    assert.deepEqual(q.prompts, []);
+    assert.deepEqual(store.list()[0].log, log);
+    fail.mock.restore();
+    ui = await start();
+    await settle();
+    assert.equal(q.prompts.length, 1);
+    assert.match(q.prompts[0], /^\[resume\].*\n\nship it\n/);
+  } finally {
+    await ui?.close();
+    q.release();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a close finishing after page shutdown cannot remove or replace the saved chat", async () => {
+  const p = await page();
+  const [first] = await p.list();
+  let finish!: () => void;
+  const wait = new Promise<void>((resolve) => (finish = resolve));
+  let started!: () => void;
+  const releasing = new Promise<void>((resolve) => (started = resolve));
+  p.fleet.release = async () => {
+    started();
+    await wait;
+    return [];
+  };
+  const request = p.post(`/api/coordinators/${first.id}/close`).catch(() => {});
+  await releasing;
+  await p.ui.close();
+  finish();
+  await request;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(readdirSync(p.dir), [`${first.id}.json`]);
+});
+
 test("a restart of the page carries on the turn it cut short, and news of pull requests that had not reached the coordinator still does", async () => {
   const p = await page();
   let again: Awaited<ReturnType<typeof serveUi>> | undefined;

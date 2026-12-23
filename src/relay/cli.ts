@@ -1,5 +1,5 @@
 import type { Fleet } from "../fleet.ts";
-import { attachRelay } from "./bridge.ts";
+import { attachRelay, checkRelayTarget } from "./bridge.ts";
 import { HOSTED_URL, Relaycast, clearRelayState, coordinatorDelivery, loadRelayState, saveRelayState, type RelayMembership, type RelayState } from "./relaycast.ts";
 import { localSender } from "../senders.ts";
 
@@ -33,6 +33,7 @@ export async function relayCommand(fleet: Fleet, args: string[], state: RelaySta
       const text = words.join(" ");
       if (!to || !text) throw new Error("usage: flotilla relay send <agent> <text>");
       if (relay.cast && relay.state) {
+        checkRelayTarget(await fleet.list(), to);
         await relay.cast.send(relay.state.coordinatorToken, to, text);
       } else {
         await fleet.tell(to, coordinatorDelivery(text, true), { sender: localSender() });

@@ -64,8 +64,8 @@ flotilla setup                    # guided terminal setup (Boat key, one model, 
 flotilla doctor                   # prints the same setup check in your terminal
 ```
 
-When running locally, bare `flotilla` and `flotilla up` print the existing page's address and open it if the port is already in use (`--no-open` skips the browser).
-Only the page server resumes turns or wakes coordinators; use `flotilla ask <coordinator> "…"` to write to one, even if it runs on its own boat.
+If the local page is already running, `flotilla`, `flotilla up` and `flotilla ui` print its address and exit without touching its chats (`flotilla` and `flotilla up` also open the browser unless you pass `--no-open`).
+Only the page server resumes turns or wakes coordinators; use `flotilla ask <coordinator> "…"` rather than `prompt`, `tell` or `relay send` to write to one.
 
 Nothing else needs setting up first: boats can already message each other and the coordinator through the built-in mailbox. Two optional extras once you are running: `flotilla slack setup` lets the coordinator message you on Slack when a boat needs a person, and `flotilla relay up` connects the fleet to Agent Relay.
 
@@ -703,7 +703,7 @@ A coordinator steers only its own boats and those with no coordinator:
 `fleet_tell`, `fleet_prompt`, `fleet_interrupt`, `fleet_exec`, `fleet_stop` and
 `relay_send` refuse another coordinator's boat, which it may still read.
 `fleet_list` shows it its own boats and those with none, or every boat with
-`all: true`. You, from the page or a terminal, can act on any boat.
+`all: true`. You, from the page or a terminal, can act on any worker boat.
 
 A boat's feed on the page names who sent each message to its agent, in the
 message's black strip: **You** (from the page or a terminal), a coordinator
