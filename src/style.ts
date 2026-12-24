@@ -24,7 +24,8 @@ export const THEME_KEY = "flotilla-theme";
 /**
  * The theme's script, in a page's head just after the style sheet, so it runs before the page draws: it sets
  * `data-theme` on the root to the person's kept choice, or else to the system's, follows the system and other tabs
- * while no choice is kept, and makes every theme switch on the page (`.theme`) turn dark on and off.
+ * while no choice is kept, and makes every theme switch on the page (`.theme`) turn dark on and off. The switch's
+ * visible name follows `data-theme` in the sheet; the script keeps its spoken one (themeLabel) in step.
  */
 export function themeScript(): string {
   return `<script id="theme-script">
@@ -35,7 +36,7 @@ export function themeScript(): string {
     var theme = picked || kept() || (system.matches ? "dark" : "light");
     root.setAttribute("data-theme", theme);
     var all = document.querySelectorAll(".theme");
-    for (var i = 0; i < all.length; i++) all[i].setAttribute("aria-pressed", theme === "dark" ? "true" : "false");
+    for (var i = 0; i < all.length; i++) all[i].setAttribute("aria-label", "Theme: " + theme + ". Switch to " + (theme === "dark" ? "light" : "dark"));
   }
   show();
   system.addEventListener("change", show);
@@ -52,9 +53,19 @@ export function themeScript(): string {
 </script>`;
 }
 
-/** The theme switch: a button whose square is filled when dark is on (`.theme` in src/ui/style.css). */
+/** What the theme switch says to a screen reader: the theme that is on, and the one a click turns on (the theme's script says the same). */
+export function themeLabel(theme: "dark" | "light"): string {
+  return `Theme: ${theme}. Switch to ${theme === "dark" ? "light" : "dark"}`;
+}
+
+/**
+ * The theme switch: a button whose square is filled when dark is on, named for the theme that is on ("Dark" or
+ * "Light"). It holds both names, and the sheet shows the one for the root's `data-theme` (`.theme` in
+ * src/ui/style.css), so it reads right from the first paint; the two share one place, so the button keeps its width.
+ * Its aria-label starts as the sheet's own theme (light) and the script sets it once the page is read.
+ */
 export function themeSwitchHtml(): string {
-  return `<button class="theme small" type="button" aria-pressed="false" title="Switch between light and dark"><span class="sq" aria-hidden="true"></span>Dark</button>`;
+  return `<button class="theme small" type="button" aria-label="${themeLabel("light")}" title="Switch between light and dark"><span class="sq" aria-hidden="true"></span><span class="names"><span class="if-dark">Dark</span><span class="if-light">Light</span></span></button>`;
 }
 
 /**

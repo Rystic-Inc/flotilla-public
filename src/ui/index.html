@@ -14,7 +14,9 @@
   header h1 { display:flex; margin:0 6px 0 0; }
   /* The link to the work tree, beside the buttons. */
   header .pagelink { font-weight:600; white-space:nowrap; }
-  main { display:grid; grid-template-columns:clamp(220px,18vw,280px) minmax(0,1fr) clamp(320px,26vw,400px); min-height:0; }
+  /* The side columns' widths are --boats-w and --coord-w: these defaults, or the widths they were dragged to (set on main
+     by the script). */
+  main { --boats-w:clamp(220px,18vw,280px); --coord-w:clamp(320px,26vw,400px); display:grid; grid-template-columns:var(--boats-w) minmax(0,1fr) var(--coord-w); min-height:0; }
   section { display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--ink); }
   section:last-child { border-right:0; }
   /* A pane's head: its name in caps, its controls to the right. */
@@ -97,14 +99,16 @@
   .msg .words { white-space:pre-wrap; overflow-wrap:anywhere; }
   .ev .ev-actions { display:flex; gap:8px; flex-wrap:wrap; }
 
-  /* The bar under the activity, and the coordinator's composer: a field, then its buttons. */
-  .row { display:flex; gap:8px; padding:10px 14px; border-top:1px solid var(--ink); } .row textarea, .row input { flex:1; resize:none; }
-  #tellRow { flex-wrap:wrap; align-items:center; }
-  .tell-form { display:flex; gap:8px; flex:1 1 220px; min-width:0; }
-  .tell-form #tell { flex:1 1 120px; min-width:0; }
+  /* The bar under the activity, laid out as the coordinator's composer is: the field across the column, then one row with
+     the boat's controls on the left and the send button at the right end (still at the right when the controls wrap). */
+  #tellRow { flex:none; display:flex; flex-direction:column; gap:8px; padding:10px 14px 12px; border-top:1px solid var(--ink); }
+  .tell-form { display:block; min-width:0; }
+  .tell-form #tell { display:block; width:100%; min-width:0; }
+  .tell-actions { display:flex; align-items:center; gap:10px; min-width:0; }
+  .tell-actions #tellBtn { margin-left:auto; }
   #tell.nudge { animation:tell-nudge .35s ease; }
   @keyframes tell-nudge { 40% { outline:2px solid var(--ink); outline-offset:1px; } }
-  .boat-actions { display:flex; gap:8px; align-items:center; flex:0 1 auto; min-width:0; }
+  .boat-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; flex:0 1 auto; min-width:0; }
   #boatCoord { flex:0 1 auto; max-width:160px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; }
   .net-wrap { position:relative; display:inline-flex; flex:none; }
   .net-btn { display:inline-flex; align-items:center; justify-content:center; width:33px; height:33px; padding:0; }
@@ -120,10 +124,20 @@
   .net-tip span { color:var(--soft); }
   .net-wrap:not(.tip-off):hover .net-tip, .net-wrap:not(.tip-off):focus-within .net-tip { opacity:1; visibility:visible; transform:translate(-50%, 0); }
   @media (prefers-reduced-motion: reduce) { .net-tip { transition:none; } #tell.nudge { animation:none; } }
-  .composer { display:flex; flex-direction:column; border-top:1px solid var(--ink); }
-  .composer .row { border-top:0; }
+  /* The coordinator's composer, pinned to the foot of its column: the box across the column, then who it goes to and the
+     send button. */
+  .composer { flex:none; display:flex; flex-direction:column; border-top:1px solid var(--ink); }
   .composer.dragover { outline:2px dashed var(--ink); outline-offset:-4px; }
-  #askBtn { align-self:flex-end; }
+  .ask-box { display:flex; flex-direction:column; gap:8px; padding:10px 14px 12px; }
+  /* The box grows with what is typed, a line at a time from 3 lines to 8, then scrolls inside, and the chat above gives
+     up the room. 16px is its padding (7+7) and border (1+1). Where field-sizing is missing the script sizes it. */
+  #ask { display:block; width:100%; resize:none; padding:7px 10px; line-height:1.45; min-height:calc(3lh + 16px); max-height:calc(8lh + 16px); overflow-y:auto; }
+  @supports (field-sizing: content) { #ask { field-sizing:content; } }
+  .send-row { display:flex; align-items:center; gap:10px; min-width:0; }
+  .send-row .to { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--t-data); }
+  .send-row .to b { color:var(--ink); font-weight:700; }
+  /* A send button: a square black arrow, the composer's and the boat bar's alike. */
+  #askBtn, #tellBtn { flex:none; align-self:center; width:34px; height:30px; padding:0; font-size:15px; line-height:1; }
   .thumbs { display:flex; flex-wrap:wrap; gap:8px; padding:10px 14px 0; }
   .thumb { position:relative; width:56px; height:56px; border:1px solid var(--ink); overflow:hidden; flex:none; }
   .thumb img { width:100%; height:100%; object-fit:cover; display:block; }
@@ -203,16 +217,49 @@
   #coordCloudTag { font:400 var(--t-data)/1.4 var(--mono); color:var(--ink); border:1px solid var(--ink); padding:1px 6px; white-space:nowrap; max-width:150px; overflow:hidden; text-overflow:ellipsis; text-transform:none; letter-spacing:0; }
   #coordAccount { min-width:0; max-width:120px; }
 
-  /* Coordinators: one tab each, its name and its goal as the tree draws one; the open one on a 2px rule. */
-  .ctabs { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; padding:9px 14px; border-bottom:1px solid var(--rule); flex:none; }
-  .ctab { display:inline-flex; align-items:center; gap:2px; max-width:100%; }
-  .ctab button { border:0; background:none; padding:2px 0; display:inline-flex; gap:6px; align-items:center; min-width:0; font:400 var(--t-ui) var(--sans); color:var(--ink); }
-  .ctab button.pick:hover .nm { text-decoration:underline; text-underline-offset:2px; }
-  .ctab button.x { padding:2px 2px 2px 4px; color:var(--soft); } .ctab button.x:hover { color:var(--ink); text-decoration:none; }
-  .ctab .nm { font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; border-bottom:2px solid transparent; }
-  .ctab.on .nm { border-bottom-color:var(--ink); }
-  .ctab .n { font:400 var(--t-data) var(--mono); color:var(--soft); }
-  .ctab .cloud-mark { flex:none; }
+  /* Coordinators: one line for the open one (its state and boats), which opens a list to pick another, find one by name or
+     goal, rename or close one. Retired ones are left out of the list until it is asked to show them. */
+  #boatsCol, #coordCol { position:relative; }
+  .cswitch { flex:none; padding:8px 14px; border-bottom:1px solid var(--rule); }
+  .cswitch-in { position:relative; }
+  .cbtn { display:flex; align-items:center; gap:8px; width:100%; min-width:0; padding:7px 10px; font:400 var(--t-ui) var(--sans); text-align:left; }
+  .cbtn:not(:disabled):hover { text-decoration:none; } .cbtn:not(:disabled):hover .nm { text-decoration:underline; text-underline-offset:2px; }
+  .cbtn.none .nm { font-weight:400; color:var(--soft); }
+  .cbtn .nm, .crow .nm { font-weight:700; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .cbtn .n, .crow .n { flex:none; font:400 var(--t-data) var(--mono); color:var(--soft); white-space:nowrap; }
+  .cbtn .caret { flex:none; margin-left:auto; padding-left:4px; }
+  .cloud-mark { flex:none; }
+  .cpop { top:calc(100% + 4px); right:0; width:auto; max-height:min(560px, calc(100vh - 150px)); padding:0; overflow:hidden; display:flex; flex-direction:column; }
+  #coordSearch { flex:none; margin:8px; min-width:0; }
+  .clist { flex:1 1 auto; min-height:0; overflow:auto; border-top:1px solid var(--rule); }
+  .crow { display:flex; align-items:stretch; border-bottom:1px solid var(--rule); }
+  .crow:last-child { border-bottom:0; }
+  .crow.on { outline:2px solid var(--ink); outline-offset:-2px; }
+  .crow .pick { flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:5px; padding:8px 4px 8px 10px; border:0; background:none; font:400 var(--t-ui) var(--sans); text-align:left; white-space:normal; }
+  .crow .pick:not(:disabled):hover { text-decoration:none; } .crow .pick:hover .nm, .crow .pick:focus-visible .nm { text-decoration:underline; text-underline-offset:2px; }
+  .crow .pick:focus-visible { outline:1px solid var(--ink); outline-offset:-4px; }
+  .crow .l1, .crow .l2 { display:flex; align-items:center; gap:7px; min-width:0; }
+  .crow .l2 { padding-left:15px; }
+  .crow .st { margin-left:auto; }
+  .crow .idle { flex:none; font:400 var(--t-box) var(--mono); color:var(--soft); }
+  .crow .x { flex:none; align-self:center; border:0; background:none; padding:4px 10px; color:var(--soft); opacity:0; }
+  .crow:hover .x, .crow:focus-within .x { opacity:1; } .crow .x:not(:disabled):hover { color:var(--ink); text-decoration:none; }
+  .crow .x:focus-visible { outline-offset:-2px; }
+  @media (hover: none) and (pointer: coarse), (hover: none) and (pointer: fine) { .crow .x { opacity:1; } }
+  .crow.retired .nm, .crow.retired .n { color:var(--soft); } .crow.retired .chip, .crow.retired .sq, .crow.retired .idle { opacity:0.35; }
+  .cempty { flex:none; padding:12px 10px; color:var(--soft); }
+  .cfoot { flex:none; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 10px; border-top:1px solid var(--ink); font-size:var(--t-data); color:var(--soft); }
+  .linkbtn { border:0; background:none; padding:0; font:600 var(--t-data) var(--sans); color:var(--ink); text-decoration:underline; text-underline-offset:2px; }
+  .linkbtn:not(:disabled):hover { text-decoration-thickness:2px; }
+  /* A side column's inner edge (the boats column's right, the coordinator column's left): drag it (or focus it and use
+     Left and Right) to widen or narrow the column; a double-click puts it back. 9px to grab, centred on the rule between
+     the columns, with a double-line grip while hovered or dragged. */
+  .col-grip { position:absolute; top:0; bottom:0; width:9px; z-index:5; cursor:col-resize; touch-action:none; user-select:none; }
+  #boatsGrip { right:-5px; } #coordGrip { left:-5px; }
+  .col-grip::before { content:""; position:absolute; top:50%; left:50%; width:5px; height:28px; transform:translate(-50%, -50%); border-left:1px solid var(--ink); border-right:1px solid var(--ink); background:var(--paper); opacity:0; }
+  .col-grip:hover::before, .col-grip.drag::before, .col-grip:focus-visible::before { opacity:1; }
+  .col-grip:focus-visible { outline:1px solid var(--ink); outline-offset:-3px; }
+  html.col-resizing, html.col-resizing * { cursor:col-resize !important; user-select:none !important; }
 
   /* Usage: counts as in the tree's header; spend meters three across; tables on hairlines, data in mono. */
   .ubar { display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
@@ -300,6 +347,7 @@
     main { display:flex; flex-direction:column; }
     section { border-right:0; border-bottom:1px solid var(--ink); }
     section > .scroll { flex:none; max-height:70vh; min-height:96px; }
+    .col-grip { display:none; }
     #status { flex-basis:100%; order:10; }
     h2 { flex-wrap:wrap; }
     .setup-head { flex-wrap:wrap; }
@@ -489,7 +537,8 @@
   </div>
 </div>
 <main id="workspace">
-  <section>
+  <section id="boatsCol">
+    <div class="col-grip" id="boatsGrip" role="separator" aria-orientation="vertical" aria-controls="boatsCol" aria-label="Boats column width" tabindex="0" title="Drag to widen or narrow the boats column. Double-click to reset it."></div>
     <h2><span>Boats<span class="n" id="boatCount"></span></span> <button class="small" id="refresh" title="Read the boats list again" aria-label="Refresh the boats list">↻</button></h2>
     <div class="alert" id="boatsErr" role="alert" hidden></div>
     <div class="scroll" id="boats"></div>
@@ -512,31 +561,34 @@
       </div>
       <div id="usageBody"><div class="empty" style="margin-top:12px">Reading usage…</div></div>
     </div>
-    <div class="row" id="tellRow">
+    <div id="tellRow">
       <form class="tell-form" id="tellForm">
-        <input id="tell" placeholder="Tell this boat's agent…" disabled>
-        <button type="submit" class="primary" id="tellBtn" disabled>Tell</button>
+        <input id="tell" placeholder="Message this boat's agent…" disabled>
       </form>
-      <div class="boat-actions">
-        <select id="boatCoord" disabled title="The coordinator this boat works for. Moving it moves the boats it launched too."></select>
-        <span class="net-wrap" id="netWrap">
-          <button type="button" id="netBtn" class="net-btn" disabled aria-label="Network policy (select a boat)" aria-describedby="netTip">
-            <svg class="lock-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path class="shackle-closed" d="M5.5 7.5V5a2.5 2.5 0 0 1 5 0v2.5"/>
-              <path class="shackle-open" d="M5.5 7.5V4.2a2.5 2.5 0 0 1 4.6-1.3"/>
-              <rect x="3" y="7.5" width="10" height="7" rx="1.5"/>
-              <circle class="keyhole" cx="8" cy="11" r="1" fill="currentColor" stroke="none"/>
-              <path class="deny-mark" d="M6.5 9.5l3 3M9.5 9.5l-3 3"/>
-            </svg>
-          </button>
-          <span class="net-tip" id="netTip" role="tooltip"><b>Network policy</b><span>Select a boat to view or toggle its outbound policy (allow-list, open, or deny).</span></span>
-        </span>
-        <button type="button" id="intBtn" disabled title="Stop the running turn">Interrupt</button>
-        <button type="button" class="danger" id="stopBtn" disabled title="Remove the boat">Stop</button>
+      <div class="tell-actions">
+        <div class="boat-actions">
+          <select id="boatCoord" disabled title="The coordinator this boat works for. Moving it moves the boats it launched too."></select>
+          <span class="net-wrap" id="netWrap">
+            <button type="button" id="netBtn" class="net-btn" disabled aria-label="Network policy (select a boat)" aria-describedby="netTip">
+              <svg class="lock-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path class="shackle-closed" d="M5.5 7.5V5a2.5 2.5 0 0 1 5 0v2.5"/>
+                <path class="shackle-open" d="M5.5 7.5V4.2a2.5 2.5 0 0 1 4.6-1.3"/>
+                <rect x="3" y="7.5" width="10" height="7" rx="1.5"/>
+                <circle class="keyhole" cx="8" cy="11" r="1" fill="currentColor" stroke="none"/>
+                <path class="deny-mark" d="M6.5 9.5l3 3M9.5 9.5l-3 3"/>
+              </svg>
+            </button>
+            <span class="net-tip" id="netTip" role="tooltip"><b>Network policy</b><span>Select a boat to view or toggle its outbound policy (allow-list, open, or deny).</span></span>
+          </span>
+          <button type="button" id="intBtn" disabled title="Stop the running turn">Interrupt</button>
+          <button type="button" class="danger" id="stopBtn" disabled title="Remove the boat">Stop</button>
+        </div>
+        <button type="submit" form="tellForm" class="primary" id="tellBtn" aria-label="Send" title="Send (Enter)" disabled>→</button>
       </div>
     </div>
   </section>
-  <section>
+  <section id="coordCol">
+    <div class="col-grip" id="coordGrip" role="separator" aria-orientation="vertical" aria-controls="coordCol" aria-label="Coordinator column width" tabindex="0" title="Drag to widen or narrow the coordinator column. Double-click to reset it."></div>
     <h2><span>Coordinator<span id="coordBusy" class="busy" hidden></span></span>
       <span class="right"><label class="steps-toggle" title="Show raw tool calls and JSON (saved across reloads)"><input type="checkbox" id="showStepsChat"> Show steps</label>
       <select id="coordAccount" title="The account this coordinator runs on. Changing it starts a new conversation." hidden></select>
@@ -581,15 +633,28 @@
           </form>
         </div>
       </span></span></h2>
-    <div class="ctabs" id="coordTabs" role="tablist" aria-label="Coordinators"></div>
+    <div class="cswitch" id="coordSwitch">
+      <div class="cswitch-in">
+        <button type="button" class="cbtn" id="coordBtn" aria-haspopup="dialog" aria-expanded="false" aria-controls="coordPop" disabled></button>
+        <div class="pop cpop" id="coordPop" role="dialog" aria-label="Switch coordinator" hidden>
+          <input type="search" id="coordSearch" placeholder="Find by name or goal" aria-label="Find a coordinator by name or goal" aria-controls="coordList" autocomplete="off" spellcheck="false">
+          <div class="clist" id="coordList" role="list" aria-label="Coordinators"></div>
+          <div class="cempty" id="coordNone" hidden></div>
+          <div class="cfoot" id="coordFoot" hidden><span id="coordRetiredN"></span><button type="button" class="linkbtn" id="coordRetiredBtn">Show retired</button></div>
+        </div>
+      </div>
+    </div>
     <div class="alert" id="coordEnded" role="status" hidden></div>
     <div class="scroll" id="chat"><div class="empty" data-ph>Ask the coordinator to split a job across boats.</div></div>
     <div class="composer" id="askComposer">
       <div class="thumbs" id="askThumbs" hidden></div>
       <div class="composer-err" id="askErr" role="alert" hidden></div>
-      <div class="row">
-        <textarea id="ask" rows="3" placeholder="e.g. Launch a Claude boat and a Codex boat, have each write a haiku about boats, then compare them."></textarea>
-        <button class="primary" id="askBtn">Send</button>
+      <div class="ask-box">
+        <textarea id="ask" rows="3" placeholder="Message the coordinator…" aria-label="Message to the coordinator"></textarea>
+        <div class="send-row">
+          <span class="to" id="askTo" hidden><span class="soft">to</span> <b id="askToName"></b></span>
+          <button class="primary" id="askBtn" aria-label="Send" title="Send (Enter)">→</button>
+        </div>
       </div>
     </div>
   </section>
@@ -694,10 +759,10 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 const cap = (kind) => { const c = el("span", "cap " + kind); c.setAttribute("aria-hidden", "true"); return c; };
 // A tree box drawn inline and sized to its label (src/ui/style.css, section 3): a boat's status, its results, a goal.
 const CHIP_MAX = 40;
-function chip(kind, label, title) {
+function chip(kind, label, title, max = CHIP_MAX) {
   const NS = "http://www.w3.org/2000/svg", H = 16, y = H / 2;
   const mk = (tag, attrs, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.append(e); return e; };
-  const text = label.length > CHIP_MAX ? label.slice(0, CHIP_MAX - 1).trimEnd() + "…" : label;
+  const text = label.length > max ? label.slice(0, max - 1).trimEnd() + "…" : label;
   const capped = kind === "fail" || kind === "goalmet", pad = kind === "wait" ? 4 : 1;
   const w = Math.ceil(text.length * 6.4) + (capped ? 30 : 13);
   const svg = mk("svg", { class: "chip", width: w + pad * 2, height: H + pad * 2, viewBox: `${-pad} ${-pad} ${w + pad * 2} ${H + pad * 2}`, role: "img", "aria-label": title || label });
@@ -838,6 +903,18 @@ function setGroupCollapsed(key, collapsed) {
   if (collapsed) collapsedGroups.add(k); else collapsedGroups.delete(k);
   saveCollapsedGroups();
 }
+// A boat's status in the tree's boxes, as its card and its coordinator's "on you" show it: working marches, on you is
+// black with a ring, failed has the cross cap, done is a plain box; starting, stopped or idle is open (dashed).
+function boatStatus(b) {
+  const g = b.glance;
+  return b.state === "launching" ? ["Starting", "none"]
+    : g?.status === "stopped" || b.state === "stopped" || b.state === "archived" ? ["Stopped", "none"]
+    : g?.status === "failed" || b.state === "failed" || b.state === "error" ? ["Failed", "fail"]
+    : g?.status === "needs_you" ? ["On you", "wait"]
+    : g?.status === "working" ? ["Working", "run"]
+    : g?.status === "done" ? ["Done", "agent"]
+    : ["Ready", "none"];
+}
 let boatsShown = null;
 function renderBoats() {
   for (const [n, until] of freshUntil) if (until <= Date.now()) freshUntil.delete(n);
@@ -900,15 +977,7 @@ function drawBoats() {
       d.tabIndex = 0; d.setAttribute("role", "button");
       d.onkeydown = (ev) => { if (ev.target === d && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); select(b.name); } };
       const g = b.glance;
-      // The status in the tree's boxes: working marches, on you is black with a ring, failed has the cross cap, done
-      // is a plain box; starting, stopped or idle is open (dashed).
-      const st = b.state === "launching" ? ["Starting", "none"]
-        : g?.status === "stopped" || b.state === "stopped" || b.state === "archived" ? ["Stopped", "none"]
-        : g?.status === "failed" || b.state === "failed" || b.state === "error" ? ["Failed", "fail"]
-        : g?.status === "needs_you" ? ["On you", "wait"]
-        : g?.status === "working" ? ["Working", "run"]
-        : g?.status === "done" ? ["Done", "agent"]
-        : ["Ready", "none"];
+      const st = boatStatus(b);
       const badge = chip(st[1], st[0]); badge.classList.add("badge");
       const bhead = el("div", "bhead"); bhead.append(el("div", "name", b.name), badge);
       d.append(bhead, el("div", "meta", `${b.harness}${b.model ? " · " + b.model : ""}${b.accounts.length ? " · " + b.accounts.join(",") : ""}`));
@@ -1259,8 +1328,9 @@ function fillBoatActions() {
   const b = selectedBoat(), ready = Boolean(b?.id) && b.state !== "launching", failedLaunch = Boolean(b) && !b.id && b.state === "failed";
   $("tell").disabled = !ready;
   $("tellBtn").disabled = !ready || telling;
+  $("tellBtn").setAttribute("aria-label", b ? `Send to ${b.name}` : "Send");
   $("intBtn").disabled = !ready;
-  $("tell").placeholder = !b ? "Select a boat to tell its agent something…" : failedLaunch ? "This launch failed, so there is no boat to tell" : !ready ? `${b.name} is starting; it can be told something once it is ready` : `Tell ${b.name}'s agent…`;
+  $("tell").placeholder = !b ? "Select a boat to tell its agent something…" : failedLaunch ? "This launch failed, so there is no boat to tell" : !ready ? `${b.name} is starting; it can be told something once it is ready` : `Message ${b.name}'s agent…`;
   $("stopBtn").disabled = !b || (!b.id && !failedLaunch);
   $("stopBtn").textContent = failedLaunch ? "Dismiss" : "Stop"; $("stopBtn").classList.toggle("danger", !failedLaunch);
   $("stopBtn").title = failedLaunch ? "Clear this failed launch from the list" : b?.state === "launching" ? "Cancel the launch and remove the boat" : "Remove the boat";
@@ -1299,11 +1369,13 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key !== "Escape" || document.querySelector("dialog[open]")) return;
   if (!$("launchPop").hidden) { ev.preventDefault(); closeLaunch(true); }
   else if (!$("newCoordPop").hidden) { ev.preventDefault(); closeNewCoord(true); }
+  else if (!$("coordPop").hidden) { ev.preventDefault(); closeSwitcher(true); }
 });
 document.addEventListener("pointerdown", (ev) => {
   if (document.querySelector("dialog[open]")) return;
   if (!$("launchPop").hidden && !$("newBoat").contains(ev.target)) closeLaunch(false);
   if (!$("newCoordPop").hidden && !$("newCoordWrap").contains(ev.target)) closeNewCoord(false);
+  if (!$("coordPop").hidden && !$("coordSwitch").contains(ev.target)) closeSwitcher(false);
 });
 $("launchTask").onkeydown = (ev) => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); $("launch").requestSubmit(); } };
 const LAUNCH_COORD_TITLE = "The coordinator the boat works for: it can steer the boat, and its check-ins cover it";
@@ -1405,7 +1477,7 @@ async function sendTell() {
   telling = true;
   input.value = "";
   $("tellBtn").disabled = true;
-  $("tellBtn").textContent = "Sending…";
+  $("tellBtn").setAttribute("aria-busy", "true");
   try {
     const r = await api(`/api/boats/${encodeURIComponent(name)}/tell`, { text });
     noteShown = "";
@@ -1416,7 +1488,7 @@ async function sendTell() {
     note(e.message, "err");
   } finally {
     telling = false;
-    $("tellBtn").textContent = "Tell";
+    $("tellBtn").removeAttribute("aria-busy");
     fillBoatActions();
     if (selected === name) input.focus();
   }
@@ -1824,8 +1896,29 @@ for (const b of $("period").children) b.onclick = () => {
   usageDays = Number(b.dataset.days); for (const x of $("period").children) x.classList.toggle("on", x === b); loadUsage();
 };
 
-// ---- Coordinators: one chat each, side by side ----
-let coordsShown = "";
+// ---- Coordinators: one chat each. A switcher shows the open one and lists the others to pick from ----
+// A coordinator's one state, as the switcher draws it: a chip (none when idle), and its place in the list. On you: one of
+// its boats is on you, as the boats list draws it.
+function coordState(c, onYou) {
+  if (c.ended) return { rank: 3, kind: "fail", label: "ended", title: c.restartCommand };
+  if (c.cloud?.inactiveState) return { rank: 3, kind: "fail", label: c.cloud.inactiveState };
+  if (c.busy || c.starting) return { rank: 0, kind: "run", label: c.starting ? "starting" : "working" };
+  if (onYou) return { rank: 1, kind: "wait", label: "on you" };
+  return { rank: 2, kind: "", label: "idle" };
+}
+// A search keeps a coordinator when every word of it is in its name or its goal.
+function coordMatches(c, query) {
+  const hay = `${c.name} ${c.goal?.text ?? ""}`.toLowerCase();
+  return String(query).toLowerCase().split(/\s+/).every((w) => hay.includes(w));
+}
+// The list in order: working and starting first, then on you, then idle, then ended, each in the order they were made;
+// retired ones after all of those, and only when they are shown.
+function switcherOrder(list, stateOf, withRetired) {
+  const ranked = (cs) => cs.map((c, i) => ({ c, s: stateOf(c), i })).sort((a, b) => a.s.rank - b.s.rank || a.i - b.i);
+  return [...ranked(list.filter((c) => !c.retired)), ...(withRetired ? ranked(list.filter((c) => c.retired)) : [])];
+}
+let coordsShown = "", coordBtnShown = "", retiredShown = null, switcherClose = 0;
+const showingRetired = () => (retiredShown ??= recall("showRetired") === "1");
 async function loadCoords(data) {
   try { const r = data ?? (await api("/api/coordinators")); coords = r.coordinators; choices = r.choices; } catch (e) { note(e.message, "err"); return; }
   if (!coords.length) {
@@ -1833,38 +1926,137 @@ async function loadCoords(data) {
     renderTabs(); showCoordAccount(); fillBoatCoord(); fillLaunchCoord();
     return;
   }
-  // The one asked for in the address, else the one open last, else the newest.
+  // The one asked for in the address, else the one open last, else the newest that is not retired.
   const want = [current, decodeURIComponent(location.hash.replace(/^#c=/, "")), recall("coordinator")].find((id) => id && coordOf(id));
-  if (want !== current || !chatSource) openCoord(want ?? coords.at(-1).id);
+  if (want !== current || !chatSource) openCoord(want ?? (coords.findLast((c) => !c.retired) ?? coords.at(-1)).id);
   renderTabs(); showCoordAccount(); fillBoatCoord(); fillLaunchCoord();
 }
+const cloudMark = () => { const cm = el("span", "cloud-mark", "☁"); cm.setAttribute("role", "img"); cm.setAttribute("aria-label", "cloud coordinator"); return cm; };
+function coordTitle(c, n) {
+  const where = c.mode === "cloud"
+    ? `cloud boat ${c.cloud?.boat ?? ""}${c.cloud?.model ? ` · ${c.cloud.model}` : ""}${c.starting ? " (starting…)" : ""}`
+    : `runs on ${c.account ?? "no account"}`;
+  return `${c.name}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : " · no goal yet"}${c.busy ? ", working" : ""} · ${plural(n, "boat")} · ${where}. Double-click to rename.`;
+}
 function renderTabs() {
-  const counts = coords.map((c) => boats.filter((b) => b.coordinator === c.id).length);
-  const shown = JSON.stringify([coords.map((c) => [c.id, c.name, c.busy, c.mode, c.starting, c.ended, c.cloud?.inactiveState, c.cloud?.boat, c.cloud?.model, c.goal?.text, c.goal?.met]), counts, current]);
-  if (shown === coordsShown) return; coordsShown = shown;
-  const box = $("coordTabs"); box.replaceChildren();
-  coords.forEach((c, i) => {
-    const tab = el("div", "ctab" + (c.id === current ? " on" : "")), pick = el("button", "pick"), x = el("button", "x", "×");
-    pick.setAttribute("role", "tab"); pick.setAttribute("aria-selected", String(c.id === current));
-    if (c.mode === "cloud") { const cm = el("span", "cloud-mark", "☁"); cm.setAttribute("aria-label", "cloud coordinator"); pick.append(cm); }
-    pick.append(el("span", "nm", c.name));
-    // Its goal as the tree draws one: a pill, with the tick cap once met.
-    if (c.goal) pick.append(chip(c.goal.met ? "goalmet" : "goal", c.goal.text, `${c.goal.met ? "Goal met" : "Goal"}: ${c.goal.text}`));
-    // Another coordinator at work marches, as a running box does; the open one's shows in the pane's head.
-    if (c.ended) pick.append(chip("fail", "ended", c.restartCommand));
-    else if (c.cloud?.inactiveState) pick.append(chip("fail", c.cloud.inactiveState));
-    else if ((c.busy || c.starting) && c.id !== current) pick.append(chip("run", c.starting ? "starting" : "working"));
-    if (counts[i]) pick.append(el("span", "n", String(counts[i])));
-    const where = c.mode === "cloud"
-      ? `cloud boat ${c.cloud?.boat ?? ""}${c.cloud?.model ? ` · ${c.cloud.model}` : ""}${c.starting ? " (starting…)" : ""}`
-      : `runs on ${c.account ?? "no account"}`;
-    pick.title = `${c.name}${c.goal ? ` · goal: ${c.goal.text}${c.goal.met ? " (met)" : ""}` : " · no goal yet"}${c.busy ? ", working" : ""} · ${plural(counts[i], "boat")} · ${where}. Double-click to rename.`;
-    pick.onclick = () => openCoord(c.id); pick.ondblclick = () => renameCoord(c.id);
+  const counts = new Map(), onYou = new Set();
+  for (const b of boats) {
+    if (!b.coordinator) continue;
+    counts.set(b.coordinator, (counts.get(b.coordinator) ?? 0) + 1);
+    if (boatStatus(b)[1] === "wait") onYou.add(b.coordinator);
+  }
+  const stateOf = (c) => coordState(c, onYou.has(c.id));
+  // The list is rebuilt only when something in it changed, so a poll does not take focus, a hover or a search off it.
+  const shown = JSON.stringify([coords.map((c) => [c.id, c.name, c.busy, c.mode, c.starting, c.ended, c.restartCommand, c.cloud?.inactiveState, c.cloud?.boat, c.cloud?.model, c.account, c.goal?.text, c.goal?.met, c.retired]), [...counts], [...onYou], showingRetired()]);
+  if (shown !== coordsShown) { coordsShown = shown; drawSwitcherList(stateOf, counts); }
+  // The open one is outlined in the list (without rebuilding it, so a double-click lands on the row it began on) and named on the button.
+  for (const row of $("coordList").children) row.classList.toggle("on", row.dataset.id === current);
+  if (shown + current !== coordBtnShown) { coordBtnShown = shown + current; drawSwitcherButton(stateOf, counts); showAskTarget(); }
+}
+function drawSwitcherButton(stateOf, counts) {
+  const b = $("coordBtn"), c = coordOf(current), caret = el("span", "caret", "▾");
+  caret.setAttribute("aria-hidden", "true");
+  b.disabled = !coords.length; b.classList.toggle("none", !c); b.replaceChildren();
+  if (!c) { b.append(el("span", "nm", coords.length ? "Pick a coordinator" : "No coordinator yet"), caret); b.title = coords.length ? `Pick a coordinator (${SWITCH_KEYS})` : "Start one with + New"; return; }
+  const s = stateOf(c), n = counts.get(c.id) ?? 0;
+  if (c.mode === "cloud") b.append(cloudMark());
+  b.append(el("span", "nm", c.name));
+  if (s.kind) b.append(chip(s.kind, s.label, s.title));
+  b.append(el("span", "n", plural(n, "boat")), caret);
+  b.title = `${c.name}${c.retired ? " (retired)" : ""} · ${plural(n, "boat")}. Switch coordinator (${SWITCH_KEYS}).`;
+}
+function drawSwitcherList(stateOf, counts) {
+  const list = $("coordList"), focused = document.activeElement;
+  const focusRow = focused?.closest?.("#coordList .crow")?.dataset.id, focusX = Boolean(focusRow && focused.classList.contains("x"));
+  list.replaceChildren();
+  for (const { c, s } of switcherOrder(coords, stateOf, showingRetired())) {
+    const n = counts.get(c.id) ?? 0;
+    const row = el("div", "crow" + (c.retired ? " retired" : "")), pick = el("button", "pick"), x = el("button", "x", "×");
+    row.dataset.id = c.id; row.setAttribute("role", "listitem");
+    pick.type = "button"; x.type = "button";
+    // Two lines: filled square when working, the name and its state; then its goal as the tree draws one (a pill, with
+    // the tick cap once met, cut to about 190px) and its boats.
+    const line1 = el("span", "l1"), line2 = el("span", "l2"), dot = el("span", "sq" + (s.rank === 0 ? "" : " off"));
+    dot.setAttribute("aria-hidden", "true");
+    line1.append(dot);
+    if (c.mode === "cloud") line1.append(cloudMark());
+    const st = s.kind ? chip(s.kind, s.label, s.title) : el("span", "idle", s.label);
+    st.classList.add("st");
+    line1.append(el("span", "nm", c.name), st);
+    if (c.goal) line2.append(chip(c.goal.met ? "goalmet" : "goal", c.goal.text, `${c.goal.met ? "Goal met" : "Goal"}: ${c.goal.text}`, c.goal.met ? 25 : 27));
+    line2.append(el("span", "n", plural(n, "boat")));
+    pick.append(line1, line2);
+    pick.title = coordTitle(c, n);
+    pick.onclick = (ev) => pickCoord(c.id, ev.detail);
+    pick.ondblclick = () => { closeSwitcher(false); renameCoord(c.id); };
     x.title = c.mode === "cloud" ? `Close ${c.name} and stop its cloud boat` : `Close ${c.name}`;
     x.setAttribute("aria-label", `Close ${c.name}`); x.onclick = () => closeCoord(c.id);
-    tab.append(pick, x); box.append(tab);
-  });
+    row.append(pick, x); list.append(row);
+  }
+  const retired = coords.filter((c) => c.retired).length, showing = showingRetired();
+  $("coordFoot").hidden = !retired;
+  $("coordRetiredN").textContent = `${retired} retired ${showing ? "shown" : "hidden"}`;
+  $("coordRetiredBtn").textContent = showing ? "Hide retired" : "Show retired";
+  filterSwitcher();
+  if (!focusRow) return;
+  const again = [...list.children].find((r) => r.dataset.id === focusRow && !r.hidden);
+  (again?.querySelector(focusX ? ".x" : ".pick") ?? (!$("coordPop").hidden ? $("coordSearch") : null))?.focus();
 }
+function filterSwitcher() {
+  const q = $("coordSearch").value.trim();
+  let left = 0;
+  for (const row of $("coordList").children) { const c = coordOf(row.dataset.id); row.hidden = !(c && coordMatches(c, q)); if (!row.hidden) left++; }
+  $("coordNone").hidden = left > 0;
+  $("coordNone").textContent = q ? "No coordinator matches." : coords.length ? "Every coordinator is retired." : "No coordinators yet.";
+}
+function openSwitcher() {
+  if (!coords.length) return;
+  clearTimeout(switcherClose);
+  closeLaunch(false); closeNewCoord(false);
+  if ($("coordPop").hidden) { $("coordSearch").value = ""; filterSwitcher(); }
+  $("coordPop").hidden = false; $("coordBtn").setAttribute("aria-expanded", "true");
+  $("coordList").querySelector(".crow.on")?.scrollIntoView({ block: "nearest" });
+  $("coordSearch").focus(); $("coordSearch").select();
+}
+function closeSwitcher(refocus) {
+  clearTimeout(switcherClose);
+  if ($("coordPop").hidden) return;
+  $("coordPop").hidden = true; $("coordBtn").setAttribute("aria-expanded", "false");
+  if (refocus) $("coordBtn").focus();
+}
+// Picking one opens it and puts the cursor in its message box. A mouse click leaves the list up a moment longer, so a
+// second click on the same row makes a double-click (rename); a key closes it at once.
+function pickCoord(id, clicks = 0) {
+  clearTimeout(switcherClose);
+  openCoord(id); $("ask").focus();
+  if (clicks === 1) switcherClose = setTimeout(() => closeSwitcher(false), 300);
+  else if (!clicks) closeSwitcher(false);
+}
+$("coordBtn").onclick = () => ($("coordPop").hidden ? openSwitcher() : closeSwitcher(true));
+$("coordSearch").oninput = filterSwitcher;
+$("coordRetiredBtn").onclick = () => { retiredShown = !showingRetired(); remember("showRetired", retiredShown ? "1" : "0"); renderTabs(); };
+// In the list: Up and Down move between the search and the rows, Enter in the search opens the first row it kept, and
+// typing on a row goes on with the search. Escape is the page's (it closes the list).
+$("coordPop").addEventListener("keydown", (ev) => {
+  const rows = [...$("coordList").children].filter((r) => !r.hidden);
+  const at = rows.indexOf(document.activeElement?.closest?.(".crow"));
+  if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+    ev.preventDefault();
+    const next = ev.key === "ArrowDown" ? Math.min(at + 1, rows.length - 1) : at - 1;
+    if (next < 0) $("coordSearch").focus(); else rows[next].querySelector(".pick").focus();
+  } else if (ev.key === "Enter" && ev.target === $("coordSearch")) {
+    ev.preventDefault();
+    if (rows.length) pickCoord(rows[0].dataset.id);
+  } else if (at >= 0 && ev.key.length === 1 && ev.key !== " " && !ev.metaKey && !ev.ctrlKey && !ev.altKey) $("coordSearch").focus();
+});
+// Cmd+K (Ctrl+K off macOS) opens the switcher from anywhere on the board, with the search ready.
+const MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
+const SWITCH_KEYS = MAC ? "⌘K" : "Ctrl+K";
+document.addEventListener("keydown", (ev) => {
+  if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey || ev.isComposing || (String(ev.key).toLowerCase() !== "k" && ev.code !== "KeyK")) return;
+  if (document.querySelector("dialog[open]") || $("workspace").hidden || !coords.length) return;
+  ev.preventDefault(); openSwitcher();
+});
 function showCloudCoordError(text) {
   const box = $("ccErr");
   box.hidden = !text; box.replaceChildren();
@@ -2044,9 +2236,10 @@ const expandedChat = new Set();
 // laid out again for every event, and every step read the boats list again: the page froze for seconds. They are queued
 // and drawn together once a frame instead, see flushChat.
 const chatQueue = frameQueue(flushChat);
-// A message sent while the coordinator works joins its turn, so the box and the button stay usable.
+// A message sent while the coordinator works joins its turn, so the box and the button stay usable. Idle, the box names
+// the open coordinator, as showAskTarget keeps it in the box's data-idle.
 const ASK_IDLE = $("ask").placeholder, ASK_BUSY = "The coordinator is working. Write to it anyway: it reads your message after the step it is on.";
-function showBusy(busy) { $("coordBusy").hidden = !busy; $("ask").placeholder = busy ? ASK_BUSY : ASK_IDLE; $("coordAccount").disabled = busy; }
+function showBusy(busy) { $("coordBusy").hidden = !busy; $("ask").placeholder = busy ? ASK_BUSY : $("ask").dataset.idle || ASK_IDLE; $("coordAccount").disabled = busy; }
 function openCoord(id) {
   if (!id || (id === current && chatSource)) return;
   current = id; remember("coordinator", id); history.replaceState(null, "", "#c=" + encodeURIComponent(id));
@@ -2324,6 +2517,7 @@ async function ask() {
   if (!text && !pendingImages.length) return;
   const images = pendingImages.slice();
   $("ask").value = "";
+  growAsk();
   pendingImages = [];
   renderThumbs();
   setAskError("");
@@ -2334,6 +2528,7 @@ async function ask() {
     if (mine && mine.name !== c.name) { mine.name = c.name; renderTabs(); renderBoats(); fillBoatCoord(); fillLaunchCoord(); }
   } catch (e) {
     $("ask").value = text;
+    growAsk();
     pendingImages = images;
     renderThumbs();
     setAskError(e.message);
@@ -2342,7 +2537,51 @@ async function ask() {
   }
 }
 $("askBtn").onclick = ask;
-$("ask").onkeydown = (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) ask(); };
+// Enter sends and Shift+Enter starts a new line (Cmd or Ctrl+Enter sends too, as it used to). An Enter that ends an input
+// method's composing (keyCode 229 where isComposing is missing) picks a character instead, and a box with nothing to
+// send stays as it is: ask() sends nothing then, and no line is added.
+$("ask").onkeydown = (e) => {
+  if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  ask();
+};
+// Who a message goes to: named under the box ("to NAME"), on the send button and, while the coordinator is idle, in the
+// box's placeholder (kept in its data-idle for showBusy; #coordBusy shows whether it is busy). Kept on switch and rename.
+function showAskTarget() {
+  const name = coordOf(current)?.name ?? "", box = $("ask");
+  $("askTo").hidden = !name; $("askToName").textContent = name; $("askTo").title = name ? `to ${name}` : "";
+  $("askBtn").setAttribute("aria-label", name ? `Send to ${name}` : "Send");
+  box.dataset.idle = name ? `Message ${name}…` : ASK_IDLE;
+  if ($("coordBusy").hidden) box.placeholder = box.dataset.idle;
+}
+// The message box grows with what is typed, a line at a time from 3 lines to 8, then scrolls inside, and the chat above
+// gives up the room. Where the browser has field-sizing, the style does it all (#ask above); elsewhere it is measured
+// here, at most once a frame, never in the keystroke itself. Returns what to call after the box's text is set by script.
+function autoGrow(ta, chat, win) {
+  if (win.CSS?.supports?.("field-sizing", "content")) return () => {};
+  let frame = 0, width = -1;
+  const fit = () => {
+    frame = 0;
+    const cs = win.getComputedStyle(ta), line = parseFloat(cs.lineHeight) || 19;
+    const pad = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom), edge = parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth);
+    // Measuring at its smallest moves the chat for a moment, so where the chat and the box were scrolled is put back.
+    const chatTop = chat.scrollTop, pinned = chatTop + chat.clientHeight >= chat.scrollHeight - 30, top = ta.scrollTop;
+    ta.style.height = "auto";
+    ta.style.height = Math.min(Math.max(ta.scrollHeight, line * 3 + pad), line * 8 + pad) + edge + "px";
+    ta.scrollTop = top;
+    chat.scrollTop = pinned ? chat.scrollHeight : chatTop;
+  };
+  const schedule = () => { if (!frame) frame = win.requestAnimationFrame(fit); };
+  ta.addEventListener("input", schedule);
+  // A wider or narrower box wraps its lines anew (the column was dragged, or the window resized).
+  if (win.ResizeObserver) new win.ResizeObserver(() => { if (ta.clientWidth !== width) { width = ta.clientWidth; schedule(); } }).observe(ta);
+  return schedule;
+}
+const growAsk = autoGrow($("ask"), $("chat"), window);
+// A chat read to its end stays at its end while the composer under it grows or shrinks (the box, pictures, an error).
+let chatPinned = true;
+$("chat").addEventListener("scroll", () => { const c = $("chat"); chatPinned = c.scrollTop + c.clientHeight >= c.scrollHeight - 30; }, { passive: true });
+if (window.ResizeObserver) new ResizeObserver(() => { if (chatPinned) $("chat").scrollTop = $("chat").scrollHeight; }).observe($("askComposer"));
 
 // ---- Launch form: agent, then a model it can run, then an account that can run that model ----
 let catalog = null;
@@ -3098,13 +3337,81 @@ $("setupFinishBtn").onclick = async () => {
   renderSetup();
 };
 
+// ---- The side columns' widths: each dragged at its inner edge (or Left and Right on it), kept, reset by a double-click ----
+// A side column is from its least width up to its share of the window, and never so wide that the middle column, beside
+// the other side column as wide as it is, drops under 360px: whichever is dragged, the middle keeps 360px.
+const MIDDLE_MIN = 360, GRIP_STEP = 16;
+function columnWidthBounds(min, share, winW, mainW, otherW) {
+  return { min, max: Math.max(min, Math.floor(Math.min(winW * share, mainW - otherW - MIDDLE_MIN))) };
+}
+const clampColumnWidth = (w, b) => Math.round(Math.min(b.max, Math.max(b.min, w)));
+// The two side columns. `dir` is the way its grip widens it: the boats column's grip is on its right edge, the
+// coordinator column's on its left. `css` is the style's default width, for when the board is not laid out (setup).
+const SIDE_COLUMNS = [
+  { col: "boatsCol", grip: "boatsGrip", prop: "--boats-w", key: "boatsWidth", min: 200, share: 0.4, dir: 1, css: (w) => Math.min(280, Math.max(220, w * 0.18)) },
+  { col: "coordCol", grip: "coordGrip", prop: "--coord-w", key: "coordWidth", min: 320, share: 0.6, dir: -1, css: (w) => Math.min(400, Math.max(320, w * 0.26)) },
+];
+for (const side of SIDE_COLUMNS) { side.want = Number(recall(side.key)) || null; side.drag = null; }
+const columnWidth = (side) => $(side.col).getBoundingClientRect().width || (side.want ?? side.css(window.innerWidth));
+function columnBounds(side) {
+  const other = SIDE_COLUMNS.find((x) => x !== side);
+  return columnWidthBounds(side.min, side.share, window.innerWidth, $("workspace").clientWidth || document.documentElement.clientWidth, columnWidth(other));
+}
+// The grip's range and value, for a screen reader.
+function showGripValue(side) {
+  const b = columnBounds(side), grip = $(side.grip);
+  grip.setAttribute("aria-valuemin", String(b.min)); grip.setAttribute("aria-valuemax", String(b.max));
+  grip.setAttribute("aria-valuenow", String(Math.round(columnWidth(side))));
+}
+function applyColumnWidth(side) {
+  if (side.want === null) $("workspace").style.removeProperty(side.prop);
+  else $("workspace").style.setProperty(side.prop, clampColumnWidth(side.want, columnBounds(side)) + "px");
+}
+// Both columns again (the window was resized, or one was reset): each fitted beside the other as it then is.
+function applyColumnWidths() {
+  for (const side of SIDE_COLUMNS) applyColumnWidth(side);
+  for (const side of SIDE_COLUMNS) showGripValue(side);
+}
+function setColumnWidth(side, w, keep) {
+  side.want = clampColumnWidth(w, columnBounds(side)); applyColumnWidth(side);
+  for (const s of SIDE_COLUMNS) showGripValue(s);
+  if (keep) remember(side.key, String(side.want));
+}
+for (const side of SIDE_COLUMNS) {
+  const grip = $(side.grip), root = document.documentElement;
+  const endDrag = () => {
+    if (!side.drag) return;
+    side.drag = null; grip.classList.remove("drag"); root.classList.remove("col-resizing");
+    if (side.want !== null) remember(side.key, String(side.want));
+  };
+  grip.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    grip.setPointerCapture(ev.pointerId);
+    side.drag = { id: ev.pointerId, x: ev.clientX, w: columnWidth(side) };
+    grip.classList.add("drag"); root.classList.add("col-resizing");
+  });
+  grip.addEventListener("pointermove", (ev) => { if (side.drag?.id === ev.pointerId) setColumnWidth(side, side.drag.w + side.dir * (ev.clientX - side.drag.x), false); });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) grip.addEventListener(type, endDrag);
+  grip.addEventListener("dblclick", () => { side.want = null; remember(side.key, ""); applyColumnWidths(); });
+  // Left and Right move the edge that way.
+  grip.addEventListener("keydown", (ev) => {
+    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+    ev.preventDefault();
+    setColumnWidth(side, columnWidth(side) + side.dir * (ev.key === "ArrowRight" ? GRIP_STEP : -GRIP_STEP), true);
+  });
+}
+document.addEventListener("selectstart", (ev) => { if (SIDE_COLUMNS.some((side) => side.drag)) ev.preventDefault(); });
+window.addEventListener("resize", applyColumnWidths);
+applyColumnWidths();
+
 (async () => {
   await Promise.all([loadCatalog(), loadSetup(false)]);
   if (setupData?.needsSetup) showSetup(true);
   await loadCoords();
   await loadBoats(); startRelay(); loadChip();
   renderActivity();
-  // Other coordinators' work shows on their tabs and in the boats list.
+  // Other coordinators' work shows in the switcher and in the boats list.
   setInterval(() => { loadCoords(); loadBoats(); }, 5000);
   setInterval(() => (view === "usage" ? loadUsage() : loadChip()), 60000);
 })();

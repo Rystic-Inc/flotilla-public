@@ -178,10 +178,15 @@ svg .glyph { fill: none; stroke: var(--paper); stroke-width: 1.6; }
 /* On or off: a filled or a hollow 8px square. */
 .sq, .mark.live, .mark.off { display: inline-block; flex: none; width: 8px; height: 8px; border: 1px solid var(--ink); background: var(--ink); font-size: 0; vertical-align: 0; }
 .sq.off, .mark.off { background: var(--paper); }
-/* The theme switch (a "theme" comment in a page, src/style.ts): a button whose square is filled when dark is on. */
+/* The theme switch (a "theme" comment in a page, src/style.ts): a button whose square is filled when dark is on, named for
+   the theme that is on. It holds both names in one place, so it keeps its width, and shows the one for data-theme. */
 .theme { display: inline-flex; align-items: center; gap: 7px; flex: none; }
 .theme .sq { background: var(--paper); }
 :root[data-theme="dark"] .theme .sq { background: var(--ink); }
+.theme .names { display: inline-grid; }
+.theme .names > span { grid-area: 1 / 1; }
+.theme .if-dark, :root[data-theme="dark"] .theme .if-light { visibility: hidden; }
+:root[data-theme="dark"] .theme .if-dark { visibility: visible; }
 /* Tabs: soft words; the chosen one is ink, bold, on a 2px rule. */
 .tab { border: 0; background: none; padding: 2px 0; font: 400 var(--t-ui) var(--sans); color: var(--soft); }
 .tab.on { color: var(--ink); font-weight: 700; border-bottom: 2px solid var(--ink); }
