@@ -586,6 +586,7 @@ function fakeDom() {
     e.replaceChildren = (...cs: any[]) => { e.children = []; e.append(...cs); };
     e.setAttribute = (k: string, v: unknown) => void (e.attrs[k] = String(v));
     e.getAttribute = (k: string) => e.attrs[k] ?? null;
+    e.removeAttribute = (k: string) => void delete e.attrs[k];
     e.addEventListener = (type: string, fn: (ev: any) => void) => void (e.handlers[type] ??= []).push(fn);
     e.querySelector = (sel: string): any => { for (const c of e.children) { if (matches(c, sel)) return c; const deep = c.querySelector(sel); if (deep) return deep; } return null; };
     e.closest = (sel: string) => { for (let n = e; n; n = n.parent) if (matches(n, sel)) return n; return null; };
@@ -627,7 +628,7 @@ function switcher(coords: any[], boats: any[], current: string | null) {
     cut("function boatStatus(", "let boatsShown"),
     cut("function coordState(", "function showCloudCoordError("),
     cut("const ASK_IDLE", "function openCoord("),
-    cut("const SEND_KEYS", "// The message box grows"),
+    cut("function showAskTarget(", "// The message box grows"),
   ].join("\n");
   runInNewContext(code, ctx);
   const rows = () => $("coordList").children.filter((r: any) => !r.hidden);
@@ -811,107 +812,253 @@ test("the coordinator column has one switcher, not a tab per coordinator, and le
   assert.match(SCRIPT, /openCoord\(want \?\? \(coords\.findLast\(\(c\) => !c\.retired\) \?\? coords\.at\(-1\)\)\.id\)/);
 });
 
-test("the coordinator column's left edge is a handle that resizes it, from 320px to 60% of the window, keeping the middle column 360px", () => {
-  // A focusable vertical separator on the column's left edge, 9px to grab, with a grip shown on hover and drag.
-  assert.match(COORD_COL, /^<section id="coordCol">\s*<div class="col-grip" id="coordGrip" role="separator" aria-orientation="vertical" aria-controls="coordCol" aria-label="[^"]+" tabindex="0"/);
-  assert.match(STYLE, /\.col-grip \{ position:absolute; top:0; bottom:0; left:-5px; width:9px;[^}]*cursor:col-resize;/);
+test("both side columns resize at a shared grip on their inner edge, and together keep the middle column 360px", () => {
+  // A focusable vertical separator on each side column's inner edge (the boats column's right, the coordinator column's
+  // left), 9px to grab and centred on the rule, with a grip shown on hover and drag.
+  const boatsCol = PAGE.slice(PAGE.indexOf('<section id="boatsCol">'), PAGE.indexOf("</section>", PAGE.indexOf('<section id="boatsCol">')));
+  assert.match(boatsCol, /^<section id="boatsCol">\s*<div class="col-grip" id="boatsGrip" role="separator" aria-orientation="vertical" aria-controls="boatsCol" aria-label="Boats column width" tabindex="0" title="[^"]*Double-click to reset it\."><\/div>/);
+  assert.match(COORD_COL, /^<section id="coordCol">\s*<div class="col-grip" id="coordGrip" role="separator" aria-orientation="vertical" aria-controls="coordCol" aria-label="Coordinator column width" tabindex="0" title="[^"]*Double-click to reset it\."><\/div>/);
+  assert.match(STYLE, /\.col-grip \{ position:absolute; top:0; bottom:0; width:9px;[^}]*cursor:col-resize;[^}]*user-select:none;/);
+  assert.match(STYLE, /#boatsGrip \{ right:-5px; \} #coordGrip \{ left:-5px; \}/);
+  assert.match(STYLE, /#boatsCol, #coordCol \{ position:relative; \}/);
   assert.match(STYLE, /\.col-grip:hover::before, \.col-grip\.drag::before, \.col-grip:focus-visible::before \{ opacity:1; \}/);
   assert.match(STYLE, /html\.col-resizing, html\.col-resizing \* \{ cursor:col-resize !important; user-select:none !important; \}/, "no text selection while dragging");
-  // The column's width is a variable on main, its default the old clamp.
-  assert.match(STYLE, /main \{ --coord-w:clamp\(320px,26vw,400px\); display:grid; grid-template-columns:clamp\(220px,18vw,280px\) minmax\(0,1fr\) var\(--coord-w\);/);
+  // The widths are variables on main, their defaults the old clamps; the stacked phone layout has no grips.
+  assert.match(STYLE, /main \{ --boats-w:clamp\(220px,18vw,280px\); --coord-w:clamp\(320px,26vw,400px\); display:grid; grid-template-columns:var\(--boats-w\) minmax\(0,1fr\) var\(--coord-w\);/);
+  const phone = STYLE.slice(STYLE.indexOf("@media (max-width: 760px)"));
+  assert.match(phone.slice(0, phone.indexOf("\n  }")), /\.col-grip \{ display:none; \}/);
+  // One piece of code works both grips: the handlers are not copied per column.
+  assert.equal(SCRIPT.split("setPointerCapture(").length - 1, 1);
+  assert.match(SCRIPT, /\{ col: "boatsCol", grip: "boatsGrip", prop: "--boats-w", key: "boatsWidth", min: 200, share: 0\.4, dir: 1,/);
+  assert.match(SCRIPT, /\{ col: "coordCol", grip: "coordGrip", prop: "--coord-w", key: "coordWidth", min: 320, share: 0\.6, dir: -1,/);
 
-  // The range: 320 at least; at most 60% of the window, and less if the middle column would drop under 360.
+  // The range: the least width; at most the column's share of the window, and less if the middle column, beside the other
+  // side column as it is, would drop under 360.
   const ctx: any = {};
-  runInNewContext(cut("const COORD_MIN", "let coordWant") + "\nthis.clampCoordWidth = clampCoordWidth;", ctx);
-  const b = (win: number, left: number) => ({ ...ctx.coordWidthBounds(win, win, left) });
-  assert.deepEqual(b(1600, 280), { min: 320, max: 960 });
-  assert.deepEqual(b(1200, 280), { min: 320, max: 560 }, "the middle column keeps 360");
-  assert.deepEqual(b(2400, 280), { min: 320, max: 1440 });
-  assert.deepEqual(b(700, 220), { min: 320, max: 320 });
-  assert.equal(ctx.clampCoordWidth(100, b(1600, 280)), 320);
-  assert.equal(ctx.clampCoordWidth(5000, b(1600, 280)), 960);
-  assert.equal(ctx.clampCoordWidth(500.4, b(1600, 280)), 500);
+  runInNewContext(cut("const MIDDLE_MIN", "// The two side columns") + "\nthis.clampColumnWidth = clampColumnWidth;", ctx);
+  const b = (min: number, share: number, win: number, other: number) => ({ ...ctx.columnWidthBounds(min, share, win, win, other) });
+  assert.deepEqual(b(200, 0.4, 1600, 400), { min: 200, max: 640 }, "the boats column: 40% of the window");
+  assert.deepEqual(b(200, 0.4, 1200, 560), { min: 200, max: 280 }, "the boats column: the middle keeps 360");
+  assert.deepEqual(b(320, 0.6, 1600, 280), { min: 320, max: 960 }, "the coordinator column: 60% of the window");
+  assert.deepEqual(b(320, 0.6, 1600, 640), { min: 320, max: 600 }, "the coordinator column: the middle keeps 360 beside a wide boats column");
+  assert.deepEqual(b(320, 0.6, 700, 220), { min: 320, max: 320 });
+  assert.deepEqual(b(200, 0.4, 700, 320), { min: 200, max: 200 });
+  assert.equal(ctx.clampColumnWidth(100, b(200, 0.4, 1600, 400)), 200);
+  assert.equal(ctx.clampColumnWidth(5000, b(200, 0.4, 1600, 400)), 640);
+  assert.equal(ctx.clampColumnWidth(500.4, b(320, 0.6, 1600, 280)), 500);
 
-  // The handle itself: drag with the pointer captured, Left and Right by 16px, kept with remember(), reset by a double-click.
+  // The grips themselves: drag with the pointer captured, Left and Right by 16px, kept with remember() under each
+  // column's own key, reset by a double-click.
   const { doc, $ } = fakeDom();
   const store = new Map<string, string>([["coordWidth", "480"]]);
   const props = new Map<string, string>();
   const main = $("workspace");
-  main.clientWidth = 1600; main.firstElementChild = { offsetWidth: 280 };
+  main.clientWidth = 1600;
   main.style = { setProperty: (k: string, v: string) => void props.set(k, v), removeProperty: (k: string) => void props.delete(k) };
-  $("coordCol").getBoundingClientRect = () => ({ width: parseInt(props.get("--coord-w") ?? "400", 10) });
-  const captured: number[] = [];
-  $("coordGrip").setPointerCapture = (id: number) => void captured.push(id);
+  // A laid-out column is as wide as its variable says, or its default at a 1600px window.
+  const width = (prop: string, css: number) => parseInt(props.get(prop) ?? String(css), 10);
+  $("boatsCol").getBoundingClientRect = () => ({ width: width("--boats-w", 280) });
+  $("coordCol").getBoundingClientRect = () => ({ width: width("--coord-w", 400) });
+  const middle = () => main.clientWidth - width("--boats-w", 280) - width("--coord-w", 400);
+  const captured: string[] = [];
+  for (const id of ["boatsGrip", "coordGrip"]) $(id).setPointerCapture = (p: number) => void captured.push(`${id}:${p}`);
   const root: any = { classes: new Set<string>(), clientWidth: 1600 };
   root.classList = { add: (c: string) => root.classes.add(c), remove: (c: string) => root.classes.delete(c) };
   doc.documentElement = root;
   const win: any = { innerWidth: 1600, handlers: {} };
-  const g: any = {
+  win.addEventListener = (type: string, fn: () => void) => void (win.handlers[type] = fn);
+  runInNewContext(cut("const MIDDLE_MIN", "(async () => {"), {
     $, document: doc, window: win,
     recall: (k: string) => store.get(k) ?? null, remember: (k: string, v: string) => void store.set(k, v),
+  });
+  const fire = (id: string, type: string, ev: any = {}) => {
+    const e = { pointerId: 7, button: 0, prevented: false, preventDefault() { e.prevented = true; }, ...ev };
+    for (const fn of $(id).handlers[type] ?? []) fn(e);
+    return e;
   };
-  win.addEventListener = (type: string, fn: () => void) => void (win.handlers[type] = fn);
-  runInNewContext(cut("const COORD_MIN", "(async () => {"), g);
-  const grip = $("coordGrip");
-  const fire = (type: string, ev: any = {}) => { const e = { pointerId: 7, button: 0, prevented: false, preventDefault() { e.prevented = true; }, ...ev }; for (const fn of grip.handlers[type] ?? []) fn(e); return e; };
-  assert.equal(props.get("--coord-w"), "480px", "the kept width is put back on load");
-  assert.deepEqual([grip.attrs["aria-valuemin"], grip.attrs["aria-valuemax"], grip.attrs["aria-valuenow"]], ["320", "960", "480"]);
-  const down = fire("pointerdown", { clientX: 1100 });
+  const selecting = () => { const e = { prevented: false, preventDefault() { e.prevented = true; } }; for (const fn of doc.handlers.selectstart ?? []) fn(e); return !e.prevented; };
+  const aria = (id: string) => ["aria-valuemin", "aria-valuemax", "aria-valuenow"].map((k) => $(id).attrs[k]);
+  assert.equal(props.get("--coord-w"), "480px", "a kept width is put back on load");
+  assert.equal(props.has("--boats-w"), false, "with none kept, the default");
+  assert.deepEqual(aria("boatsGrip"), ["200", "640", "280"]);
+  assert.deepEqual(aria("coordGrip"), ["320", "960", "480"]);
+
+  // The boats grip is on the column's right edge, so dragging right widens it; up to 40% of the window.
+  const down = fire("boatsGrip", "pointerdown", { clientX: 280 });
   assert.equal(down.prevented, true);
-  assert.deepEqual(captured, [7]);
-  assert.ok(root.classes.has("col-resizing") && grip.classList.contains("drag"));
-  fire("pointermove", { clientX: 1000 });
-  assert.equal(props.get("--coord-w"), "580px", "dragging the left edge left widens the column");
-  fire("pointermove", { clientX: 200 });
-  assert.equal(props.get("--coord-w"), "960px", "no wider than the range");
-  assert.equal(store.get("coordWidth"), "480", "kept when the drag ends, not on every move");
-  fire("pointerup");
-  assert.equal(store.get("coordWidth"), "960");
-  assert.ok(!root.classes.has("col-resizing") && !grip.classList.contains("drag"));
-  const left = fire("keydown", { key: "ArrowRight" });
-  assert.equal(left.prevented, true);
-  assert.equal(props.get("--coord-w"), "944px");
-  fire("keydown", { key: "ArrowLeft" }); fire("keydown", { key: "ArrowLeft" });
-  assert.equal(props.get("--coord-w"), "960px");
-  assert.equal(store.get("coordWidth"), "960");
-  for (let i = 0; i < 60; i++) fire("keydown", { key: "ArrowRight" });
-  assert.equal(props.get("--coord-w"), "320px");
-  // A narrower window narrows a kept width without forgetting it.
-  fire("keydown", { key: "ArrowLeft" });
-  for (let i = 0; i < 40; i++) fire("keydown", { key: "ArrowLeft" });
-  assert.equal(props.get("--coord-w"), "960px");
+  assert.deepEqual(captured, ["boatsGrip:7"]);
+  assert.ok(root.classes.has("col-resizing") && $("boatsGrip").classList.contains("drag"));
+  assert.equal(selecting(), false, "no text selection while dragging");
+  fire("boatsGrip", "pointermove", { clientX: 400 });
+  assert.equal(props.get("--boats-w"), "400px");
+  fire("boatsGrip", "pointermove", { clientX: 600, pointerId: 8 });
+  assert.equal(props.get("--boats-w"), "400px", "another pointer does not drag it");
+  fire("boatsGrip", "pointermove", { clientX: 1300 });
+  assert.equal(props.get("--boats-w"), "640px", "no wider than 40% of the window");
+  assert.equal(store.has("boatsWidth"), false, "kept when the drag ends, not on every move");
+  fire("boatsGrip", "pointerup");
+  assert.equal(store.get("boatsWidth"), "640");
+  assert.ok(!root.classes.has("col-resizing") && !$("boatsGrip").classList.contains("drag"));
+  assert.equal(selecting(), true);
+  assert.equal(store.get("coordWidth"), "480", "each column keeps its own width");
+  // The coordinator column now has less room: the middle keeps 360 whichever is dragged.
+  assert.deepEqual(aria("coordGrip"), ["320", "600", "480"]);
+  fire("coordGrip", "pointerdown", { clientX: 1120 });
+  fire("coordGrip", "pointermove", { clientX: 1000 });
+  assert.equal(props.get("--coord-w"), "600px", "dragging the coordinator grip left widens it, as far as the middle allows");
+  fire("coordGrip", "pointermove", { clientX: 200 });
+  assert.equal(props.get("--coord-w"), "600px");
+  fire("coordGrip", "pointercancel");
+  assert.equal(store.get("coordWidth"), "600");
+  assert.equal(middle(), 360);
+  assert.deepEqual(aria("boatsGrip"), ["200", "640", "640"]);
+  // Pinned between the two, the boats column cannot grow; Left narrows it by 16px, and the coordinator column may take that.
+  assert.equal(fire("boatsGrip", "keydown", { key: "ArrowRight" }).prevented, true);
+  assert.equal(props.get("--boats-w"), "640px");
+  fire("boatsGrip", "keydown", { key: "ArrowLeft" });
+  assert.equal(props.get("--boats-w"), "624px");
+  assert.equal(store.get("boatsWidth"), "624");
+  fire("coordGrip", "keydown", { key: "ArrowLeft" }); fire("coordGrip", "keydown", { key: "ArrowLeft" });
+  assert.equal(props.get("--coord-w"), "616px");
+  assert.equal(middle(), 360);
+  assert.equal(fire("coordGrip", "keydown", { key: "Enter" }).prevented, false);
+  for (let i = 0; i < 40; i++) fire("boatsGrip", "keydown", { key: "ArrowLeft" });
+  assert.equal(props.get("--boats-w"), "200px", "no narrower than 200");
+  for (let i = 0; i < 40; i++) fire("coordGrip", "keydown", { key: "ArrowRight" });
+  assert.equal(props.get("--coord-w"), "320px", "no narrower than 320");
+  for (let i = 0; i < 30; i++) fire("boatsGrip", "keydown", { key: "ArrowRight" });
+  for (let i = 0; i < 30; i++) fire("coordGrip", "keydown", { key: "ArrowLeft" });
+  assert.deepEqual([props.get("--boats-w"), props.get("--coord-w"), middle()], ["640px", "600px", 360]);
+  // A narrower window narrows the kept widths, keeping the middle, without forgetting them.
   win.innerWidth = 1200; main.clientWidth = 1200; win.handlers.resize();
-  assert.equal(props.get("--coord-w"), "560px");
+  assert.ok(middle() >= 360, `the middle is ${middle()}px`);
+  assert.deepEqual([store.get("boatsWidth"), store.get("coordWidth")], ["640", "600"]);
   win.innerWidth = 1600; main.clientWidth = 1600; win.handlers.resize();
-  assert.equal(props.get("--coord-w"), "960px");
-  fire("dblclick");
-  assert.equal(props.has("--coord-w"), false, "a double-click goes back to the default");
+  assert.deepEqual([props.get("--boats-w"), props.get("--coord-w")], ["640px", "600px"]);
+  // A double-click puts one column back to its default and leaves the other.
+  fire("boatsGrip", "dblclick");
+  assert.equal(props.has("--boats-w"), false);
+  assert.equal(store.get("boatsWidth"), "");
+  assert.equal(props.get("--coord-w"), "600px");
+  fire("coordGrip", "dblclick");
+  assert.equal(props.has("--coord-w"), false);
   assert.equal(store.get("coordWidth"), "");
 });
 
-test("the composer: the box across the column, then who it goes to, the keys and a square send button; paste, drop and Cmd+Enter as before", () => {
+test("the composer: the box across the column, then who it goes to and a square send button; Enter sends, Shift+Enter is a new line", () => {
   const composer = COORD_COL.slice(COORD_COL.indexOf('id="askComposer"'));
   assert.ok(composer.indexOf('id="askThumbs"') < composer.indexOf('id="askErr"') && composer.indexOf('id="askErr"') < composer.indexOf('<textarea id="ask"'));
   assert.match(composer, /<div class="ask-box">\s*<textarea id="ask" rows="3" placeholder="Message the coordinator…"[^>]*><\/textarea>\s*<div class="send-row">/, "the box first, the row under it");
-  assert.match(composer, /<span class="to" id="askTo" hidden><span class="soft">to<\/span> <b id="askToName"><\/b><\/span>\s*<kbd class="keys" id="askKeys" aria-hidden="true">⌘↵<\/kbd>\s*<button class="primary" id="askBtn" aria-label="Send" title="Send \(⌘↵\)">→<\/button>/);
+  assert.match(composer, /<span class="to" id="askTo" hidden><span class="soft">to<\/span> <b id="askToName"><\/b><\/span>\s*<button class="primary" id="askBtn" aria-label="Send" title="Send \(Enter\)">→<\/button>\s*<\/div>/);
+  // No keys are shown beside the button, and nothing in the column or its code names the old ones.
+  assert.doesNotMatch(PAGE, /askKeys|SEND_KEYS|\.send-row \.keys/);
+  assert.doesNotMatch(COORD_COL, /⌘↵|Ctrl\+↵|Cmd\+Enter|⌘Enter/);
+  assert.doesNotMatch(cut("async function ask()", "// The message box grows"), /⌘|Ctrl\+↵|\btitle\b[^\n]*Send \(/, "the script leaves the button's title as the markup has it");
   assert.match(STYLE, /\.ask-box \{ display:flex; flex-direction:column; gap:8px; padding:10px 14px 12px; \}/);
   assert.match(STYLE, /#ask \{ display:block; width:100%;/);
-  assert.match(STYLE, /#askBtn \{ flex:none; width:34px; height:30px;/);
+  assert.match(STYLE, /#askBtn, #tellBtn \{ flex:none; align-self:center; width:34px; height:30px; padding:0;/);
   assert.match(STYLE, /\.send-row \.to \{[^}]*text-overflow:ellipsis;/);
   assert.match(STYLE, /\.composer \{ flex:none;/, "the composer keeps its height at the foot of the column");
-  // Off macOS the keys say Ctrl.
-  assert.match(SCRIPT, /const SEND_KEYS = MAC \? "⌘↵" : "Ctrl\+↵";\n\$\("askKeys"\)\.textContent = SEND_KEYS; \$\("askBtn"\)\.title = `Send \(\$\{SEND_KEYS\}\)`;/);
   // Everything wired to the box and the button still is.
   assert.match(SCRIPT, /\$\("askBtn"\)\.onclick = ask;/);
-  assert.match(SCRIPT, /\$\("ask"\)\.onkeydown = \(e\) => \{ if \(e\.key === "Enter" && \(e\.metaKey \|\| e\.ctrlKey\)\) ask\(\); \};/);
   assert.match(SCRIPT, /\$\("ask"\)\.addEventListener\("paste"/);
   assert.match(SCRIPT, /for \(const zone of \[\$\("askComposer"\), \$\("chat"\)\]\)/);
   assert.match(SCRIPT, /ASK_BUSY = "The coordinator is working\. Write to it anyway: it reads your message after the step it is on\.";/);
+  // The launch form keeps its Cmd+Enter, and the switcher its Enter.
+  assert.match(SCRIPT, /\$\("launchTask"\)\.onkeydown = \(ev\) => \{ if \(ev\.key === "Enter" && \(ev\.metaKey \|\| ev\.ctrlKey\)\) \{ ev\.preventDefault\(\); \$\("launch"\)\.requestSubmit\(\); \} \};/);
+  assert.match(cut("function coordState(", "function showCloudCoordError("), /"Enter"/);
   // The chat's own code (from frameQueue to the image limits, which test/chat-replay.test.ts runs on its own) needs
   // nothing of the composer's: showBusy there finds the idle placeholder on the box itself.
   const chatCode = cut("function frameQueue(", "const ALLOWED_IMAGE_TYPES");
-  assert.doesNotMatch(chatCode, /\bMAC\b|SEND_KEYS|showAskTarget\(|askKeys|askTo/);
+  assert.doesNotMatch(chatCode, /\bMAC\b|SEND_KEYS|showAskTarget\(|askKeys|askTo|onkeydown/);
   assert.match(chatCode, /function showBusy\(busy\) \{[^}]*\$\("ask"\)\.placeholder = busy \? ASK_BUSY : \$\("ask"\)\.dataset\.idle \|\| ASK_IDLE;/);
+
+  // The keys, run: Enter sends what is in the box (and adds no line); Shift+Enter, an input method's Enter and any other
+  // key are the box's own; an empty box sends nothing.
+  const { $ } = fakeDom();
+  const sent: any[] = [];
+  const ctx: any = {
+    $, current: "c1", pendingImages: [], coordOf: () => undefined,
+    api: (path: string, body: any) => { sent.push([path, body]); return new Promise(() => {}); },
+    growAsk: () => {}, renderThumbs: () => {}, setAskError: () => {}, note: () => {}, loadCoords: () => {},
+  };
+  runInNewContext(cut("async function ask()", "// Who a message goes to"), ctx);
+  const box = $("ask");
+  const key = (value: string, key: string, more: object = {}) => {
+    box.value = value; sent.length = 0;
+    const ev = { key, keyCode: key === "Enter" ? 13 : 65, shiftKey: false, isComposing: false, metaKey: false, ctrlKey: false, prevented: false, preventDefault() { ev.prevented = true; }, ...more };
+    box.onkeydown(ev);
+    return { prevented: ev.prevented, sent: JSON.parse(JSON.stringify(sent)), left: box.value };
+  };
+  assert.deepEqual(key("hello", "Enter"), { prevented: true, sent: [["/api/coordinators/c1/ask", { text: "hello" }]], left: "" });
+  assert.deepEqual(key("  two\nlines  ", "Enter"), { prevented: true, sent: [["/api/coordinators/c1/ask", { text: "two\nlines" }]], left: "" });
+  assert.deepEqual(key("hello", "Enter", { shiftKey: true }), { prevented: false, sent: [], left: "hello" }, "Shift+Enter is a new line");
+  assert.deepEqual(key("にほ", "Enter", { isComposing: true }), { prevented: false, sent: [], left: "にほ" }, "an Enter that picks a character");
+  assert.deepEqual(key("にほ", "Enter", { keyCode: 229 }), { prevented: false, sent: [], left: "にほ" }, "the same, where isComposing is missing");
+  assert.deepEqual(key("", "Enter"), { prevented: true, sent: [], left: "" }, "an empty box sends nothing, and gets no line");
+  assert.deepEqual(key(" \n ", "Enter"), { prevented: true, sent: [], left: " \n " });
+  assert.deepEqual(key("hello", "a"), { prevented: false, sent: [], left: "hello" });
+  assert.equal(key("hello", "Enter", { metaKey: true }).sent.length, 1, "Cmd+Enter still sends");
+  assert.equal(key("hello", "Enter", { ctrlKey: true }).sent.length, 1, "Ctrl+Enter still sends");
+  ctx.pendingImages = [{ mediaType: "image/png", data: "AAAA", url: "blob:x" }];
+  assert.deepEqual(key("", "Enter"), { prevented: true, sent: [["/api/coordinators/c1/ask", { text: "", images: [{ mediaType: "image/png", data: "AAAA" }] }]], left: "" }, "an image alone is sent");
+});
+
+test("the boat bar is laid out as the composer: the field across the column, the boat's controls under it, and a square send button at the right", async () => {
+  const row = PAGE.slice(PAGE.indexOf('<div id="tellRow">'), PAGE.indexOf("</section>", PAGE.indexOf('<div id="tellRow">')));
+  assert.match(row, /^<div id="tellRow">\s*<form class="tell-form" id="tellForm">\s*<input id="tell" placeholder="Message this boat's agent…" disabled>\s*<\/form>\s*<div class="tell-actions">\s*<div class="boat-actions">/, "the field first, alone in its form");
+  const actions = row.slice(row.indexOf('<div class="boat-actions">'));
+  const at = (id: string) => actions.indexOf(`id="${id}"`);
+  assert.ok(at("boatCoord") > 0 && at("boatCoord") < at("netWrap") && at("netWrap") < at("intBtn") && at("intBtn") < at("stopBtn") && at("stopBtn") < at("tellBtn"), "the coordinator, the lock, Interrupt, Stop, then send");
+  assert.match(actions, /id="stopBtn"[^>]*>Stop<\/button>\s*<\/div>\s*<button type="submit" form="tellForm" class="primary" id="tellBtn" aria-label="Send" title="Send \(Enter\)" disabled>→<\/button>\s*<\/div>\s*<\/div>\s*$/);
+  // The field is the form's one field and the button its submit button, so Enter in the field sends (or does nothing
+  // while the button is disabled), as it did when the button was inside the form.
+  const form = row.slice(0, row.indexOf("</form>"));
+  assert.equal(form.match(/<(?:input|select|textarea|button)\b/g)?.length, 1);
+  assert.doesNotMatch(PAGE, /Tell this boat's agent…|>Tell<\/button>/);
+  // The layout: the composer's padding and gap; the send button pushed to the right end, wherever the controls wrap.
+  assert.match(STYLE, /#tellRow \{ flex:none; display:flex; flex-direction:column; gap:8px; padding:10px 14px 12px; border-top:1px solid var\(--ink\); \}/);
+  assert.match(STYLE, /\.tell-form #tell \{ display:block; width:100%; min-width:0; \}/);
+  assert.match(STYLE, /\.tell-actions \{ display:flex; align-items:center; gap:10px; min-width:0; \}/);
+  assert.match(STYLE, /\.tell-actions #tellBtn \{ margin-left:auto; \}/);
+  assert.match(STYLE, /\.boat-actions \{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; flex:0 1 auto; min-width:0; \}/);
+  assert.match(STYLE, /#askBtn, #tellBtn \{ flex:none; align-self:center; width:34px; height:30px; padding:0; font-size:15px; line-height:1; \}/);
+  assert.match(STYLE, /#tell\.nudge \{ animation:tell-nudge/);
+  assert.doesNotMatch(STYLE, /\.row \{|#tellRow \{ flex-wrap/);
+  // The script leaves the arrow alone: sending shows on aria-busy, and the label names the boat.
+  assert.doesNotMatch(SCRIPT, /\$\("tellBtn"\)\.textContent/);
+
+  // Run: the button is named for the selected boat, disabled with none or one not ready; an empty field nudges; a send
+  // marks the button busy and disabled until the boat has it.
+  const { $ } = fakeDom();
+  const sent: any[] = [];
+  let deliver: () => void = () => {};
+  const ctx: any = {
+    $, boat: null, selected: null, noteShown: "", note: () => {}, loadBoats: async () => {},
+    api: (path: string, body: any) => { sent.push([path, { ...body }]); return new Promise((ok) => (deliver = () => ok({ delivered: "now" }))); },
+  };
+  ctx.selectedBoat = () => ctx.boat;
+  runInNewContext(cut("let telling = false", "\nfunction selectedSims(") + cut("async function sendTell()", "function fillBoatNet("), ctx);
+  const btn = $("tellBtn");
+  const show = () => [btn.disabled, btn.getAttribute("aria-label"), btn.getAttribute("aria-busy"), $("tell").placeholder];
+  ctx.fillBoatActions();
+  assert.deepEqual(show(), [true, "Send", null, "Select a boat to tell its agent something…"]);
+  ctx.boat = { id: "", name: "beta", state: "launching" }; ctx.fillBoatActions();
+  assert.deepEqual(show(), [true, "Send to beta", null, "beta is starting; it can be told something once it is ready"]);
+  ctx.boat = { id: "bx_1", name: "alpha", state: "ready" }; ctx.selected = "alpha"; ctx.fillBoatActions();
+  assert.deepEqual(show(), [false, "Send to alpha", null, "Message alpha's agent…"]);
+  const submit = () => { const ev = { prevented: false, preventDefault() { ev.prevented = true; } }; $("tellForm").onsubmit(ev); return ev.prevented; };
+  $("tell").value = "  ";
+  assert.equal(submit(), true);
+  assert.deepEqual([sent.length, $("tell").classList.contains("nudge")], [0, true], "an empty field is nudged, not sent");
+  $("tell").value = "run the tests";
+  submit();
+  assert.deepEqual(sent, [["/api/boats/alpha/tell", { text: "run the tests" }]]);
+  assert.deepEqual(show().slice(0, 3), [true, "Send to alpha", "true"]);
+  assert.equal($("tell").value, "");
+  deliver();
+  await new Promise((done) => setImmediate(done));
+  assert.deepEqual(show(), [false, "Send to alpha", null, "Message alpha's agent…"]);
 });
 
 test("the message box grows a line at a time from 3 lines to 8 and then scrolls, taking room from the chat, which stays at its end", () => {

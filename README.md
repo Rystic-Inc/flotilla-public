@@ -608,7 +608,8 @@ retired**. **+ New ▾** opens the menu to start either a **Local coordinator**
 (runs in this process on your machine) or a **Cloud coordinator** (runs in its
 own Boat sandbox); it takes its name from your first message to it (double-click
 it in the list to rename it), and its **×** in the list closes it. Drag the
-column's left edge to widen it; a double-click on the edge puts it back.
+column's left edge to widen it, or the Boats column's right edge to widen that
+one; a double-click on an edge puts it back.
 
 A restart of the page (`flotilla cloud update`, a crash, a stop and start) does
 not lose a turn that was running. On the way down, the page keeps each chat as it
@@ -696,8 +697,8 @@ Every boat records the coordinator it works for in its `flotilla.coordinator`
 label, and the boats list groups boats under their coordinator. A boat a boat
 launched works for its launcher's coordinator. Under **No coordinator** are
 boats launched from the form or a terminal, boats from before coordinators were
-told apart, and the boats of a coordinator that was closed. The menu beside a
-selected boat's Tell button moves it, with the boats it launched, to another
+told apart, and the boats of a coordinator that was closed. The menu under a
+selected boat's message box moves it, with the boats it launched, to another
 coordinator or to none, and **New boat → More options** can start a boat for one.
 
 A coordinator steers only its own boats and those with no coordinator:

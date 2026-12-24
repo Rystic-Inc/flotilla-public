@@ -14,8 +14,9 @@
   header h1 { display:flex; margin:0 6px 0 0; }
   /* The link to the work tree, beside the buttons. */
   header .pagelink { font-weight:600; white-space:nowrap; }
-  /* The coordinator column's width is --coord-w: this default, or the width it was dragged to (set on main by the script). */
-  main { --coord-w:clamp(320px,26vw,400px); display:grid; grid-template-columns:clamp(220px,18vw,280px) minmax(0,1fr) var(--coord-w); min-height:0; }
+  /* The side columns' widths are --boats-w and --coord-w: these defaults, or the widths they were dragged to (set on main
+     by the script). */
+  main { --boats-w:clamp(220px,18vw,280px); --coord-w:clamp(320px,26vw,400px); display:grid; grid-template-columns:var(--boats-w) minmax(0,1fr) var(--coord-w); min-height:0; }
   section { display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--ink); }
   section:last-child { border-right:0; }
   /* A pane's head: its name in caps, its controls to the right. */
@@ -98,14 +99,16 @@
   .msg .words { white-space:pre-wrap; overflow-wrap:anywhere; }
   .ev .ev-actions { display:flex; gap:8px; flex-wrap:wrap; }
 
-  /* The bar under the activity: a field, then its buttons. */
-  .row { display:flex; gap:8px; padding:10px 14px; border-top:1px solid var(--ink); } .row textarea, .row input { flex:1; resize:none; }
-  #tellRow { flex-wrap:wrap; align-items:center; }
-  .tell-form { display:flex; gap:8px; flex:1 1 220px; min-width:0; }
-  .tell-form #tell { flex:1 1 120px; min-width:0; }
+  /* The bar under the activity, laid out as the coordinator's composer is: the field across the column, then one row with
+     the boat's controls on the left and the send button at the right end (still at the right when the controls wrap). */
+  #tellRow { flex:none; display:flex; flex-direction:column; gap:8px; padding:10px 14px 12px; border-top:1px solid var(--ink); }
+  .tell-form { display:block; min-width:0; }
+  .tell-form #tell { display:block; width:100%; min-width:0; }
+  .tell-actions { display:flex; align-items:center; gap:10px; min-width:0; }
+  .tell-actions #tellBtn { margin-left:auto; }
   #tell.nudge { animation:tell-nudge .35s ease; }
   @keyframes tell-nudge { 40% { outline:2px solid var(--ink); outline-offset:1px; } }
-  .boat-actions { display:flex; gap:8px; align-items:center; flex:0 1 auto; min-width:0; }
+  .boat-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; flex:0 1 auto; min-width:0; }
   #boatCoord { flex:0 1 auto; max-width:160px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; }
   .net-wrap { position:relative; display:inline-flex; flex:none; }
   .net-btn { display:inline-flex; align-items:center; justify-content:center; width:33px; height:33px; padding:0; }
@@ -121,8 +124,8 @@
   .net-tip span { color:var(--soft); }
   .net-wrap:not(.tip-off):hover .net-tip, .net-wrap:not(.tip-off):focus-within .net-tip { opacity:1; visibility:visible; transform:translate(-50%, 0); }
   @media (prefers-reduced-motion: reduce) { .net-tip { transition:none; } #tell.nudge { animation:none; } }
-  /* The coordinator's composer, pinned to the foot of its column: the box across the column, then who it goes to, the keys
-     and the send button. */
+  /* The coordinator's composer, pinned to the foot of its column: the box across the column, then who it goes to and the
+     send button. */
   .composer { flex:none; display:flex; flex-direction:column; border-top:1px solid var(--ink); }
   .composer.dragover { outline:2px dashed var(--ink); outline-offset:-4px; }
   .ask-box { display:flex; flex-direction:column; gap:8px; padding:10px 14px 12px; }
@@ -133,8 +136,8 @@
   .send-row { display:flex; align-items:center; gap:10px; min-width:0; }
   .send-row .to { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--t-data); }
   .send-row .to b { color:var(--ink); font-weight:700; }
-  .send-row .keys { flex:none; font:400 var(--t-data) var(--mono); color:var(--soft); }
-  #askBtn { flex:none; width:34px; height:30px; padding:0; font-size:15px; line-height:1; }
+  /* A send button: a square black arrow, the composer's and the boat bar's alike. */
+  #askBtn, #tellBtn { flex:none; align-self:center; width:34px; height:30px; padding:0; font-size:15px; line-height:1; }
   .thumbs { display:flex; flex-wrap:wrap; gap:8px; padding:10px 14px 0; }
   .thumb { position:relative; width:56px; height:56px; border:1px solid var(--ink); overflow:hidden; flex:none; }
   .thumb img { width:100%; height:100%; object-fit:cover; display:block; }
@@ -216,7 +219,7 @@
 
   /* Coordinators: one line for the open one (its state and boats), which opens a list to pick another, find one by name or
      goal, rename or close one. Retired ones are left out of the list until it is asked to show them. */
-  #coordCol { position:relative; }
+  #boatsCol, #coordCol { position:relative; }
   .cswitch { flex:none; padding:8px 14px; border-bottom:1px solid var(--rule); }
   .cswitch-in { position:relative; }
   .cbtn { display:flex; align-items:center; gap:8px; width:100%; min-width:0; padding:7px 10px; font:400 var(--t-ui) var(--sans); text-align:left; }
@@ -248,9 +251,11 @@
   .cfoot { flex:none; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 10px; border-top:1px solid var(--ink); font-size:var(--t-data); color:var(--soft); }
   .linkbtn { border:0; background:none; padding:0; font:600 var(--t-data) var(--sans); color:var(--ink); text-decoration:underline; text-underline-offset:2px; }
   .linkbtn:not(:disabled):hover { text-decoration-thickness:2px; }
-  /* The coordinator column's left edge: drag it (or focus it and use Left and Right) to widen or narrow the column; a
-     double-click puts it back. 9px to grab, centred on the rule, with a double-line grip while hovered or dragged. */
-  .col-grip { position:absolute; top:0; bottom:0; left:-5px; width:9px; z-index:5; cursor:col-resize; touch-action:none; user-select:none; }
+  /* A side column's inner edge (the boats column's right, the coordinator column's left): drag it (or focus it and use
+     Left and Right) to widen or narrow the column; a double-click puts it back. 9px to grab, centred on the rule between
+     the columns, with a double-line grip while hovered or dragged. */
+  .col-grip { position:absolute; top:0; bottom:0; width:9px; z-index:5; cursor:col-resize; touch-action:none; user-select:none; }
+  #boatsGrip { right:-5px; } #coordGrip { left:-5px; }
   .col-grip::before { content:""; position:absolute; top:50%; left:50%; width:5px; height:28px; transform:translate(-50%, -50%); border-left:1px solid var(--ink); border-right:1px solid var(--ink); background:var(--paper); opacity:0; }
   .col-grip:hover::before, .col-grip.drag::before, .col-grip:focus-visible::before { opacity:1; }
   .col-grip:focus-visible { outline:1px solid var(--ink); outline-offset:-3px; }
@@ -532,7 +537,8 @@
   </div>
 </div>
 <main id="workspace">
-  <section>
+  <section id="boatsCol">
+    <div class="col-grip" id="boatsGrip" role="separator" aria-orientation="vertical" aria-controls="boatsCol" aria-label="Boats column width" tabindex="0" title="Drag to widen or narrow the boats column. Double-click to reset it."></div>
     <h2><span>Boats<span class="n" id="boatCount"></span></span> <button class="small" id="refresh" title="Read the boats list again" aria-label="Refresh the boats list">↻</button></h2>
     <div class="alert" id="boatsErr" role="alert" hidden></div>
     <div class="scroll" id="boats"></div>
@@ -555,27 +561,29 @@
       </div>
       <div id="usageBody"><div class="empty" style="margin-top:12px">Reading usage…</div></div>
     </div>
-    <div class="row" id="tellRow">
+    <div id="tellRow">
       <form class="tell-form" id="tellForm">
-        <input id="tell" placeholder="Tell this boat's agent…" disabled>
-        <button type="submit" class="primary" id="tellBtn" disabled>Tell</button>
+        <input id="tell" placeholder="Message this boat's agent…" disabled>
       </form>
-      <div class="boat-actions">
-        <select id="boatCoord" disabled title="The coordinator this boat works for. Moving it moves the boats it launched too."></select>
-        <span class="net-wrap" id="netWrap">
-          <button type="button" id="netBtn" class="net-btn" disabled aria-label="Network policy (select a boat)" aria-describedby="netTip">
-            <svg class="lock-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path class="shackle-closed" d="M5.5 7.5V5a2.5 2.5 0 0 1 5 0v2.5"/>
-              <path class="shackle-open" d="M5.5 7.5V4.2a2.5 2.5 0 0 1 4.6-1.3"/>
-              <rect x="3" y="7.5" width="10" height="7" rx="1.5"/>
-              <circle class="keyhole" cx="8" cy="11" r="1" fill="currentColor" stroke="none"/>
-              <path class="deny-mark" d="M6.5 9.5l3 3M9.5 9.5l-3 3"/>
-            </svg>
-          </button>
-          <span class="net-tip" id="netTip" role="tooltip"><b>Network policy</b><span>Select a boat to view or toggle its outbound policy (allow-list, open, or deny).</span></span>
-        </span>
-        <button type="button" id="intBtn" disabled title="Stop the running turn">Interrupt</button>
-        <button type="button" class="danger" id="stopBtn" disabled title="Remove the boat">Stop</button>
+      <div class="tell-actions">
+        <div class="boat-actions">
+          <select id="boatCoord" disabled title="The coordinator this boat works for. Moving it moves the boats it launched too."></select>
+          <span class="net-wrap" id="netWrap">
+            <button type="button" id="netBtn" class="net-btn" disabled aria-label="Network policy (select a boat)" aria-describedby="netTip">
+              <svg class="lock-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path class="shackle-closed" d="M5.5 7.5V5a2.5 2.5 0 0 1 5 0v2.5"/>
+                <path class="shackle-open" d="M5.5 7.5V4.2a2.5 2.5 0 0 1 4.6-1.3"/>
+                <rect x="3" y="7.5" width="10" height="7" rx="1.5"/>
+                <circle class="keyhole" cx="8" cy="11" r="1" fill="currentColor" stroke="none"/>
+                <path class="deny-mark" d="M6.5 9.5l3 3M9.5 9.5l-3 3"/>
+              </svg>
+            </button>
+            <span class="net-tip" id="netTip" role="tooltip"><b>Network policy</b><span>Select a boat to view or toggle its outbound policy (allow-list, open, or deny).</span></span>
+          </span>
+          <button type="button" id="intBtn" disabled title="Stop the running turn">Interrupt</button>
+          <button type="button" class="danger" id="stopBtn" disabled title="Remove the boat">Stop</button>
+        </div>
+        <button type="submit" form="tellForm" class="primary" id="tellBtn" aria-label="Send" title="Send (Enter)" disabled>→</button>
       </div>
     </div>
   </section>
@@ -645,8 +653,7 @@
         <textarea id="ask" rows="3" placeholder="Message the coordinator…" aria-label="Message to the coordinator"></textarea>
         <div class="send-row">
           <span class="to" id="askTo" hidden><span class="soft">to</span> <b id="askToName"></b></span>
-          <kbd class="keys" id="askKeys" aria-hidden="true">⌘↵</kbd>
-          <button class="primary" id="askBtn" aria-label="Send" title="Send (⌘↵)">→</button>
+          <button class="primary" id="askBtn" aria-label="Send" title="Send (Enter)">→</button>
         </div>
       </div>
     </div>
@@ -1321,8 +1328,9 @@ function fillBoatActions() {
   const b = selectedBoat(), ready = Boolean(b?.id) && b.state !== "launching", failedLaunch = Boolean(b) && !b.id && b.state === "failed";
   $("tell").disabled = !ready;
   $("tellBtn").disabled = !ready || telling;
+  $("tellBtn").setAttribute("aria-label", b ? `Send to ${b.name}` : "Send");
   $("intBtn").disabled = !ready;
-  $("tell").placeholder = !b ? "Select a boat to tell its agent something…" : failedLaunch ? "This launch failed, so there is no boat to tell" : !ready ? `${b.name} is starting; it can be told something once it is ready` : `Tell ${b.name}'s agent…`;
+  $("tell").placeholder = !b ? "Select a boat to tell its agent something…" : failedLaunch ? "This launch failed, so there is no boat to tell" : !ready ? `${b.name} is starting; it can be told something once it is ready` : `Message ${b.name}'s agent…`;
   $("stopBtn").disabled = !b || (!b.id && !failedLaunch);
   $("stopBtn").textContent = failedLaunch ? "Dismiss" : "Stop"; $("stopBtn").classList.toggle("danger", !failedLaunch);
   $("stopBtn").title = failedLaunch ? "Clear this failed launch from the list" : b?.state === "launching" ? "Cancel the launch and remove the boat" : "Remove the boat";
@@ -1469,7 +1477,7 @@ async function sendTell() {
   telling = true;
   input.value = "";
   $("tellBtn").disabled = true;
-  $("tellBtn").textContent = "Sending…";
+  $("tellBtn").setAttribute("aria-busy", "true");
   try {
     const r = await api(`/api/boats/${encodeURIComponent(name)}/tell`, { text });
     noteShown = "";
@@ -1480,7 +1488,7 @@ async function sendTell() {
     note(e.message, "err");
   } finally {
     telling = false;
-    $("tellBtn").textContent = "Tell";
+    $("tellBtn").removeAttribute("aria-busy");
     fillBoatActions();
     if (selected === name) input.focus();
   }
@@ -2529,11 +2537,16 @@ async function ask() {
   }
 }
 $("askBtn").onclick = ask;
-$("ask").onkeydown = (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) ask(); };
+// Enter sends and Shift+Enter starts a new line (Cmd or Ctrl+Enter sends too, as it used to). An Enter that ends an input
+// method's composing (keyCode 229 where isComposing is missing) picks a character instead, and a box with nothing to
+// send stays as it is: ask() sends nothing then, and no line is added.
+$("ask").onkeydown = (e) => {
+  if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  ask();
+};
 // Who a message goes to: named under the box ("to NAME"), on the send button and, while the coordinator is idle, in the
 // box's placeholder (kept in its data-idle for showBusy; #coordBusy shows whether it is busy). Kept on switch and rename.
-const SEND_KEYS = MAC ? "⌘↵" : "Ctrl+↵";
-$("askKeys").textContent = SEND_KEYS; $("askBtn").title = `Send (${SEND_KEYS})`;
 function showAskTarget() {
   const name = coordOf(current)?.name ?? "", box = $("ask");
   $("askTo").hidden = !name; $("askToName").textContent = name; $("askTo").title = name ? `to ${name}` : "";
@@ -3324,57 +3337,73 @@ $("setupFinishBtn").onclick = async () => {
   renderSetup();
 };
 
-// ---- The coordinator column's width: dragged at its left edge (or Left and Right on it), kept, reset by a double-click ----
-// From 320px up to 60% of the window, and never so wide the middle column drops under 360px.
-const COORD_MIN = 320, MIDDLE_MIN = 360, COORD_STEP = 16;
-function coordWidthBounds(winW, mainW, leftW) {
-  return { min: COORD_MIN, max: Math.max(COORD_MIN, Math.floor(Math.min(winW * 0.6, mainW - leftW - MIDDLE_MIN))) };
+// ---- The side columns' widths: each dragged at its inner edge (or Left and Right on it), kept, reset by a double-click ----
+// A side column is from its least width up to its share of the window, and never so wide that the middle column, beside
+// the other side column as wide as it is, drops under 360px: whichever is dragged, the middle keeps 360px.
+const MIDDLE_MIN = 360, GRIP_STEP = 16;
+function columnWidthBounds(min, share, winW, mainW, otherW) {
+  return { min, max: Math.max(min, Math.floor(Math.min(winW * share, mainW - otherW - MIDDLE_MIN))) };
 }
-const clampCoordWidth = (w, b) => Math.round(Math.min(b.max, Math.max(b.min, w)));
-let coordWant = Number(recall("coordWidth")) || null, coordDrag = null;
-function coordBounds() {
-  const main = $("workspace"), left = main.firstElementChild;
-  // While setup covers the board nothing is laid out, so the window and the left column's own rule stand in.
-  return coordWidthBounds(window.innerWidth, main.clientWidth || document.documentElement.clientWidth, left.offsetWidth || Math.min(280, Math.max(220, window.innerWidth * 0.18)));
+const clampColumnWidth = (w, b) => Math.round(Math.min(b.max, Math.max(b.min, w)));
+// The two side columns. `dir` is the way its grip widens it: the boats column's grip is on its right edge, the
+// coordinator column's on its left. `css` is the style's default width, for when the board is not laid out (setup).
+const SIDE_COLUMNS = [
+  { col: "boatsCol", grip: "boatsGrip", prop: "--boats-w", key: "boatsWidth", min: 200, share: 0.4, dir: 1, css: (w) => Math.min(280, Math.max(220, w * 0.18)) },
+  { col: "coordCol", grip: "coordGrip", prop: "--coord-w", key: "coordWidth", min: 320, share: 0.6, dir: -1, css: (w) => Math.min(400, Math.max(320, w * 0.26)) },
+];
+for (const side of SIDE_COLUMNS) { side.want = Number(recall(side.key)) || null; side.drag = null; }
+const columnWidth = (side) => $(side.col).getBoundingClientRect().width || (side.want ?? side.css(window.innerWidth));
+function columnBounds(side) {
+  const other = SIDE_COLUMNS.find((x) => x !== side);
+  return columnWidthBounds(side.min, side.share, window.innerWidth, $("workspace").clientWidth || document.documentElement.clientWidth, columnWidth(other));
 }
-function applyCoordWidth() {
-  const b = coordBounds(), grip = $("coordGrip");
-  if (coordWant === null) $("workspace").style.removeProperty("--coord-w");
-  else $("workspace").style.setProperty("--coord-w", clampCoordWidth(coordWant, b) + "px");
+// The grip's range and value, for a screen reader.
+function showGripValue(side) {
+  const b = columnBounds(side), grip = $(side.grip);
   grip.setAttribute("aria-valuemin", String(b.min)); grip.setAttribute("aria-valuemax", String(b.max));
-  grip.setAttribute("aria-valuenow", String(Math.round($("coordCol").getBoundingClientRect().width) || clampCoordWidth(coordWant ?? b.min, b)));
+  grip.setAttribute("aria-valuenow", String(Math.round(columnWidth(side))));
 }
-function setCoordWidth(w, keep) {
-  coordWant = clampCoordWidth(w, coordBounds()); applyCoordWidth();
-  if (keep) remember("coordWidth", String(coordWant));
+function applyColumnWidth(side) {
+  if (side.want === null) $("workspace").style.removeProperty(side.prop);
+  else $("workspace").style.setProperty(side.prop, clampColumnWidth(side.want, columnBounds(side)) + "px");
 }
-{
-  const grip = $("coordGrip"), root = document.documentElement;
+// Both columns again (the window was resized, or one was reset): each fitted beside the other as it then is.
+function applyColumnWidths() {
+  for (const side of SIDE_COLUMNS) applyColumnWidth(side);
+  for (const side of SIDE_COLUMNS) showGripValue(side);
+}
+function setColumnWidth(side, w, keep) {
+  side.want = clampColumnWidth(w, columnBounds(side)); applyColumnWidth(side);
+  for (const s of SIDE_COLUMNS) showGripValue(s);
+  if (keep) remember(side.key, String(side.want));
+}
+for (const side of SIDE_COLUMNS) {
+  const grip = $(side.grip), root = document.documentElement;
   const endDrag = () => {
-    if (!coordDrag) return;
-    coordDrag = null; grip.classList.remove("drag"); root.classList.remove("col-resizing");
-    if (coordWant !== null) remember("coordWidth", String(coordWant));
+    if (!side.drag) return;
+    side.drag = null; grip.classList.remove("drag"); root.classList.remove("col-resizing");
+    if (side.want !== null) remember(side.key, String(side.want));
   };
   grip.addEventListener("pointerdown", (ev) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
     grip.setPointerCapture(ev.pointerId);
-    coordDrag = { id: ev.pointerId, x: ev.clientX, w: $("coordCol").getBoundingClientRect().width };
+    side.drag = { id: ev.pointerId, x: ev.clientX, w: columnWidth(side) };
     grip.classList.add("drag"); root.classList.add("col-resizing");
   });
-  // The edge is the column's left side, so dragging left widens it.
-  grip.addEventListener("pointermove", (ev) => { if (coordDrag?.id === ev.pointerId) setCoordWidth(coordDrag.w + coordDrag.x - ev.clientX, false); });
+  grip.addEventListener("pointermove", (ev) => { if (side.drag?.id === ev.pointerId) setColumnWidth(side, side.drag.w + side.dir * (ev.clientX - side.drag.x), false); });
   for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) grip.addEventListener(type, endDrag);
-  document.addEventListener("selectstart", (ev) => { if (coordDrag) ev.preventDefault(); });
-  grip.addEventListener("dblclick", () => { coordWant = null; remember("coordWidth", ""); applyCoordWidth(); });
+  grip.addEventListener("dblclick", () => { side.want = null; remember(side.key, ""); applyColumnWidths(); });
+  // Left and Right move the edge that way.
   grip.addEventListener("keydown", (ev) => {
     if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
     ev.preventDefault();
-    setCoordWidth($("coordCol").getBoundingClientRect().width + (ev.key === "ArrowLeft" ? COORD_STEP : -COORD_STEP), true);
+    setColumnWidth(side, columnWidth(side) + side.dir * (ev.key === "ArrowRight" ? GRIP_STEP : -GRIP_STEP), true);
   });
-  window.addEventListener("resize", applyCoordWidth);
-  applyCoordWidth();
 }
+document.addEventListener("selectstart", (ev) => { if (SIDE_COLUMNS.some((side) => side.drag)) ev.preventDefault(); });
+window.addEventListener("resize", applyColumnWidths);
+applyColumnWidths();
 
 (async () => {
   await Promise.all([loadCatalog(), loadSetup(false)]);
