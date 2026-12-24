@@ -139,8 +139,12 @@ test("colours are the style sheet's five tokens, and no page holds one of its ow
 test("every token a page or the sheet uses is defined in the sheet", () => {
   const defined = new Set([...SHEET.matchAll(/(--[a-z-]+):/g)].map((m) => m[1]));
   for (const [name, css] of Object.entries({ ...PAGES, "style.css": SHEET })) {
+    // A page may keep a layout measure of its own in its own style (the board's --coord-w, the width its coordinator
+    // column is dragged to); a colour it may not, as the test above checks.
+    const own = name === "style.css" ? new Set<string>() : new Set([...noComments(ownCss(css)).matchAll(/(--[a-z-]+):/g)].map((m) => m[1]));
     const used = [...css.matchAll(/var\((--[a-z-]+)/g)].map((m) => m[1]);
-    assert.deepEqual(used.filter((v) => !defined.has(v)), [], `${name} uses a token the style sheet does not define`);
+    assert.deepEqual(used.filter((v) => !defined.has(v) && !own.has(v)), [], `${name} uses a token the style sheet does not define`);
+    for (const v of own) assert.ok(!defined.has(v), `${name} redefines the sheet's ${v}`);
   }
 });
 
@@ -198,7 +202,7 @@ test("primary buttons are black, selection is a double rule, status uses the tre
   // The board's chips draw the tree's caps exactly: the failed cross and the met goal's tick.
   assert.ok(INDEX.includes('mk("rect", { class: "cap", x: 0, y: 0, width: 16, height: H }, g); mk("path", { class: "glyph", d: `M5 ${y - 3}l6 6M11 ${y - 3}l-6 6` }, g);'));
   assert.ok(INDEX.includes('mk("circle", { class: "cap", cx: 8, cy: y, r: 8 }, g); mk("path", { class: "glyph", d: `M4.6 ${y + 0.2}l2.4 2.6l4.4 -5.4` }, g);'));
-  assert.match(INDEX, /pick\.append\(chip\(c\.goal\.met \? "goalmet" : "goal"/, "a coordinator's goal is the tree's goal box");
+  assert.match(INDEX, /\.append\(chip\(c\.goal\.met \? "goalmet" : "goal"/, "a coordinator's goal is the tree's goal box");
   // What you said has a black head; the coordinator's own words have no box.
   assert.match(ownCss(INDEX), /\.ev\.prompt > \.who, \.ev\.steer > \.who, \.msg\.you > \.who \{ background:var\(--ink\); color:var\(--paper\);/);
   // On or off is a filled or hollow square, never a coloured dot; a finished setup step is a black box with a tick.

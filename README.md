@@ -599,12 +599,16 @@ the page's own process), or `--mode cloud` with `--model`, `--effort`, `--type`,
 `--ttl` and `--account` for one on its own boat; `flotilla coordinator ls` lists
 them and shows how to restart an ended cloud coordinator. `--json` prints
 the coordinator or list as the page has it. All of these use the home
-boat's page when one is configured, else this machine's. The page runs as many as you like side by side, one tab each, and each
-has its own conversation, its own account and its own boats. **+ New ▾** opens
-the menu to start either a **Local coordinator** (runs in this process on your
-machine) or a **Cloud coordinator** (runs in its own Boat sandbox); it takes its
-name from your first message to it (double-click its tab to rename it), and
-**×** closes it.
+boat's page when one is configured, else this machine's. The page runs as many as you like side by side, and each
+has its own conversation, its own account and its own boats. The switcher at the
+top of the coordinator column names the open one, its state and its boats, and
+lists the others to pick from (**⌘K**, or **Ctrl+K** off macOS, opens it to find
+one by name or goal); retired coordinators stay out of the list until **Show
+retired**. **+ New ▾** opens the menu to start either a **Local coordinator**
+(runs in this process on your machine) or a **Cloud coordinator** (runs in its
+own Boat sandbox); it takes its name from your first message to it (double-click
+it in the list to rename it), and its **×** in the list closes it. Drag the
+column's left edge to widen it; a double-click on the edge puts it back.
 
 A restart of the page (`flotilla cloud update`, a crash, a stop and start) does
 not lose a turn that was running. On the way down, the page keeps each chat as it
