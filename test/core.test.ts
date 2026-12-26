@@ -198,6 +198,11 @@ test("a missing secret names the variable", () => {
   assert.throws(() => resolveSecret({ fromEnv: "NOPE" }, {}), /NOPE is not set/);
 });
 
+test("a command secret preserves inner quotes", () => {
+  const cmd = `${JSON.stringify(process.execPath)} -e "process.stdout.write('quoted-secret\\n')"`;
+  assert.equal(resolveSecret({ fromCommand: cmd }, {}), "quoted-secret");
+});
+
 test("launch routes model keys through Boat's AI proxy, applies the default allow-list, and labels say what it runs", async () => {
   const { fake, fleet: f } = fleet();
   const info = await f.launch({ name: "alpha", agent: "claude" });
