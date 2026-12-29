@@ -2018,20 +2018,44 @@ async function closeCoord(id) {
   } catch (e) { note(e.message, "err"); }
 }
 
+// Things that come many at a time are handled together, once a frame: `flush` is given all of them at once. A hidden
+// tab draws no frames, so a timer stands in for the frame there.
+function frameQueue(flush) {
+  let items = [], due = false, frame = 0, timer = 0;
+  const run = () => {
+    if (!due) return;
+    due = false; cancelAnimationFrame(frame); clearTimeout(timer);
+    const batch = items; items = [];
+    if (batch.length) flush(batch);
+  };
+  return {
+    push(item) {
+      items.push(item);
+      if (due) return;
+      due = true; frame = requestAnimationFrame(run); timer = setTimeout(run, 250);
+    },
+    clear() { items = []; },
+  };
+}
+
 let bubble = null, cur = null, chatSeq = 0, chatSource = null, chatLog = [];
 const expandedChat = new Set();
+// A long chat's history comes as thousands of events at once. Drawn one by one, each with its own scroll, the chat was
+// laid out again for every event, and every step read the boats list again: the page froze for seconds. They are queued
+// and drawn together once a frame instead, see flushChat.
+const chatQueue = frameQueue(flushChat);
 // A message sent while the coordinator works joins its turn, so the box and the button stay usable.
 const ASK_IDLE = $("ask").placeholder, ASK_BUSY = "The coordinator is working. Write to it anyway: it reads your message after the step it is on.";
 function showBusy(busy) { $("coordBusy").hidden = !busy; $("ask").placeholder = busy ? ASK_BUSY : ASK_IDLE; $("coordAccount").disabled = busy; }
 function openCoord(id) {
   if (!id || (id === current && chatSource)) return;
   current = id; remember("coordinator", id); history.replaceState(null, "", "#c=" + encodeURIComponent(id));
-  chatSource?.close(); chatSeq = 0; bubble = null; cur = null; chatLog = []; expandedChat.clear();
+  chatSource?.close(); chatSeq = 0; bubble = null; cur = null; chatLog = []; chatQueue.clear(); expandedChat.clear();
   const ph = el("div", "empty", "Ask this coordinator to split a job across boats. Each coordinator keeps its own conversation and its own boats."); ph.dataset.ph = "1";
   $("chat").replaceChildren(ph);
   showBusy(Boolean(coordOf(id)?.busy)); showCoordAccount(); renderTabs(); renderBoats();
   const s = (chatSource = new EventSource(`/api/coordinators/${encodeURIComponent(id)}/stream`));
-  s.onmessage = (m) => { if (chatSource === s) chatEvent(JSON.parse(m.data)); };
+  s.onmessage = (m) => { if (chatSource === s) chatEvent(JSON.parse(m.data), s); };
 }
 function summarizeCoordTools(tools) {
   const counts = new Map();
@@ -2059,6 +2083,9 @@ function summarizeCoordTools(tools) {
   const line = parts.join(" · ");
   return line ? line[0].toUpperCase() + line.slice(1) : `Took ${plural(tools.length, "step")}`;
 }
+// The text node a turn's words are added to, in a span of their own in `box`. Words come in many small pieces: each
+// is added to the node's data, never by copying all the words so far again.
+function words(box) { const span = el("span"); box.append(span); return span.appendChild(document.createTextNode("")); }
 function appendChatEvent(e) {
   const chat = $("chat"); chat.querySelector("[data-ph]")?.remove();
   const open = () => {
@@ -2092,8 +2119,8 @@ function appendChatEvent(e) {
   else if (e.kind === "text") {
     open();
     if (showSteps) {
-      if (!cur) { cur = el("span"); bubble.append(cur); }
-      cur.textContent += e.text;
+      if (!cur) cur = words(bubble);
+      cur.appendData(e.text);
     } else {
       let text = e.text;
       if (!cur) {
@@ -2105,10 +2132,9 @@ function appendChatEvent(e) {
           text = text.replace(/^\n+/, "");
           if (!text) return;
         }
-        cur = el("span");
-        bubble._words.append(cur);
+        cur = words(bubble._words);
       }
-      cur.textContent += text;
+      cur.appendData(text);
     }
   }
   else if (e.kind === "tool") {
@@ -2147,16 +2173,32 @@ function renderChat() {
   for (const e of chatLog) appendChatEvent(e);
   if (atEnd) chat.scrollTop = chat.scrollHeight;
 }
-function chatEvent(e) {
+// `from` is the stream the event came on: what is still queued from a stream since closed is not drawn.
+function chatEvent(e, from = chatSource) {
   if (e.seq <= chatSeq) return; chatSeq = e.seq;
-  chatLog.push(e);
-  appendChatEvent(e);
-  if (e.kind === "tool" || e.kind === "note") { loadBoats(); if (e.kind === "note" || e.name === "goal_set") loadCoords(); }
-  else if (e.kind === "busy") {
-    showBusy(e.busy); const c = coordOf(current); if (c) { c.busy = e.busy; renderTabs(); }
-    if (!e.busy) { loadBoats(); loadChip(); if (view === "usage") loadUsage(); }
+  chatQueue.push({ e, from });
+}
+// The events queued since the last frame, drawn in one go with one scroll at the end. What they ask of the rest of the
+// page is done once, after: the boats list read once if any asked for it, the coordinators once, and the busy state
+// shown as the last one left it.
+function flushChat(queued) {
+  const events = queued.filter((q) => q.from === chatSource).map((q) => q.e);
+  if (!events.length) return;
+  let wantBoats = false, wantCoords = false, busy;
+  for (const e of events) {
+    chatLog.push(e);
+    // One event the page cannot draw costs only itself, as when each was drawn on its own.
+    try { appendChatEvent(e); } catch (err) { reportError(err); }
+    if (e.kind === "tool" || e.kind === "note") { wantBoats = true; if (e.kind === "note" || e.name === "goal_set") wantCoords = true; }
+    else if (e.kind === "busy") { busy = e.busy; if (!e.busy) wantBoats = true; }
   }
-  $("chat").scrollTop = $("chat").scrollHeight;
+  const chat = $("chat"); chat.scrollTop = chat.scrollHeight;
+  if (busy !== undefined) {
+    showBusy(busy); const c = coordOf(current); if (c) { c.busy = busy; renderTabs(); }
+    if (!busy) { loadChip(); if (view === "usage") loadUsage(); }
+  }
+  if (wantBoats) loadBoats();
+  if (wantCoords) loadCoords();
 }
 const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
