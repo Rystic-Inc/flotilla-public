@@ -1,6 +1,6 @@
 // Secrets never live in flotilla's config: a config names where each one is,
 // and it is read at the moment a boat needs it.
-import { execFileSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -57,7 +57,7 @@ export function resolveSecret(ref: SecretRef, env: Record<string, string>): stri
   if ("fromFile" in ref) return readFileSync(expandHome(ref.fromFile), "utf8").trim();
   if ("fromCommand" in ref) {
     if (process.platform === "win32") {
-      return execFileSync(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", ref.fromCommand], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      return execSync(ref.fromCommand, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     }
     return execFileSync("/bin/sh", ["-c", ref.fromCommand], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
   }
